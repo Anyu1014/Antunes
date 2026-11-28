@@ -28,10 +28,11 @@ public class PlaybackService extends Service {
     long lastPersistAt = 0;
     final ExecutorService worker = Executors.newSingleThreadExecutor();
     MusicApi api;
+    QQMusicAuth qqAuth;
     final BroadcastReceiver noisy = new BroadcastReceiver() { public void onReceive(Context c, Intent i) { pause(); } };
     @Override public void onCreate() {
         super.onCreate(); current = this;
-        try { api = MusicApi.shared(this); } catch (Exception e) { stopSelf(); return; }
+        try { api = MusicApi.shared(this); qqAuth = QQMusicAuth.shared(this); } catch (Exception e) { stopSelf(); return; }
         audio = (AudioManager)getSystemService(AUDIO_SERVICE);
         focus = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN).setAudioAttributes(new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build()).setOnAudioFocusChangeListener(change -> {
             if (change == AudioManager.AUDIOFOCUS_LOSS) { resumeAfterFocus = false; pause(); }
@@ -82,19 +83,33 @@ public class PlaybackService extends Service {
         return START_NOT_STICKY;
     }
     void load() {
-        final long token=++generation; prepared=false; loading=true; error="";
+        final long token=++generation, submittedSession=api.sessionEpoch(); prepared=false; loading=true; error="";
         releasePlayer();
         final JSONObject track=queue.optJSONObject(index); if(track==null){loading=false;changed();return;}
         showNotification(); changed(); persist();
         worker.execute(() -> {
             try {
                 String id=""+track.getLong("id");
-                File offline=new File(getFilesDir(), "audio/"+id+".audio");
+                boolean isQQ="qq".equals(track.optString("platform"))||!track.optString("mid").isEmpty();
+                File offline=new File(getFilesDir(), "audio/"+(isQQ?("qq_"+id):id)+".audio");
                 boolean forceNetwork = pendingForceNetwork; pendingForceNetwork = false;
                 String url;
                 if (!forceNetwork && offline.exists()) { url = offline.getAbsolutePath(); servedQuality = "local"; }
-                else {
-                    String resolved = api.audioURL(track.getLong("id"),getSharedPreferences("player",MODE_PRIVATE).getString("quality","exhigh"));
+                else if (isQQ) {
+                    String q = getSharedPreferences("player",MODE_PRIVATE).getString("quality","exhigh");
+                    QQMusicAuth.ResolvedAudio ra = qqAuth.resolveAudio(track.optString("mid"), track.optString("mediaMid"), q);
+                    String resolved = ra.url;
+                    servedQuality = ra.level;
+                    android.util.Log.i("Kumone", "QQ resolved type="+ra.type+" level="+servedQuality+" url="+resolved);
+                    if ("flac".equalsIgnoreCase(ra.type)) {
+                        String cacheKey = "qq_" + track.getLong("id") + "_" + (servedQuality == null || servedQuality.isEmpty() ? "lossless" : servedQuality);
+                        File cached = flacFile(cacheKey);
+                        if (!cached.isFile() || cached.length() < 1_000_000) downloadFlac(resolved, cached, "https://y.qq.com/");
+                        resolved = cached.getAbsolutePath();
+                    }
+                    url = resolved;
+                } else {
+                    String resolved = api.audioURL(track.getLong("id"),getSharedPreferences("player",MODE_PRIVATE).getString("quality","exhigh"),submittedSession);
                     servedQuality = api.lastResolvedLevel;
                     android.util.Log.i("Kumone", "resolved type="+api.lastResolvedType+" level="+servedQuality+" url="+resolved);
                     // FLAC 按 iOS 的做法：整首落盘再播。MediaPlayer 直接吃网络流时 seek 只能靠
@@ -139,6 +154,23 @@ public class PlaybackService extends Service {
         if(!prepared)return;
         if(audio.requestAudioFocus(focus)!=AudioManager.AUDIOFOCUS_REQUEST_GRANTED){error="其他应用正在使用音频";changed();return;}
         try { player.start(); error=""; showNotification(); changed(); } catch(IllegalStateException e){error="播放状态已改变，请重新播放";changed();}
+    }
+    void clearForAccountChange() {
+        generation++;
+        releasePlayer();
+        queue = new JSONArray();
+        index = 0;
+        loading = false;
+        resumeAfterFocus = false;
+        pendingForceNetwork = false;
+        pendingSeekMs = -1;
+        sleepAt = 0;
+        error = "";
+        servedQuality = "";
+        persist();
+        changed();
+        stopForeground(STOP_FOREGROUND_REMOVE);
+        stopSelf();
     }
     void pause() { if(prepared&&player!=null){try{player.pause();}catch(IllegalStateException ignored){}} showNotification(); changed(); }
     void seek(long pos) { if(prepared&&player!=null)player.seekTo(Math.max(0,Math.min(pos,player.getDuration())), MediaPlayer.SEEK_CLOSEST); changed(); }
@@ -198,16 +230,25 @@ public class PlaybackService extends Service {
     }
     /** 无损以上（flac）整曲缓存目录，与 iOS 的 Caches/FLAC 对应。 */
     File flacFile(long id) {
+        return flacFile(String.valueOf(id));
+    }
+
+    File flacFile(String key) {
         File dir = new File(getFilesDir(), "flac");
         if (!dir.isDirectory()) dir.mkdirs();
-        return new File(dir, id + ".flac");
+        return new File(dir, key + ".flac");
     }
 
     /** 整首下载（先写 .part 再改名，避免半截文件被当成缓存命中）。 */
     void downloadFlac(String url, File target) throws Exception {
+        downloadFlac(url, target, null);
+    }
+
+    void downloadFlac(String url, File target, String referer) throws Exception {
         File part = new File(target.getPath() + ".part");
         java.net.HttpURLConnection conn = (java.net.HttpURLConnection) new java.net.URL(url).openConnection();
         conn.setConnectTimeout(15000); conn.setReadTimeout(30000);
+        if (referer != null && !referer.isEmpty()) conn.setRequestProperty("Referer", referer);
         try (java.io.InputStream in = conn.getInputStream();
              java.io.FileOutputStream out = new java.io.FileOutputStream(part)) {
             byte[] buf = new byte[64 * 1024];

@@ -22,7 +22,11 @@ enum FLACFileStore {
         if FileManager.default.fileExists(atPath: destination.path) {
             return destination
         }
-        let (temp, response) = try await URLSession.shared.download(from: remote)
+        var request = URLRequest(url: remote)
+        if remote.host?.lowercased().contains("qqmusic.qq.com") == true {
+            request.setValue("https://y.qq.com/", forHTTPHeaderField: "Referer")
+        }
+        let (temp, response) = try await URLSession.shared.download(for: request)
         if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
             throw URLError(.badServerResponse)
         }

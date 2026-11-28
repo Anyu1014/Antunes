@@ -23,8 +23,9 @@ enum MusicAPI {
         let unikey: String
     }
 
-    static func qrKey() async throws -> String {
-        try await eapi(QRKeyResponse.self, "/login/qrcode/unikey", ["type": 3]).unikey
+    static func qrKey(using client: MusicClient = .shared) async throws -> String {
+        let data = try await client.eapi("/login/qrcode/unikey", ["type": 3])
+        return try client.decoded(QRKeyResponse.self, from: data).unikey
     }
 
     static func qrLoginURL(unikey: String) -> String? {
@@ -40,7 +41,7 @@ enum MusicAPI {
 
     /// Codes: 800 expired · 801 waiting · 802 scanned · 803 success.
     /// On 803 the auth cookies arrive via Set-Cookie and are absorbed by the client.
-    static func qrCheck(unikey: String) async throws -> QRCheckResponse {
+    static func qrCheck(unikey: String, using client: MusicClient = .shared) async throws -> QRCheckResponse {
         let data = try await client.eapi("/login/qrcode/client/login", ["key": unikey, "type": 3])
         return try JSONDecoder().decode(QRCheckResponse.self, from: data)
     }
@@ -48,7 +49,7 @@ enum MusicAPI {
     /// Sends an SMS verification code for phone-number login
     /// (upstream: `/api/sms/captcha/sent`). Through the web API, with the
     /// login it is for.
-    static func sendSMSCode(phone: String, countryCode: String = "86") async throws {
+    static func sendSMSCode(phone: String, countryCode: String = "86", using client: MusicClient = .shared) async throws {
         let data = try await client.api("/sms/captcha/sent",
                                         ["ctcode": countryCode, "cellphone": phone,
                                          "secrete": "music_middleuser_pclogin"])
@@ -58,7 +59,7 @@ enum MusicAPI {
     /// Phone-number login with an SMS code (upstream: `/api/w/login/cellphone`).
     /// Auth cookies arrive via Set-Cookie. Through the web API: through the
     /// eapi, the service refuses it with -460 before it checks the code.
-    static func loginCellphone(phone: String, captcha: String, countryCode: String = "86") async throws {
+    static func loginCellphone(phone: String, captcha: String, countryCode: String = "86", using client: MusicClient = .shared) async throws {
         let data = try await client.api("/w/login/cellphone",
                                         ["type": "1", "https": "true",
                                          "phone": phone, "countrycode": countryCode,

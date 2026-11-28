@@ -2,6 +2,13 @@ import CoreImage.CIFilterBuiltins
 import SwiftUI
 
 struct LoginSheet: View {
+    private enum Platform: String, CaseIterable, Identifiable {
+        case netease = "网易云音乐"
+        case qq = "QQ 音乐"
+
+        var id: String { rawValue }
+    }
+
     private enum Mode: String, CaseIterable, Identifiable {
         case qr = "扫码登录"
         case sms = "手机验证码"
@@ -19,6 +26,8 @@ struct LoginSheet: View {
         case failed(String)
     }
 
+    @State private var platform: Platform = .netease
+    @State private var candidate = MusicClient(configuration: .ephemeral, persistsCookies: false)
     @State private var mode: Mode = .qr
     @State private var phase: Phase = .loading
     @State private var qrImage: PlatformImage?
@@ -46,42 +55,59 @@ struct LoginSheet: View {
     @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
-        VStack(spacing: 20) {
-            VStack(spacing: 6) {
+        VStack(spacing: platform == .qq ? 0 : 20) {
+            VStack(spacing: 8) {
                 Text("登录账号")
                     .font(.title3.weight(.semibold))
-                Picker("", selection: $mode) {
-                    ForEach(Mode.allCases) { mode in
-                        Text(LocalizedStringKey(mode.rawValue)).tag(mode)
+                Picker("", selection: $platform) {
+                    ForEach(Platform.allCases) { p in
+                        Text(LocalizedStringKey(p.rawValue)).tag(p)
                     }
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
-                .frame(width: 280)
+                .frame(maxWidth: 280)
                 .disabled(smsLoggingIn || syncedLoggingIn)
-                .padding(.top, 6)
+
+                if platform == .netease {
+                    Picker("", selection: $mode) {
+                        ForEach(Mode.allCases) { mode in
+                            Text(LocalizedStringKey(mode.rawValue)).tag(mode)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .frame(width: 280)
+                    .disabled(smsLoggingIn || syncedLoggingIn)
+                }
             }
-            .padding(.top, 28)
+            .padding(.top, 20)
+            .padding(.bottom, platform == .qq ? 6 : 0)
 
-            SyncedLoginButtons(onStart: {
-                syncedLoggingIn = true
-                cancelCookieLogin()
-                pollTask?.cancel()
-            }, onFinished: { signedIn in
-                syncedLoggingIn = false
-                if signedIn { dismiss() }
-                else if mode == .qr, !account.isLoggedIn { startLogin(reusingKey: true) }
-            })
-            .disabled(smsLoggingIn || cookieAttempt != nil)
-            .padding(.horizontal, 24)
+            if platform == .qq {
+                QQLoginEmbeddedView(onSuccess: { dismiss() })
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                SyncedLoginButtons(onStart: {
+                    syncedLoggingIn = true
+                    cancelCookieLogin()
+                    pollTask?.cancel()
+                }, onFinished: { signedIn in
+                    syncedLoggingIn = false
+                    if signedIn { dismiss() }
+                    else if mode == .qr { startLogin(reusingKey: true) }
+                })
+                .disabled(smsLoggingIn || cookieAttempt != nil)
+                .padding(.horizontal, 24)
 
-            switch mode {
-            case .qr:
-                qrSection
-            case .sms:
-                smsSection
-            case .cookie:
-                cookieSection
+                switch mode {
+                case .qr:
+                    qrSection
+                case .sms:
+                    smsSection
+                case .cookie:
+                    cookieSection
+                }
             }
 
             Button("取消") {
@@ -93,15 +119,16 @@ struct LoginSheet: View {
             .buttonStyle(.plain)
             .font(.system(size: 12.5))
             .foregroundStyle(.secondary)
-            .padding(.bottom, 20)
+            .padding(.vertical, platform == .qq ? 10 : 0)
+            .padding(.bottom, platform == .qq ? 8 : 20)
         }
-        .frame(width: 320)
+        .frame(minWidth: 320, maxWidth: platform == .qq ? .infinity : 320)
         .overlay(alignment: .top) {
             if let toast = toasts.current { ToastView(toast: toast).padding(.top, 8) }
         }
         .onAppear {
             isPresented = true
-            startLogin()
+            if platform == .netease { startLogin() }
         }
         .onDisappear {
             isPresented = false
@@ -112,14 +139,21 @@ struct LoginSheet: View {
         // Coming back from the official app (single-device flow): if polling
         // died while we were in the background, pick it up again.
         .onChange(of: scenePhase) { _ in
-            guard scenePhase == .active, mode == .qr else { return }
+            guard scenePhase == .active, platform == .netease, mode == .qr else { return }
             if case .failed = phase { startLogin(reusingKey: true) }
             else if pollTask == nil || pollTask?.isCancelled == true { startLogin(reusingKey: true) }
+        }
+        .onChange(of: platform) { _ in
+            cancelCookieLogin()
+            pollTask?.cancel()
+            if platform == .netease && mode == .qr { startLogin() }
         }
         .onChange(of: mode) { _ in
             cancelCookieLogin()
             pollTask?.cancel()
-            if mode == .qr { startLogin(reusingKey: true) }
+            candidate = MusicClient(configuration: .ephemeral, persistsCookies: false)
+            unikey = nil
+            if platform == .netease && mode == .qr { startLogin() }
         }
     }
 
@@ -224,18 +258,20 @@ struct LoginSheet: View {
         pollTask?.cancel()
         let existingKey = reusingKey ? unikey : nil
         if existingKey == nil {
+            candidate = MusicClient(configuration: .ephemeral, persistsCookies: false)
             phase = .loading
             qrImage = nil
         } else {
             phase = .waiting
         }
+        let loginClient = candidate
         pollTask = Task {
             do {
                 let key: String
                 if let existingKey {
                     key = existingKey
                 } else {
-                    key = try await MusicAPI.qrKey()
+                    key = try await MusicAPI.qrKey(using: loginClient)
                     try Task.checkCancellation()
                     unikey = key
                     guard let loginURL = MusicAPI.qrLoginURL(unikey: key) else { throw MusicAPIError.notConfigured }
@@ -248,7 +284,7 @@ struct LoginSheet: View {
                     try await Task.sleep(for: .seconds(1.2))
                     let check: MusicAPI.QRCheckResponse
                     do {
-                        check = try await MusicAPI.qrCheck(unikey: key)
+                        check = try await MusicAPI.qrCheck(unikey: key, using: loginClient)
                         consecutiveErrors = 0
                     } catch {
                         // Cancellation is not a transient network error.
@@ -258,15 +294,7 @@ struct LoginSheet: View {
                         if consecutiveErrors >= 15 { throw error }
                         continue
                     }
-                    if Task.isCancelled {
-                        // qrCheck can finish after this poll was cancelled.
-                        // Code 803 has already stored Set-Cookie, so bootstrap
-                        // has to run on a task that cancellation will not abort.
-                        if check.code == 803 {
-                            await Task { @MainActor in await account.bootstrap() }.value
-                        }
-                        return
-                    }
+                    try Task.checkCancellation()
                     switch check.code {
                     case 800:
                         phase = .expired
@@ -277,8 +305,9 @@ struct LoginSheet: View {
                     case 802:
                         phase = .scanned(check.nickname ?? "")
                     case 803:
+                        try await account.signIn(using: loginClient) { isPresented && mode == .qr && unikey == key }
                         phase = .success
-                        await account.bootstrap()
+                        await account.refreshLibrary()
                         try Task.checkCancellation()
                         ToastCenter.shared.show(String(localized: "欢迎回来，\(account.profile?.nickname ?? "")"))
                         dismiss()
@@ -393,7 +422,7 @@ struct LoginSheet: View {
         Task {
             defer { smsSending = false }
             do {
-                try await MusicAPI.sendSMSCode(phone: phone)
+                try await MusicAPI.sendSMSCode(phone: phone, using: candidate)
                 smsMessage = String(localized: "验证码已发送")
                 smsCooldown = 60
                 cooldownTask?.cancel()
@@ -416,9 +445,10 @@ struct LoginSheet: View {
         Task {
             defer { smsLoggingIn = false }
             do {
-                try await MusicAPI.loginCellphone(phone: phone, captcha: code)
-                pollTask?.cancel()
-                await account.bootstrap()
+                try await MusicAPI.loginCellphone(phone: phone, captcha: code, using: candidate)
+                try await account.signIn(using: candidate) { isPresented && mode == .sms }
+                await account.refreshLibrary()
+                guard isPresented else { return }
                 ToastCenter.shared.show(String(localized: "欢迎回来，\(account.profile?.nickname ?? "")"))
                 dismiss()
             } catch {

@@ -15,12 +15,20 @@ enum AudioQuality: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 
     /// 设置里可选的档位。`higher` 只作为旧存储值存在，不再出现在列表里。
+    /// QQ 音乐模式按官方实际可用六档展示（不含网易云专属「高清环绕声」）。
     static var selectable: [AudioQuality] {
-        [.standard, .exhigh, .lossless, .hires, .jyeffect, .sky, .jymaster]
+        if Theme.isQQActive {
+            return [.standard, .exhigh, .lossless, .hires, .sky, .jymaster]
+        }
+        return [.standard, .exhigh, .lossless, .hires, .jyeffect, .sky, .jymaster]
     }
 
     /// 旧值收敛到当前档位。
-    var normalized: AudioQuality { self == .higher ? .exhigh : self }
+    var normalized: AudioQuality {
+        if self == .higher { return .exhigh }
+        if Theme.isQQActive && self == .jyeffect { return .sky }
+        return self
+    }
 
     /// 请求接口时填的 `level`，与网易云 `/song/enhance/player/url/v1` 的取值一致。
     var apiLevel: String { normalized.rawValue }
@@ -29,6 +37,16 @@ enum AudioQuality: String, CaseIterable, Identifiable {
     var requiresImmersiveType: Bool { normalized == .sky }
 
     var displayName: String {
+        if Theme.isQQActive {
+            switch self {
+            case .standard: return String(localized: "标准")
+            case .higher, .exhigh: return String(localized: "HQ 高品质")
+            case .lossless: return String(localized: "SQ 无损")
+            case .hires: return "Hi-Res"
+            case .jyeffect, .sky: return String(localized: "臻品全景声")
+            case .jymaster: return String(localized: "臻品母带 2.0")
+            }
+        }
         switch self {
         case .standard: return String(localized: "标准")
         case .higher, .exhigh: return String(localized: "极高")
@@ -41,6 +59,16 @@ enum AudioQuality: String, CaseIterable, Identifiable {
     }
 
     var badge: String {
+        if Theme.isQQActive {
+            switch self {
+            case .standard: return String(localized: "标准")
+            case .higher, .exhigh: return "HQ"
+            case .lossless: return "SQ"
+            case .hires: return "Hi-Res"
+            case .jyeffect, .sky: return String(localized: "全景声")
+            case .jymaster: return String(localized: "母带")
+            }
+        }
         switch self {
         case .standard: return String(localized: "标准")
         case .higher, .exhigh: return String(localized: "极高")
@@ -446,11 +474,18 @@ final class SettingsManager: ObservableObject {
     }
 
     func customProfileBio(for userID: Int) -> String {
-        customProfileBios[String(userID)] ?? ""
+        customProfileBio(forKey: String(userID))
+    }
+
+    func customProfileBio(forKey key: String) -> String {
+        customProfileBios[key] ?? ""
     }
 
     func setCustomProfileBio(_ bio: String, for userID: Int) {
-        let key = String(userID)
+        setCustomProfileBio(bio, forKey: String(userID))
+    }
+
+    func setCustomProfileBio(_ bio: String, forKey key: String) {
         let custom = bio.trimmingCharacters(in: .whitespacesAndNewlines)
         if custom.isEmpty {
             customProfileBios.removeValue(forKey: key)
@@ -462,6 +497,76 @@ final class SettingsManager: ObservableObject {
     func displayedProfileBio(for profile: UserProfile) -> String? {
         let custom = customProfileBio(for: profile.userId)
         return custom.isEmpty ? profile.signature : custom
+    }
+
+    func displayedQQProfileBio(uin: String, vipBadge: String) -> String {
+        let custom = uin.isEmpty ? "" : customProfileBio(forKey: "qq:\(uin)")
+        if !custom.isEmpty { return custom }
+        return vipBadge.isEmpty ? "普通会员" : vipBadge
+    }
+
+    // MARK: - Per-Account Section Management Persistence
+    private var activeSectionAccountKey: String = ""
+    private static let accountSectionsKey = "settings.accountSections.v1"
+    private static let sectionUserDefaultsKeys: [String] = [
+        "tabOrder", "startTab", "bottomBarLyrics", "lyricBarAlignment",
+        "tabBarShowsLabels", "librarySearchButton",
+        "libraryOrder", "libraryShowsCreatedPlaylists", "libraryShowsCollectedPlaylists",
+        "libraryShowsLiked", "libraryShowsDaily", "libraryShowsRecents",
+        "libraryShowsCollections", "libraryShowsDownloads", "libraryShowsCloud",
+        HomeFeed.hiddenSectionsKey,
+    ]
+
+    private func currentSectionSnapshot() -> [String: Any] {
+        let defaults = UserDefaults.standard
+        var snap: [String: Any] = [
+            "showHome": showHome,
+            "showExplore": showExplore,
+            "showFM": showFM,
+            "showSearch": showSearch,
+            "showLibrary": showLibrary,
+            "showLikedInCreated": showLikedInCreated,
+        ]
+        for key in Self.sectionUserDefaultsKeys {
+            if let value = defaults.object(forKey: key) {
+                snap[key] = value
+            }
+        }
+        return snap
+    }
+
+    private func applySectionSnapshot(_ snap: [String: Any]) {
+        let defaults = UserDefaults.standard
+        if let v = snap["showHome"] as? Bool { showHome = v }
+        if let v = snap["showExplore"] as? Bool { showExplore = v }
+        if let v = snap["showFM"] as? Bool { showFM = v }
+        if let v = snap["showSearch"] as? Bool { showSearch = v }
+        if let v = snap["showLibrary"] as? Bool { showLibrary = v }
+        if let v = snap["showLikedInCreated"] as? Bool { showLikedInCreated = v }
+        for key in Self.sectionUserDefaultsKeys {
+            if let value = snap[key] {
+                defaults.set(value, forKey: key)
+            }
+        }
+    }
+
+    func syncSectionSettings(forAccountKey nextKey: String?) {
+        let target = nextKey ?? ""
+        guard target != activeSectionAccountKey else { return }
+        let defaults = UserDefaults.standard
+        var all = defaults.dictionary(forKey: Self.accountSectionsKey) as? [String: [String: Any]] ?? [:]
+        if !activeSectionAccountKey.isEmpty {
+            all[activeSectionAccountKey] = currentSectionSnapshot()
+        }
+        activeSectionAccountKey = target
+        if !target.isEmpty {
+            if let saved = all[target] {
+                applySectionSnapshot(saved)
+            } else {
+                all[target] = currentSectionSnapshot()
+            }
+        }
+        defaults.set(all, forKey: Self.accountSectionsKey)
     }
 
     @Published var soundEffectPreset: SoundEffectPreset {

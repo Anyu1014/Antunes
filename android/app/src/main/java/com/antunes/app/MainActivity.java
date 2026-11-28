@@ -15,8 +15,11 @@ import java.util.*;
 import java.util.concurrent.*;
 
 public class MainActivity extends Activity {
+    android.widget.FrameLayout rootContainer;
     WebView web;
+    WebView qqEmbeddedWeb;
     MusicApi api;
+    QQMusicAuth qqAuth;
     final ExecutorService network=Executors.newFixedThreadPool(4);
     final Handler ui=new Handler(Looper.getMainLooper());
     boolean destroyed=false;
@@ -26,11 +29,14 @@ public class MainActivity extends Activity {
     final BroadcastReceiver playback=new BroadcastReceiver(){public void onReceive(Context c,Intent i){emitState();}};
     @Override public void onCreate(Bundle saved){
         super.onCreate(saved);
-        try{api=MusicApi.shared(this);}catch(Exception e){new AlertDialog.Builder(this).setMessage("登录存储读取失败，请重启后重试。原有数据已保留。").setPositiveButton("关闭",(d,w)->finish()).show();return;}
+        try{api=MusicApi.shared(this);qqAuth=QQMusicAuth.shared(this);if(qqAuth.isLoggedIn()&&api.loggedIn())api.deactivateForSwitch();}catch(Exception e){new AlertDialog.Builder(this).setMessage("登录存储读取失败，请重启后重试。原有数据已保留。").setPositiveButton("关闭",(d,w)->finish()).show();return;}
         getWindow().setStatusBarColor(Color.TRANSPARENT);getWindow().setNavigationBarColor(Color.TRANSPARENT);
         getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_LAYOUT_STABLE|View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN|View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION|View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR|View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR);
         getWindow().setNavigationBarContrastEnforced(false);
-        web=new WebView(this);setContentView(web);
+        rootContainer=new android.widget.FrameLayout(this);
+        web=new WebView(this);
+        rootContainer.addView(web,new android.widget.FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,ViewGroup.LayoutParams.MATCH_PARENT));
+        setContentView(rootContainer);
         web.setBackgroundColor(Color.WHITE);
         WebSettings settings=web.getSettings();settings.setJavaScriptEnabled(true);settings.setDomStorageEnabled(true);
         settings.setAllowFileAccess(false);settings.setAllowContentAccess(false);settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
@@ -74,6 +80,15 @@ public class MainActivity extends Activity {
         @JavascriptInterface public void call(String id,String operation,String raw){
             if(id.length()>100||raw.length()>2*1024*1024)return;
             final long requestSession=api.sessionEpoch();
+            if ("beginAccountLogin".equals(operation) || "cancelAccountLogin".equals(operation)) {
+                try {
+                    String attempt = new JSONObject(raw).getString("attempt");
+                    if ("beginAccountLogin".equals(operation)) api.beginLogin(attempt, requestSession);
+                    else api.cancelLogin(attempt);
+                    reply(id, new JSONObject(), null);
+                } catch (Exception e) { reply(id, null, "登录状态已改变，请重试"); }
+                return;
+            }
             network.execute(()->{try{
                 JSONObject a=new JSONObject(raw);Object result=new JSONObject();
                 switch(operation){
@@ -81,8 +96,58 @@ public class MainActivity extends Activity {
                     case "request":result=api.request(a.getString("path"),a.optJSONObject("payload")==null?new JSONObject():a.getJSONObject("payload"),requestSession);break;
                     case "pickPlaylistCover":ui.post(()->pickPlaylistCover(id,requestSession));return;
                     case "updatePlaylistCover":result=api.updatePlaylistCover(a.getLong("id"),a.getString("jpeg"),requestSession);break;
-                    case "cookieLogin":result=api.cookieLogin(a.getString("cookie"));break;
-                    case "logout":api.logout();break;
+                    case "cookieLogin":api.cookieLogin(a.getString("cookie"),a.getString("attempt"),requestSession,qqAuth.savedCount());qqAuth.deactivateForSwitch();ui.post(()->resetPlaybackAfterAccountChange());break;
+                    case "finishAccountLogin":api.finishLogin(a.getString("attempt"),requestSession,qqAuth.savedCount());qqAuth.deactivateForSwitch();ui.post(()->resetPlaybackAfterAccountChange());break;
+                    case "accountLogin": {
+                        String path=a.getString("path");
+                        JSONObject login=api.loginRequest(path,a.getJSONObject("payload"),a.getString("attempt"),requestSession);
+                        // A login result may include account details or credentials; the WebView only needs its status.
+                        result=new JSONObject().put("code",login.optInt("code"));
+                        if(path.equals("/login/qrcode/unikey"))((JSONObject)result).put("unikey",login.getString("unikey"));
+                        break;
+                    }
+                    case "listAccounts": {
+                        JSONArray combined=new JSONArray();
+                        JSONArray ne=api.listAccounts();
+                        for(int i=0;i<ne.length();i++)combined.put(ne.getJSONObject(i));
+                        JSONArray qq=qqAuth.listAccounts();
+                        for(int i=0;i<qq.length();i++)combined.put(qq.getJSONObject(i));
+                        result=combined;
+                        break;
+                    }
+                    case "switchAccount":api.switchAccount(a.getLong("id"),requestSession);qqAuth.deactivateForSwitch();ui.post(()->resetPlaybackAfterAccountChange());break;
+                    case "removeAccount":api.removeAccount(a.getLong("id"),requestSession);break;
+                    case "logout":api.logout(requestSession);ui.post(()->resetPlaybackAfterAccountChange());break;
+                    case "qqStatus":result=qqAuth.status();break;
+                    case "qqWebEmbed":ui.post(()->embedQQWebView(id,a));return;
+                    case "qqWebSync":ui.post(()->syncQQWebView(id));return;
+                    case "qqWebClose":ui.post(()->{closeQQWebView();reply(id,new JSONObject(),null);});return;
+                    case "qqCookieLogin":result=qqAuth.loginWithCookieHeader(a.getString("cookie"),api.savedAccountCount());api.deactivateForSwitch();ui.post(()->resetPlaybackAfterAccountChange());break;
+                    case "qqSwitchAccount":result=qqAuth.switchAccount(a.getString("uin"));api.deactivateForSwitch();ui.post(()->resetPlaybackAfterAccountChange());break;
+                    case "qqRemoveAccount":qqAuth.removeAccount(a.getString("uin"));break;
+                    case "qqLogout":result=qqAuth.logout();ui.post(()->resetPlaybackAfterAccountChange());break;
+                    case "qqLibrary":result=qqAuth.fetchLibrary();break;
+                    case "qqPlaylistDetail":result=qqAuth.fetchPlaylistDetail(a.getString("id"));break;
+                    case "qqLyric":result=qqAuth.fetchLyrics(a.getString("mid"));break;
+                    case "qqHome":result=qqAuth.fetchHome();break;
+                    case "qqExplore":result=qqAuth.fetchExplore(a.optString("category","推荐歌单"),a.optInt("offset",0));break;
+                    case "qqToplistDetail":result=qqAuth.fetchToplistDetail(Integer.parseInt(a.getString("id")));break;
+                    case "qqFm":result=qqAuth.fetchFM();break;
+                    case "qqSearch":result=qqAuth.search(a.getString("query"),a.optInt("type",1),a.optInt("limit",30));break;
+                    case "qqAlbumDetail":result=qqAuth.fetchAlbumDetail(a.getString("mid"));break;
+                    case "qqArtistDetail":result=qqAuth.fetchArtistDetail(a.getString("mid"));break;
+                    case "qqComments":result=qqAuth.fetchComments(a.getLong("id"));break;
+                    case "qqPrivateSessions":result=qqAuth.fetchPrivateSessions(a.optInt("size",30));break;
+                    case "qqPrivateMessages":result=qqAuth.fetchPrivateMessages(a.optString("sessionId",""),a.optString("userId",""),a.optInt("size",50));break;
+                    case "qqSendPrivateMessage":result=qqAuth.sendPrivateMessage(a.optString("sessionId",""),a.optString("userId",""),a.optString("text",""));break;
+                    case "qqCreatePlaylist":result=qqAuth.createPlaylist(a.getString("name"));break;
+                    case "qqDeletePlaylist":result=qqAuth.deletePlaylist(a.getInt("dirid"));break;
+                    case "qqUpdatePlaylist":result=qqAuth.updatePlaylistInfo(a.getInt("dirid"),a.optString("name",""),a.optString("desc",""));break;
+                    case "qqUpdatePlaylistCover":result=qqAuth.updatePlaylistCover(a.getString("id"),a.getInt("dirid"),a.getString("jpeg"));break;
+                    case "qqPlaylistSongs":result=qqAuth.modifyPlaylistSongs(a.getInt("dirid"),a.optLong("tid",0L),a.getJSONArray("songIds"),a.optBoolean("add",true));break;
+                    case "qqSubscribePlaylist":result=qqAuth.subscribePlaylist(a.getString("id"),a.optBoolean("subscribe",true));break;
+                    case "qqCollections":result=qqAuth.fetchCollections();break;
+                    case "qqLikeComment":result=qqAuth.likeComment(a.getLong("songId"),a.getString("commentId"),a.optBoolean("like",true));break;
                     case "position":
                         result=PlaybackService.current!=null?PlaybackService.current.positionState():new JSONObject().put("position",0).put("playing",false);
                         break;
@@ -90,7 +155,7 @@ public class MainActivity extends Activity {
                         if(PlaybackService.current!=null)result=PlaybackService.current.state();
                         else {android.content.SharedPreferences p=getSharedPreferences("player",MODE_PRIVATE);result=new JSONObject().put("queue",new JSONArray(p.getString("queue","[]"))).put("index",p.getInt("index",0)).put("mode",p.getString("mode","list")).put("playing",false).put("position",p.getInt("position",0)).put("duration",0);}
                         break;
-                    case "control":ui.post(()->control(a));break;
+                    case "control":ui.post(()->{if(requestSession==api.sessionEpoch())control(a);});break;
                     // 音质七档（与 MeloX 一致）：写进偏好，播放时按档位请求，
                     // 拿不到会自动往下降。
                     case "quality":getSharedPreferences("player",MODE_PRIVATE).edit().putString("quality",MusicApi.normalizeQuality(a.optString("value"))).apply();break;
@@ -103,13 +168,15 @@ public class MainActivity extends Activity {
                     case "lyric":result=readLyric(a.getString("id"));break;
                     case "lyricStats":result=lyricStats();break;
                     case "clearLyrics":clearLyrics();break;
-                    case "download":result=download(a.getJSONObject("track"));break;
+                    case "download":result=download(a.getJSONObject("track"),requestSession);break;
                     case "deleteDownload":
                         long songId=a.getLong("id");if(songId<=0)throw new Exception("歌曲无效");
-                        File audio=new File(getFilesDir(),"audio/"+songId+".audio");if(audio.exists()&&!audio.delete())throw new IOException("文件删除失败");
-                        File meta=new File(getFilesDir(),"audio/"+songId+".json");if(meta.exists()&&!meta.delete())throw new IOException("元数据删除失败");
-                        File merged=new File(getFilesDir(),"audio/"+songId+".txt");if(merged.exists())merged.delete();
-                        File stray=new File(lyricsDir(),songId+".txt");if(stray.exists())stray.delete();
+                        boolean qqDel="qq".equals(a.optString("platform"))||(qqAuth!=null&&qqAuth.isLoggedIn());
+                        String delKey=qqDel&&new File(getFilesDir(),"audio/qq_"+songId+".audio").exists()?("qq_"+songId):String.valueOf(songId);
+                        File audio=new File(getFilesDir(),"audio/"+delKey+".audio");if(audio.exists()&&!audio.delete())throw new IOException("文件删除失败");
+                        File meta=new File(getFilesDir(),"audio/"+delKey+".json");if(meta.exists()&&!meta.delete())throw new IOException("元数据删除失败");
+                        File merged=new File(getFilesDir(),"audio/"+delKey+".txt");if(merged.exists())merged.delete();
+                        File stray=new File(lyricsDir(),delKey+".txt");if(stray.exists())stray.delete();
                         break;
                     case "openUrl":
                         String href=a.optString("url","");
@@ -126,7 +193,7 @@ public class MainActivity extends Activity {
     }
     private void pickPlaylistCover(String request, long session){
         if(coverPickerRequest!=null){reply(request,null,"正在选择封面");return;}
-        if(session!=api.sessionEpoch()||!api.loggedIn()){reply(request,null,"登录状态已改变，请重试");return;}
+        if(session!=api.sessionEpoch()||(!api.loggedIn()&&!qqAuth.isLoggedIn())){reply(request,null,"登录状态已改变，请重试");return;}
         Intent picker=new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("image/*");
         try{
             coverPickerRequest=request;coverPickerSession=session;
@@ -157,6 +224,12 @@ public class MainActivity extends Activity {
                 reply(request,android.util.Base64.encodeToString(out.toByteArray(),android.util.Base64.NO_WRAP),null);
             }catch(Exception e){reply(request,null,session!=api.sessionEpoch()?"登录状态已改变，请重试":"读取图片失败，请换一张照片");}
         });
+    }
+
+    private void resetPlaybackAfterAccountChange() {
+        PlaybackService playback = PlaybackService.current;
+        if (playback != null) playback.clearForAccountChange();
+        else getSharedPreferences("player", MODE_PRIVATE).edit().remove("queue").remove("index").remove("position").apply();
     }
 
     void control(JSONObject a){
@@ -205,36 +278,154 @@ public class MainActivity extends Activity {
             f.delete();
         }
     }
+    private String currentDownloadOwner(){
+        try{
+            if(qqAuth!=null&&qqAuth.isLoggedIn()){
+                String uin=qqAuth.status().optString("uin","").trim();
+                if(!uin.isEmpty())return "qq:"+uin;
+            }
+            if(api!=null&&api.loggedIn()){
+                long aid=api.activeAccountId();
+                if(aid>0)return "ne:"+aid;
+            }
+        }catch(Exception ignored){}
+        return "guest";
+    }
     synchronized JSONArray downloads() throws Exception{
+        String owner=currentDownloadOwner();
         JSONArray list=new JSONArray();File dir=new File(getFilesDir(),"audio");File[] files=dir.listFiles((d,name)->name.endsWith(".json"));if(files!=null)for(File f:files){
             if(!new File(dir,f.getName().replace(".json",".audio")).exists())continue;
             try(InputStream in=new FileInputStream(f)){JSONObject item=new JSONObject(new String(in.readAllBytes(),java.nio.charset.StandardCharsets.UTF_8));File audioFile=new File(dir,f.getName().replace(".json",".audio"));
+                String itemOwner=item.optString("owner","").trim();
+                if(!itemOwner.isEmpty()){
+                    if(!itemOwner.equals(owner))continue;
+                }else{
+                    boolean isQQItem="qq".equals(item.optString("platform",""))||!item.optString("mid","").isEmpty();
+                    if(owner.startsWith("qq:")&&!isQQItem)continue;
+                    if(owner.startsWith("ne:")&&isQQItem)continue;
+                }
                 item.put("bytes",audioFile.length());
                 if(item.optLong("downloadedAt",0L)<=0L)item.put("downloadedAt",audioFile.lastModified());
                 list.put(item);}
         }return list;
     }
-    synchronized JSONObject download(JSONObject track)throws Exception{
+    synchronized JSONObject download(JSONObject track,long submittedSession)throws Exception{
         long id=track.getLong("id");if(id<=0)throw new Exception("歌曲无效");
         // 下载走单独的「下载音质」，与播放音质解耦。
         String quality=getSharedPreferences("player",MODE_PRIVATE).getString("download_quality",getSharedPreferences("player",MODE_PRIVATE).getString("quality","exhigh"));
-        String url=api.audioURL(id,quality);
+        boolean isQQ="qq".equals(track.optString("platform"))||!track.optString("mid").isEmpty();
+        String url;
+        String actualQuality=quality;
+        if(isQQ){
+            QQMusicAuth.ResolvedAudio ra=qqAuth.resolveAudio(track.optString("mid"),track.optString("mediaMid"),quality);
+            url=ra.url;
+            actualQuality=ra.level;
+        }else{
+            url=api.audioURL(id,quality,submittedSession);
+        }
+        String fileKey=isQQ?("qq_"+id):String.valueOf(id);
         File dir=new File(getFilesDir(),"audio");if(!dir.isDirectory()&&!dir.mkdirs())throw new IOException("下载目录创建失败");
-        File tmp=new File(dir,id+".part");HttpURLConnection con=(HttpURLConnection)new URL(url).openConnection();con.setInstanceFollowRedirects(false);con.setConnectTimeout(15000);con.setReadTimeout(30000);
+        File tmp=new File(dir,fileKey+".part");HttpURLConnection con=(HttpURLConnection)new URL(url).openConnection();con.setInstanceFollowRedirects(false);con.setConnectTimeout(15000);con.setReadTimeout(30000);
+        if(isQQ)con.setRequestProperty("Referer","https://y.qq.com/");
         try{
             if(con.getResponseCode()!=200)throw new IOException("音频下载失败");
             String type=con.getContentType();if(type!=null&&(type.contains("text")||type.contains("json")))throw new IOException("下载的内容不是音频");
             long expected=con.getContentLengthLong();long total=0;
             try(InputStream in=con.getInputStream();FileOutputStream out=new FileOutputStream(tmp)){byte[] buffer=new byte[32768];int n;while((n=in.read(buffer))!=-1){total+=n;if(total>600L*1024*1024)throw new IOException("音频文件过大");out.write(buffer,0,n);}out.getFD().sync();}
             if(total<1024||(expected>0&&total!=expected))throw new IOException("音频下载不完整");
-            File audio=new File(dir,id+".audio");if(!tmp.renameTo(audio))throw new IOException("音频保存失败");
-            track.put("quality",quality);
+            File audio=new File(dir,fileKey+".audio");if(!tmp.renameTo(audio))throw new IOException("音频保存失败");
+            track.put("quality",actualQuality);
             track.put("downloadedAt",System.currentTimeMillis());
-            android.util.AtomicFile metadata=new android.util.AtomicFile(new File(dir,id+".json"));FileOutputStream out=metadata.startWrite();
+            track.put("owner",currentDownloadOwner());
+            android.util.AtomicFile metadata=new android.util.AtomicFile(new File(dir,fileKey+".json"));FileOutputStream out=metadata.startWrite();
             try{out.write(track.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));metadata.finishWrite(out);}catch(Exception e){metadata.failWrite(out);throw e;}
             return track;
         }finally{con.disconnect();if(tmp.exists())tmp.delete();}
     }
-    @Override public void onBackPressed(){if(web!=null)evaluate("window.dispatchEvent(new Event('android-back'));");else super.onBackPressed();}
-    @Override protected void onDestroy(){destroyed=true;ui.removeCallbacksAndMessages(null);network.shutdownNow();try{unregisterReceiver(playback);}catch(Exception ignored){}if(web!=null){web.removeJavascriptInterface("KumoneNative");web.destroy();}super.onDestroy();}
+    private void embedQQWebView(String requestId, JSONObject bounds){
+        if(destroyed||rootContainer==null||web==null){reply(requestId,null,"页面已关闭");return;}
+        double rx=bounds.optDouble("rx",0),ry=bounds.optDouble("ry",0),rw=bounds.optDouble("rw",1),rh=bounds.optDouble("rh",0.6);
+        int baseW=web.getWidth()>0?web.getWidth():getResources().getDisplayMetrics().widthPixels;
+        int baseH=web.getHeight()>0?web.getHeight():getResources().getDisplayMetrics().heightPixels;
+        int left=Math.max(0,(int)Math.round(rx*baseW));
+        int top=Math.max(0,(int)Math.round(ry*baseH));
+        int width=Math.max(1,(int)Math.round(rw*baseW));
+        int height=Math.max(1,(int)Math.round(rh*baseH));
+
+        android.widget.FrameLayout.LayoutParams lp=new android.widget.FrameLayout.LayoutParams(width,height);
+        lp.leftMargin=left;
+        lp.topMargin=top;
+
+        if(qqEmbeddedWeb==null){
+            WebView wv=new WebView(this);
+            wv.setBackgroundColor(Color.WHITE);
+            WebSettings ws=wv.getSettings();
+            ws.setJavaScriptEnabled(true);
+            ws.setDomStorageEnabled(true);
+            ws.setDatabaseEnabled(true);
+            ws.setUserAgentString(QQMusicAuth.WEB_LOGIN_UA);
+            ws.setUseWideViewPort(true);
+            ws.setLoadWithOverviewMode(true);
+            ws.setSupportZoom(true);
+            ws.setBuiltInZoomControls(true);
+            ws.setDisplayZoomControls(false);
+            android.webkit.CookieManager cm=android.webkit.CookieManager.getInstance();
+            cm.setAcceptCookie(true);
+            cm.setAcceptThirdPartyCookies(wv,true);
+            wv.setWebViewClient(new WebViewClient(){
+                @Override public boolean shouldOverrideUrlLoading(WebView view,WebResourceRequest req){
+                    String scheme=req.getUrl().getScheme();
+                    if("http".equalsIgnoreCase(scheme)||"https".equalsIgnoreCase(scheme))return false;
+                    try{startActivity(new Intent(Intent.ACTION_VIEW,req.getUrl()));}catch(Exception ignored){}
+                    return true;
+                }
+            });
+            qqEmbeddedWeb=wv;
+            rootContainer.addView(wv,lp);
+            wv.loadUrl(QQMusicAuth.WEB_LOGIN_URL);
+        }else{
+            qqEmbeddedWeb.setLayoutParams(lp);
+            qqEmbeddedWeb.setVisibility(View.VISIBLE);
+        }
+        reply(requestId,new JSONObject(),null);
+    }
+
+    private void syncQQWebView(String requestId){
+        android.webkit.CookieManager cm=android.webkit.CookieManager.getInstance();
+        cm.flush();
+        Map<String,String> merged=new LinkedHashMap<>();
+        for(String domain:new String[]{"https://y.qq.com/","https://c.y.qq.com/","https://u.y.qq.com/","https://qq.com/","https://ptlogin2.qq.com/"}){
+            merged.putAll(QQMusicAuth.parseCookieString(cm.getCookie(domain)));
+        }
+        network.execute(()->{
+            try{
+                JSONObject status=qqAuth.loginWithMergedCookies(merged,api.savedAccountCount());
+                api.deactivateForSwitch();
+                ui.post(()->{
+                    closeQQWebView();
+                    resetPlaybackAfterAccountChange();
+                    reply(requestId,status,null);
+                });
+            }catch(Exception e){
+                reply(requestId,null,e.getMessage()==null?"读取登录状态失败，请重试":e.getMessage());
+            }
+        });
+    }
+
+    private void closeQQWebView(){
+        if(qqEmbeddedWeb!=null){
+            try{
+                if(rootContainer!=null)rootContainer.removeView(qqEmbeddedWeb);
+                qqEmbeddedWeb.stopLoading();
+                qqEmbeddedWeb.destroy();
+            }catch(Exception ignored){}
+            qqEmbeddedWeb=null;
+        }
+    }
+
+    @Override public void onBackPressed(){
+        if(qqEmbeddedWeb!=null&&qqEmbeddedWeb.canGoBack()){qqEmbeddedWeb.goBack();return;}
+        if(web!=null)evaluate("window.dispatchEvent(new Event('android-back'));");else super.onBackPressed();
+    }
+    @Override protected void onDestroy(){destroyed=true;ui.removeCallbacksAndMessages(null);network.shutdownNow();try{unregisterReceiver(playback);}catch(Exception ignored){}closeQQWebView();if(web!=null){web.removeJavascriptInterface("KumoneNative");web.destroy();}super.onDestroy();}
 }

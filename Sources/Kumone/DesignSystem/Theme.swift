@@ -1,15 +1,79 @@
 import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#elseif canImport(AppKit)
+import AppKit
+#endif
 
 /// Design tokens: color, radius, spacing, layout metrics.
 enum Theme {
-    /// Accent red, tuned slightly warmer for macOS.
-    static let accent = Color(red: 0.925, green: 0.286, blue: 0.286) // #EC4949
-    static let accentDeep = Color(red: 0.788, green: 0.161, blue: 0.161) // #C92929
+    /// Set by `QQMusicAuth` whenever QQ Music is the active signed-in platform.
+    nonisolated(unsafe) static var isQQActive = false
 
-    static let accentGradient = LinearGradient(
-        colors: [Color(red: 0.973, green: 0.357, blue: 0.357), accentDeep],
-        startPoint: .topLeading, endPoint: .bottomTrailing
-    )
+    /// Heart / favorite color: pink-red (#FF4D6D) in QQ Music mode, Theme.accent in NetEase mode.
+    static var heartColor: Color {
+        isQQActive ? Color(red: 1.0, green: 77 / 255, blue: 109 / 255) : accent
+    }
+
+    private static let neteaseAccent = Color(red: 0.925, green: 0.286, blue: 0.286) // #EC4949
+    private static let neteaseAccentDeep = Color(red: 0.788, green: 0.161, blue: 0.161) // #C92929
+
+    private static let qqAccent: Color = {
+        #if canImport(UIKit)
+        Color(UIColor { traits in
+            traits.userInterfaceStyle == .dark
+                ? UIColor(red: 31 / 255, green: 168 / 255, blue: 98 / 255, alpha: 1) // #1FA862
+                : UIColor(red: 39 / 255, green: 192 / 255, blue: 114 / 255, alpha: 1) // #27C072
+        })
+        #elseif canImport(AppKit)
+        Color(NSColor(name: nil) { appearance in
+            let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            return isDark
+                ? NSColor(srgbRed: 31 / 255, green: 168 / 255, blue: 98 / 255, alpha: 1) // #1FA862
+                : NSColor(srgbRed: 39 / 255, green: 192 / 255, blue: 114 / 255, alpha: 1) // #27C072
+        })
+        #else
+        Color(red: 39 / 255, green: 192 / 255, blue: 114 / 255) // #27C072
+        #endif
+    }()
+
+    private static let qqAccentDeep: Color = {
+        #if canImport(UIKit)
+        Color(UIColor { traits in
+            traits.userInterfaceStyle == .dark
+                ? UIColor(red: 23 / 255, green: 136 / 255, blue: 78 / 255, alpha: 1) // #17884E
+                : UIColor(red: 31 / 255, green: 168 / 255, blue: 98 / 255, alpha: 1) // #1FA862
+        })
+        #elseif canImport(AppKit)
+        Color(NSColor(name: nil) { appearance in
+            let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            return isDark
+                ? NSColor(srgbRed: 23 / 255, green: 136 / 255, blue: 78 / 255, alpha: 1) // #17884E
+                : NSColor(srgbRed: 31 / 255, green: 168 / 255, blue: 98 / 255, alpha: 1) // #1FA862
+        })
+        #else
+        Color(red: 31 / 255, green: 168 / 255, blue: 98 / 255) // #1FA862
+        #endif
+    }()
+
+    private static let qqAccentLight = Color(red: 52 / 255, green: 211 / 255, blue: 130 / 255) // #34D382
+
+    /// Platform accent: QQ Music green (#27C072 / #1FA862) when signed in with QQ Music, NetEase red (#EC4949) otherwise.
+    static var accent: Color { isQQActive ? qqAccent : neteaseAccent }
+    static var accentDeep: Color { isQQActive ? qqAccentDeep : neteaseAccentDeep }
+
+    static var accentGradient: LinearGradient {
+        if isQQActive {
+            return LinearGradient(
+                colors: [qqAccentLight, qqAccentDeep],
+                startPoint: .topLeading, endPoint: .bottomTrailing
+            )
+        }
+        return LinearGradient(
+            colors: [Color(red: 0.973, green: 0.357, blue: 0.357), neteaseAccentDeep],
+            startPoint: .topLeading, endPoint: .bottomTrailing
+        )
+    }
 
     enum Radius {
         static let badge: CGFloat = 4

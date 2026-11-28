@@ -42,6 +42,11 @@ enum ArtworkPalette {
     }
 
     @MainActor
+    static func cachedCollection(cacheKey: String, aspect: Int, style: CollectionGradientStyle) -> ArtworkColors? {
+        cache["collection|\(aspect)|\(style.rawValue)|" + cacheKey]
+    }
+
+    @MainActor
     static func collection(from image: PlatformImage, cacheKey: String, aspect: Int, style: CollectionGradientStyle) -> ArtworkColors {
         let key = "collection|\(aspect)|\(style.rawValue)|" + cacheKey
         if let cached = cache[key] { return cached }

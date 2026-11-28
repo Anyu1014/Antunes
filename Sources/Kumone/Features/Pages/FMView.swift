@@ -4,6 +4,7 @@ import SwiftUI
 struct FMView: View {
     @EnvironmentObject private var player: PlayerService
     @EnvironmentObject private var account: AccountStore
+    @ObservedObject private var qqAuth = QQMusicAuth.shared
     @Environment(\.openLogin) private var openLogin
     @Environment(\.colorScheme) private var colorScheme
     #if os(iOS)
@@ -24,7 +25,7 @@ struct FMView: View {
     var body: some View {
         ZStack {
             backdrop
-            if account.hasAuthCookie {
+            if account.hasAuthCookie || qqAuth.isLoggedIn {
                 content
             } else {
                 loginPrompt

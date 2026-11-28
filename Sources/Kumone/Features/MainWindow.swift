@@ -9,6 +9,7 @@ struct MainWindow: View {
     @EnvironmentObject private var account: AccountStore
     @EnvironmentObject private var settings: SettingsManager
     @EnvironmentObject private var toasts: ToastCenter
+    @ObservedObject private var qqAuth = QQMusicAuth.shared
 
     /// Whether the main window is on screen at all — the page is put away
     /// while it is not (miniaturised or hidden), see the overlay below.

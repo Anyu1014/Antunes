@@ -18,6 +18,7 @@ export function movePlaylistTrack(tracks, id, anchor, after) {
 }
 export function imageURL(value, size = 384) {
   if (!value) return '';
+  if (typeof value === 'string' && value.startsWith('data:image/')) return value;
   try {
     const u=new URL(value);
     if(!['https:','http:'].includes(u.protocol))return '';
@@ -32,7 +33,11 @@ export function imageURL(value, size = 384) {
 }
 export function track(raw) {
   const t = raw.simpleSong || raw.song || raw;
-  return {id:Number(t.id),name:t.name||'未知歌曲',artist:t.artist||((t.ar||t.artists||[]).map(a=>a.name).join(' / ')),artists:t.ar||t.artists||[],album:t.al||t.album||{},cover:t.cover||(t.al||t.album||{}).picUrl||'',duration:Number(t.dt||t.duration||0),fee:Number(t.fee||0)};
+  const out = {id:Number(t.id),name:t.name||'未知歌曲',artist:t.artist||((t.ar||t.artists||[]).map(a=>a.name).join(' / ')),artists:t.ar||t.artists||[],album:t.al||t.album||{},cover:t.cover||(t.al||t.album||{}).picUrl||'',duration:Number(t.dt||t.duration||0),fee:Number(t.fee||0)};
+  if(t.platform)out.platform=t.platform;
+  if(t.mid)out.mid=t.mid;
+  if(t.mediaMid)out.mediaMid=t.mediaMid;
+  return out;
 }
 export function uniqueTracks(items) { const seen=new Set(); return items.map(track).filter(t=>Number.isSafeInteger(t.id)&&t.id>0&&!seen.has(t.id)&&seen.add(t.id)); }
 // A partial detail response may omit the album altogether. Never reuse its

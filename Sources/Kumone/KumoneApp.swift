@@ -8,6 +8,7 @@ public struct KumoneApp: App {
 
     @StateObject private var player = PlayerService.shared
     @StateObject private var account = AccountStore.shared
+    @StateObject private var qqAuth = QQMusicAuth.shared
     @StateObject private var settings = SettingsManager.shared
     @StateObject private var toasts = ToastCenter.shared
     @StateObject private var shortcuts = ShortcutManager.shared

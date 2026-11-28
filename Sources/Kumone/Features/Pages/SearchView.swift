@@ -111,6 +111,8 @@ final class SearchViewModel: ObservableObject {
 struct SearchView: View {
     @StateObject private var model: SearchViewModel
     @State private var searchText: String = ""
+    @EnvironmentObject private var account: AccountStore
+    @ObservedObject private var qqAuth = QQMusicAuth.shared
     @Environment(\.closeSearch) private var closeSearch
 
     init(query: String) {
@@ -119,6 +121,9 @@ struct SearchView: View {
     }
 
     var body: some View {
+        if qqAuth.isLoggedIn && !account.hasAuthCookie {
+            QQSearchView(query: searchText)
+        } else {
         searchContent
         #if os(iOS)
         // iPad enters SearchView from the sidebar, where the desktop window
@@ -163,6 +168,7 @@ struct SearchView: View {
         #endif
         .task(id: model.tab) {
             await model.load(tab: model.tab)
+        }
         }
     }
 

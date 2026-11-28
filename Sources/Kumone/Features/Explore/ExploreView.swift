@@ -83,8 +83,13 @@ final class ExploreViewModel: ObservableObject {
 struct ExploreView: View {
     @StateObject private var model = ExploreViewModel.shared
     @EnvironmentObject private var player: PlayerService
+    @EnvironmentObject private var account: AccountStore
+    @ObservedObject private var qqAuth = QQMusicAuth.shared
 
     var body: some View {
+        if qqAuth.isLoggedIn && !account.hasAuthCookie {
+            QQExploreView()
+        } else {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 20) {
                 categoryChips
@@ -135,6 +140,7 @@ struct ExploreView: View {
             if model.playlists.isEmpty, model.toplists.isEmpty {
                 await model.loadMore()
             }
+        }
         }
     }
 

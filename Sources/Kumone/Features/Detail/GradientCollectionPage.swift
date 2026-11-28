@@ -45,13 +45,89 @@ struct GradientCollectionPage<Tools: View, Rows: View>: View {
     @ViewBuilder var tools: () -> Tools
     @ViewBuilder var rows: () -> Rows
 
-    @State private var image: PlatformImage? = nil
-    @State private var palette = ArtworkColors.collectionFallback
+    @State private var image: PlatformImage?
+    @State private var palette: ArtworkColors
+    @State private var hasPalette: Bool
     @State private var flowCoverAspect = 0
     @State private var showDescription = false
+    @Environment(\.colorScheme) private var systemColorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     /// 迷你播放条矩形（屏幕坐标）：封面正方形取底边，文字块停在它上沿。
     @Environment(\.miniPlayerFrame) private var miniPlayerFrame
+
+    @MainActor
+    init(
+        width: CGFloat,
+        landscapeLeftWidth: CGFloat?,
+        coverURL: URL?,
+        style: CollectionGradientStyle,
+        portraitSquareCover: Bool = false,
+        title: String,
+        author: String?,
+        authorLink: Destination? = nil,
+        description: String?,
+        editDescription: (() -> Void)? = nil,
+        isFavorite: Bool = false,
+        canPlay: Bool = true,
+        play: @escaping () -> Void,
+        favorite: (() -> Void)? = nil,
+        searchLabel: LocalizedStringKey = "在歌单内查找",
+        search: (() -> Void)? = nil,
+        @ViewBuilder tools: @escaping () -> Tools,
+        @ViewBuilder rows: @escaping () -> Rows
+    ) {
+        self.width = width
+        self.landscapeLeftWidth = landscapeLeftWidth
+        self.coverURL = coverURL
+        self.style = style
+        self.portraitSquareCover = portraitSquareCover
+        self.title = title
+        self.author = author
+        self.authorLink = authorLink
+        self.description = description
+        self.editDescription = editDescription
+        self.isFavorite = isFavorite
+        self.canPlay = canPlay
+        self.play = play
+        self.favorite = favorite
+        self.searchLabel = searchLabel
+        self.search = search
+        self.tools = tools
+        self.rows = rows
+
+        let initialAspect: Int
+        if landscapeLeftWidth != nil {
+            initialAspect = style == .flow && !portraitSquareCover ? 0 : 100
+        } else if portraitSquareCover {
+            initialAspect = 100
+        } else {
+            let coverHeight = min(max(260, width), 520)
+            initialAspect = max(1, Int((width / coverHeight * 100).rounded()))
+        }
+
+        var resolvedImage: PlatformImage? = nil
+        var resolvedPalette: ArtworkColors = .collectionFallback
+        var resolved = false
+        if let coverURL {
+            if let mem = ImageCache.shared.memoryImage(for: coverURL) {
+                resolvedImage = mem
+            } else if coverURL.isFileURL, let data = try? Data(contentsOf: coverURL), let img = PlatformImage(data: data) {
+                resolvedImage = img
+            }
+            if initialAspect > 0 {
+                if let cached = ArtworkPalette.cachedCollection(cacheKey: coverURL.absoluteString, aspect: initialAspect, style: style) {
+                    resolvedPalette = cached
+                    resolved = true
+                } else if let img = resolvedImage {
+                    resolvedPalette = ArtworkPalette.collection(from: img, cacheKey: coverURL.absoluteString, aspect: initialAspect, style: style)
+                    resolved = true
+                }
+            }
+        }
+        _image = State(initialValue: resolvedImage)
+        _palette = State(initialValue: resolvedPalette)
+        _hasPalette = State(initialValue: resolved)
+    }
 
     private var heroAccent: Color { portraitSquareCover ? (palette.heroAccent ?? palette.secondary) : palette.secondary }
     private var coverHeight: CGFloat { min(max(260, width), 520) }
@@ -125,10 +201,10 @@ struct GradientCollectionPage<Tools: View, Rows: View>: View {
                 .ignoresSafeArea(.container, edges: .top)
             }
         }
-        .background(palette.primary.ignoresSafeArea())
-        .environment(\.colorScheme, palette.isLight ? .light : .dark)
+        .background((hasPalette ? palette.primary : Platform.windowBackgroundColor).ignoresSafeArea())
+        .environment(\.colorScheme, hasPalette ? (palette.isLight ? .light : .dark) : systemColorScheme)
         .toolbarBackground(.hidden, for: .navigationBar)
-        .toolbarColorScheme(palette.isLight ? .light : .dark, for: .navigationBar)
+        .modifier(CollectionNavigationBarScheme(scheme: hasPalette ? (palette.isLight ? .light : .dark) : nil))
         .compatSymmetricTopEdgeEffect()
         .toolbar {
             if landscapeLeftWidth != nil {
@@ -157,16 +233,30 @@ struct GradientCollectionPage<Tools: View, Rows: View>: View {
             guard let coverURL else {
                 image = nil
                 palette = .collectionFallback
+                hasPalette = false
                 return
             }
             let aspect = coverAspect
             guard aspect > 0 else { return }
-            let decoded = await ImageCache.shared.image(for: coverURL)
+            let decoded: PlatformImage?
+            if let mem = ImageCache.shared.memoryImage(for: coverURL) {
+                decoded = mem
+            } else if coverURL.isFileURL, let data = try? Data(contentsOf: coverURL), let local = PlatformImage(data: data) {
+                decoded = local
+            } else {
+                decoded = await ImageCache.shared.image(for: coverURL)
+            }
             guard !Task.isCancelled else { return }
-            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.22)) {
+            let nextPalette = decoded.map { ArtworkPalette.collection(from: $0, cacheKey: coverURL.absoluteString, aspect: aspect, style: style) }
+                ?? .collectionFallback
+            if hasPalette && palette == nextPalette && image != nil {
+                if image !== decoded { image = decoded }
+                return
+            }
+            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.25)) {
                 image = decoded
-                palette = decoded.map { ArtworkPalette.collection(from: $0, cacheKey: coverURL.absoluteString, aspect: aspect, style: style) }
-                    ?? .collectionFallback
+                palette = nextPalette
+                hasPalette = decoded != nil
             }
         }
         .sheet(isPresented: $showDescription) {
@@ -380,7 +470,7 @@ struct GradientCollectionPage<Tools: View, Rows: View>: View {
             .accessibilityLabel("播放全部")
             Button { favorite?() } label: {
                 Image(systemName: isFavorite ? "heart.fill" : "heart")
-                    .foregroundStyle(isFavorite ? palette.secondary : Color.primary)
+                    .foregroundStyle(isFavorite ? (Theme.isQQActive ? Theme.heartColor : palette.secondary) : Color.primary)
                     .frame(width: 90, height: 44)
                     .background(palette.secondary.opacity(0.12), in: Capsule())
             }
@@ -441,6 +531,21 @@ struct GradientCollectionPage<Tools: View, Rows: View>: View {
                 ], startPoint: .top, endPoint: .bottom)
             }
             .frame(width: width, height: coverHeight)
+        }
+    }
+}
+
+/// Avoids forcing `toolbarColorScheme` on iOS 26+ Liquid Glass, where overriding
+/// the shared navigation bar scheme causes top buttons to flash light/dark on
+/// push and pop transitions.
+private struct CollectionNavigationBarScheme: ViewModifier {
+    let scheme: ColorScheme?
+
+    func body(content: Content) -> some View {
+        if #available(iOS 26.0, *) {
+            content
+        } else {
+            content.toolbarColorScheme(scheme, for: .navigationBar)
         }
     }
 }

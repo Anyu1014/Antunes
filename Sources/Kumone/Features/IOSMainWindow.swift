@@ -5,6 +5,7 @@ import SwiftUI
 public struct IOSMainWindow: View {
     @StateObject private var player = PlayerService.shared
     @StateObject private var account = AccountStore.shared
+    @StateObject private var qqAuth = QQMusicAuth.shared
     @StateObject private var settings = SettingsManager.shared
     @AppStorage("tabBarShowsLabels") private var showsTabBarLabels = false
     @StateObject private var toasts = ToastCenter.shared
@@ -87,6 +88,14 @@ public struct IOSMainWindow: View {
             }
             .onChange(of: selectedTab) { tab in
                 if tab != .search { previousTab = tab }
+            }
+            .onChange(of: account.authenticatedAccountID) { _ in
+                homePath.removeAll()
+                explorePath.removeAll()
+                fmPath.removeAll()
+                searchPath.removeAll()
+                libraryPath.removeAll()
+                iPadPath.removeAll()
             }
             .onChange(of: bottomBarLyrics) { new in lyricsOpen = new }
             .onChange(of: settings.homeSectionVisibility) { _ in ensureVisibleTab() }
@@ -637,6 +646,10 @@ public struct IOSMainWindow: View {
                         .font(.system(size: 20, weight: .semibold))
                         .foregroundStyle(.secondary)
                 } else if let raw = account.profile?.avatarUrl, let url = URL(string: raw) {
+                    CachedAsyncImage(url: url, animated: false) {
+                        Color.clear
+                    }
+                } else if QQMusicAuth.shared.isLoggedIn, let url = URL(string: QQMusicAuth.shared.avatarURL) {
                     CachedAsyncImage(url: url, animated: false) {
                         Color.clear
                     }
@@ -1276,8 +1289,13 @@ struct IOSLibraryView: View {
         case "liked":
             if let liked = account.likedSongsPlaylist {
                 NavigationLink(value: Destination.playlist(liked.id)) {
-                    Label("我喜欢的音乐", systemImage: "heart.fill")
-                        .foregroundStyle(Theme.accent)
+                    Label {
+                        Text("我喜欢的音乐")
+                            .foregroundStyle(.primary)
+                    } icon: {
+                        Image(systemName: "heart.fill")
+                            .foregroundStyle(Color(red: 1.0, green: 77 / 255, blue: 109 / 255))
+                    }
                 }
             }
         case "daily":
@@ -1312,6 +1330,7 @@ struct IOSLibraryView: View {
     @Environment(\.presentSettingsSheet) private var presentSettingsSheet
     @Environment(\.openSearch) private var openSearch
     @EnvironmentObject private var settings: SettingsManager
+    @ObservedObject private var qqAuth = QQMusicAuth.shared
     @State private var showNewPlaylist = false
     @State private var newPlaylistName = ""
 
@@ -1396,6 +1415,11 @@ struct IOSLibraryView: View {
                 newPlaylistName = ""
                 guard !name.isEmpty else { return }
                 Task {
+                    if !account.hasAuthCookie && qqAuth.isLoggedIn {
+                        let created = try? await qqAuth.createPlaylist(name: name)
+                        ToastCenter.shared.show(created != nil ? "已创建歌单「\(name)」" : "创建歌单失败")
+                        return
+                    }
                     do {
                         try await MusicAPI.createPlaylist(name: name, isPrivate: false)
                         await account.refreshLibrary()
@@ -1442,6 +1466,32 @@ struct IOSLibraryView: View {
                         }
                     }
                     .padding(.vertical, 4)
+                } else if qqAuth.isLoggedIn {
+                    HStack(spacing: 14) {
+                        if let url = URL(string: qqAuth.avatarURL), !qqAuth.avatarURL.isEmpty {
+                            CachedAsyncImage(url: url)
+                                .frame(width: 52, height: 52)
+                                .clipShape(Circle())
+                        } else {
+                            Image(systemName: "person.fill")
+                                .font(.system(size: 25))
+                                .foregroundStyle(Theme.accent)
+                                .frame(width: 52, height: 52)
+                                .background(Color.primary.opacity(0.06), in: Circle())
+                        }
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(qqAuth.nickname.isEmpty ? "QQ音乐用户" : qqAuth.nickname)
+                                .font(.headline)
+                            Text(settings.displayedQQProfileBio(uin: qqAuth.uin, vipBadge: qqAuth.vipBadge))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
+                    .padding(.vertical, 4)
+                    .task(id: qqAuth.uin) {
+                        await qqAuth.refreshLibrary()
+                    }
                 } else {
                     Button {
                         showLogin = true
@@ -1466,6 +1516,130 @@ struct IOSLibraryView: View {
                     }
                 }
             }
+            }
+
+            if !account.hasAuthCookie && qqAuth.isLoggedIn {
+                if columns != .right {
+                    Section("我的音乐") {
+                        ForEach(libraryRowOrder, id: \.self) { key in
+                            switch key {
+                            case "liked":
+                                if libraryShowsLiked, let liked = qqAuth.likedPlaylist {
+                                    NavigationLink {
+                                        QQPlaylistDetailView(playlist: liked)
+                                    } label: {
+                                        HStack {
+                                            Label {
+                                                Text("我喜欢的音乐")
+                                                    .foregroundStyle(.primary)
+                                            } icon: {
+                                                Image(systemName: "heart.fill")
+                                                    .foregroundStyle(Color(red: 1.0, green: 77 / 255, blue: 109 / 255))
+                                            }
+                                            Spacer()
+                                            Text("\(liked.trackCount) 首")
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                        }
+                                    }
+                                }
+                            case "daily":
+                                if libraryShowsDaily {
+                                    NavigationLink(value: Destination.daily) {
+                                        Label { Text("每日推荐") } icon: { Image(systemName: "calendar").foregroundStyle(.primary) }
+                                    }
+                                }
+                            case "recents":
+                                if libraryShowsRecents {
+                                    NavigationLink(value: Destination.recents) {
+                                        Label { Text("最近播放") } icon: { Image(systemName: "clock.fill").foregroundStyle(.primary) }
+                                    }
+                                }
+                            case "rank":
+                                NavigationLink(value: Destination.listeningRank) {
+                                    Label { Text("听歌排行") } icon: { Image(systemName: "chart.bar.xaxis").foregroundStyle(.primary) }
+                                }
+                            case "collections":
+                                if libraryShowsCollections {
+                                    NavigationLink(value: Destination.collections) {
+                                        Label { Text("我的收藏") } icon: { Image(systemName: "star.fill").foregroundStyle(.primary) }
+                                    }
+                                }
+                            case "downloads":
+                                if libraryShowsDownloads {
+                                    NavigationLink(value: Destination.downloaded) {
+                                        Label { Text("我的下载") } icon: { Image(systemName: "arrow.down.circle.fill").foregroundStyle(.primary) }
+                                    }
+                                }
+                            case "cloud":
+                                if libraryShowsCloud {
+                                    NavigationLink(value: Destination.cloud) {
+                                        Label { Text("音乐云盘") } icon: { Image(systemName: "icloud.fill").foregroundStyle(.primary) }
+                                    }
+                                }
+                            default:
+                                EmptyView()
+                            }
+                        }
+                    }
+                }
+                if columns != .left, libraryShowsCreatedPlaylists, !qqAuth.createdPlaylists.isEmpty {
+                    Section {
+                        ForEach(qqAuth.createdPlaylists) { playlist in
+                            NavigationLink {
+                                QQPlaylistDetailView(playlist: playlist)
+                            } label: {
+                                HStack(spacing: 10) {
+                                    CachedAsyncImage(url: URL(string: playlist.coverURL), animated: false)
+                                        .frame(width: 32, height: 32)
+                                        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        Text(playlist.name)
+                                            .font(.system(size: 14))
+                                            .lineLimit(1)
+                                        Text("\(playlist.trackCount) 首")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                            }
+                        }
+                    } header: {
+                        HStack {
+                            Text("创建的歌单")
+                            Spacer()
+                            Button {
+                                showNewPlaylist = true
+                            } label: {
+                                Image(systemName: "plus")
+                                    .font(.system(size: 13, weight: .semibold))
+                            }
+                        }
+                    }
+                }
+                if columns != .left, libraryShowsCollectedPlaylists, !qqAuth.collectedPlaylists.isEmpty {
+                    Section("收藏的歌单") {
+                        ForEach(qqAuth.collectedPlaylists) { playlist in
+                            NavigationLink {
+                                QQPlaylistDetailView(playlist: playlist)
+                            } label: {
+                                HStack(spacing: 10) {
+                                    CachedAsyncImage(url: URL(string: playlist.coverURL), animated: false)
+                                        .frame(width: 32, height: 32)
+                                        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        Text(playlist.name)
+                                            .font(.system(size: 14))
+                                            .lineLimit(1)
+                                        Text("\(playlist.trackCount) 首")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
 
             if account.hasAuthCookie {

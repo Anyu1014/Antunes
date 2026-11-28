@@ -23,6 +23,9 @@ final class MusicApi {
     static synchronized MusicApi shared(Context context) throws Exception { if(shared==null)shared=new MusicApi(context.getApplicationContext());return shared; }
     private final SharedPreferences prefs;
     private JSONObject cookies;
+    private long activeAccountId;
+    private String loginAttempt;
+    private JSONObject loginCandidate;
     private long epoch = 0;
     static final int MAX_COVER_BYTES = 768 * 1024;
     private static final Set<String> PATHS = Set.of(
@@ -46,6 +49,7 @@ final class MusicApi {
         if (device.isEmpty()) { byte[] b = new byte[26]; new SecureRandom().nextBytes(b); prefs.edit().putString("device", RequestCrypto.hex(b).toUpperCase(Locale.ROOT)).commit(); }
         String saved = prefs.getString("auth", "");
         cookies = saved.isEmpty() ? new JSONObject() : new JSONObject(open(saved));
+        activeAccountId = loggedIn() ? prefs.getLong("active-account", 0) : 0;
     }
     private SecretKey key() throws Exception {
         KeyStore ks = KeyStore.getInstance("AndroidKeyStore"); ks.load(null);
@@ -70,9 +74,199 @@ final class MusicApi {
         if (!prefs.edit().putString("auth", encoded).commit()) throw new IOException("登录状态保存失败");
         cookies = value;
     }
-    synchronized void logout() throws Exception { saveCookies(new JSONObject()); epoch++; }
-    synchronized JSONObject status() throws JSONException { return new JSONObject().put("loggedIn", loggedIn()); }
-    JSONObject cookieLogin(String raw) throws Exception {
+    private JSONArray readAccounts() throws Exception {
+        String encoded = prefs.getString("saved-accounts", "");
+        return encoded.isEmpty() ? new JSONArray() : new JSONArray(open(encoded));
+    }
+
+    static JSONArray updatingAccounts(JSONArray accounts, JSONObject profile, JSONObject authentication) throws Exception {
+        return updatingAccounts(accounts, profile, authentication, 0);
+    }
+
+    static JSONArray updatingAccounts(JSONArray accounts, JSONObject profile, JSONObject authentication, int otherPlatformCount) throws Exception {
+        long id = profile.optLong("userId");
+        if (id <= 0 || authentication.optString("MUSIC_U").isEmpty()) throw new IOException("需要登录");
+        String avatarUrl = profile.optString("avatarUrl", "");
+        JSONObject record = new JSONObject().put("id", id).put("nickname", profile.optString("nickname")).put("avatarUrl", avatarUrl).put("auth", authentication);
+        for (int i = 0; i < accounts.length(); i++) {
+            JSONObject existing = accounts.getJSONObject(i);
+            if (existing.getLong("id") == id) {
+                if (avatarUrl.isEmpty()) record.put("avatarUrl", existing.optString("avatarUrl", ""));
+                return accounts.put(i, record);
+            }
+        }
+        if (accounts.length() + otherPlatformCount >= 3) throw new IOException("最多保存三个账号，请先移除一个");
+        return accounts.put(record);
+    }
+
+    synchronized int savedAccountCount() {
+        try { return readAccounts().length(); } catch (Exception e) { return 0; }
+    }
+
+    synchronized long activeAccountId() {
+        return loggedIn() ? activeAccountId : 0L;
+    }
+
+    synchronized void deactivateForSwitch() throws Exception {
+        if (loggedIn() || activeAccountId > 0) {
+            JSONArray accounts = readAccounts();
+            if (activeAccountId > 0 && loggedIn()) {
+                for (int i = 0; i < accounts.length(); i++) {
+                    JSONObject entry = accounts.getJSONObject(i);
+                    if (entry.getLong("id") == activeAccountId) {
+                        entry.put("auth", cookies);
+                        break;
+                    }
+                }
+            }
+            commitAccounts(accounts, new JSONObject(), 0);
+            loginAttempt = null;
+            loginCandidate = null;
+            epoch++;
+        }
+    }
+
+    private void commitAccounts(JSONArray accounts, JSONObject authentication, long id) throws Exception {
+        if (!prefs.edit().putString("saved-accounts", seal(accounts.toString()))
+                .putString("auth", seal(authentication.toString())).putLong("active-account", id).commit()) {
+            throw new IOException("登录状态保存失败");
+        }
+        cookies = authentication;
+        activeAccountId = id;
+    }
+
+    synchronized JSONArray listAccounts() throws Exception {
+        JSONArray saved = readAccounts(), result = new JSONArray();
+        for (int i = 0; i < saved.length(); i++) {
+            JSONObject entry = saved.getJSONObject(i);
+            long id = entry.getLong("id");
+            result.put(new JSONObject()
+                .put("id", id)
+                .put("nickname", entry.optString("nickname"))
+                .put("avatarUrl", entry.optString("avatarUrl", ""))
+                .put("active", loggedIn() && id == activeAccountId)
+                .put("platform", "netease"));
+        }
+        return result;
+    }
+
+    private static JSONArray withoutAccount(JSONArray accounts, long id) throws JSONException {
+        JSONArray result = new JSONArray();
+        for (int i = 0; i < accounts.length(); i++) {
+            JSONObject entry = accounts.getJSONObject(i);
+            if (entry.getLong("id") != id) result.put(entry);
+        }
+        return result;
+    }
+
+    synchronized void removeAccount(long id, long submittedSession) throws Exception {
+        requireSession(submittedSession);
+        if (id <= 0 || id == activeAccountId) throw new IOException("请先切换或退出当前账号");
+        commitAccounts(withoutAccount(readAccounts(), id), cookies, activeAccountId);
+    }
+
+    private void requireSession(long submittedSession) throws IOException {
+        if (submittedSession != epoch) throw new IOException("登录状态已改变，请重试");
+    }
+
+    synchronized void logout(long submittedSession) throws Exception {
+        requireSession(submittedSession);
+        commitAccounts(withoutAccount(readAccounts(), activeAccountId), new JSONObject(), 0);
+        loginAttempt = null;
+        loginCandidate = null;
+        epoch++;
+    }
+
+    synchronized JSONObject status() throws JSONException {
+        return new JSONObject().put("loggedIn", loggedIn()).put("accountSwitching", true);
+    }
+
+    JSONObject switchAccount(long id, long submittedSession) throws Exception {
+        JSONObject candidate = null;
+        synchronized (this) {
+            requireSession(submittedSession);
+            JSONArray accounts = readAccounts();
+            for (int i = 0; i < accounts.length(); i++) {
+                JSONObject entry = accounts.getJSONObject(i);
+                if (entry.getLong("id") == id) candidate = entry.getJSONObject("auth");
+            }
+        }
+        if (candidate == null) throw new IOException("未找到已保存的账号");
+        return verifyAndInstall(candidate, id, submittedSession, null, 0);
+    }
+
+    private JSONObject verifyAndInstall(JSONObject candidate, long expectedId, long submittedSession, String attempt, int otherPlatformCount) throws Exception {
+        if (candidate.optString("MUSIC_U").isEmpty()) throw new IOException("登录尚未确认，请重试");
+        JSONObject result = transport("/nuser/account/get", new JSONObject(), candidate, -1, false, true);
+        JSONObject profile = result.optJSONObject("profile");
+        if (profile == null || profile.optLong("userId") <= 0
+                || (expectedId > 0 && profile.optLong("userId") != expectedId)) {
+            throw new IOException("登录已失效，请重新登录此账号");
+        }
+        synchronized (this) {
+            requireSession(submittedSession);
+            if (attempt != null) requireLoginAttempt(attempt);
+            JSONArray accounts = readAccounts();
+            boolean stillSaved = expectedId == 0;
+            for (int i = 0; i < accounts.length(); i++) {
+                JSONObject entry = accounts.getJSONObject(i);
+                long entryId = entry.getLong("id");
+                if (entryId == expectedId) stillSaved = true;
+                // Keep the active slot's latest refreshed credentials before replacing it.
+                if (entryId == activeAccountId && loggedIn()) entry.put("auth", cookies);
+            }
+            if (!stillSaved) throw new IOException("未找到已保存的账号");
+            commitAccounts(updatingAccounts(accounts, profile, candidate, otherPlatformCount), candidate, profile.getLong("userId"));
+            loginAttempt = null;
+            loginCandidate = null;
+            epoch++;
+        }
+        return result;
+    }
+
+    synchronized void beginLogin(String attempt, long submittedSession) throws IOException {
+        requireSession(submittedSession);
+        if (attempt.length() != 36) throw new IOException("无效的登录操作");
+        loginAttempt = attempt;
+        loginCandidate = new JSONObject();
+    }
+
+    synchronized void cancelLogin(String attempt) {
+        if (attempt.equals(loginAttempt)) {
+            loginAttempt = null;
+            loginCandidate = null;
+        }
+    }
+
+    private void requireLoginAttempt(String attempt) throws IOException {
+        if (!attempt.equals(loginAttempt)) throw new IOException("登录已取消，请重试");
+    }
+
+    private synchronized JSONObject loginCredentials(String attempt, long submittedSession) throws Exception {
+        requireSession(submittedSession);
+        requireLoginAttempt(attempt);
+        return new JSONObject(loginCandidate.toString());
+    }
+
+    JSONObject loginRequest(String path, JSONObject payload, String attempt, long submittedSession) throws Exception {
+        if (!Set.of("/login/qrcode/unikey", "/login/qrcode/client/login", "/sms/captcha/sent", "/w/login/cellphone").contains(path)) {
+            throw new IOException("无效的登录操作");
+        }
+        JSONObject candidate = loginCredentials(attempt, submittedSession);
+        JSONObject result = transport(path, payload, candidate, -1, false, true);
+        synchronized (this) {
+            requireSession(submittedSession);
+            requireLoginAttempt(attempt);
+            loginCandidate = candidate;
+        }
+        return result;
+    }
+
+    void finishLogin(String attempt, long submittedSession, int otherPlatformCount) throws Exception {
+        verifyAndInstall(loginCredentials(attempt, submittedSession), 0, submittedSession, attempt, otherPlatformCount);
+    }
+
+    JSONObject cookieLogin(String raw, String attempt, long submittedSession, int otherPlatformCount) throws Exception {
         JSONObject candidate = new JSONObject();
         for (String part : raw.split(";")) {
             String[] pair = part.trim().split("=", 2);
@@ -82,11 +276,8 @@ final class MusicApi {
             candidate.put(pair[0], pair[1]);
         }
         if (candidate.optString("MUSIC_U").isEmpty()) throw new Exception("请输入包含 MUSIC_U 的有效 Cookie");
-        long before; synchronized (this) { before = epoch; }
-        JSONObject result = transport("/nuser/account/get", new JSONObject(), candidate, -1);
-        if (result.optInt("code") != 200 || result.isNull("profile") || result.optJSONObject("profile").optLong("userId") <= 0) throw new Exception("Cookie 登录验证失败");
-        synchronized (this) { if (epoch != before) throw new Exception("登录状态已改变，请重试"); saveCookies(candidate); epoch++; }
-        return result;
+        synchronized (this) { requireSession(submittedSession); requireLoginAttempt(attempt); }
+        return verifyAndInstall(candidate, 0, submittedSession, attempt, otherPlatformCount);
     }
     static boolean allowedPath(String path) {
         if (path == null) return false;
@@ -108,9 +299,9 @@ final class MusicApi {
             // A queued private request must not inherit a newly logged-in account.
             String bare = path.split("[?#]")[0];
             boolean editing = bare.equals("/playlist/desc/update"), deleting = bare.equals("/playlist/remove");
-            if ((path.startsWith("/msg/private/") || editing || deleting) && submittedSession != epoch) {
-                throw new IOException("登录状态已改变，请重试");
-            }
+            if (bare.startsWith("/login/qrcode/") || bare.equals("/w/login/cellphone") || bare.equals("/logout"))
+                throw new IOException("请使用账号设置中的登录入口");
+            requireSession(submittedSession);
             if ((editing || deleting) && !loggedIn()) throw new IOException("需要登录");
             if (editing) {
                 if (payload.optLong("id") <= 0 || !(payload.opt("desc") instanceof String value) || value.length() > 1000)
@@ -258,6 +449,10 @@ final class MusicApi {
     }
 
     private JSONObject transport(String path, JSONObject payload, JSONObject jar, long generation, boolean forceEapi) throws Exception {
+        return transport(path, payload, jar, generation, forceEapi, false);
+    }
+
+    private JSONObject transport(String path, JSONObject payload, JSONObject jar, long generation, boolean forceEapi, boolean captureLogin) throws Exception {
         boolean plain = Set.of("/sms/captcha/sent", "/w/login/cellphone", "/artist/sub", "/artist/unsub").contains(path);
         boolean webEncrypted = !forceEapi && (path.equals("/nos/token/alloc") || path.equals("/playlist/cover/update"));
         boolean web = plain || webEncrypted;
@@ -296,14 +491,31 @@ final class MusicApi {
             int code = result.optInt("code", 200);
             synchronized (this) {
                 if (generation >= 0 && generation != epoch) throw new IOException("登录状态已改变，请重试");
-                if (!webEncrypted && generation >= 0 && (code == 200 || code == 803)) {
-                    JSONObject next = new JSONObject(cookies.toString()); boolean changed = false;
+                boolean identify = generation >= 0 && code == 200 && "/nuser/account/get".equals(path);
+                if (!webEncrypted && (generation >= 0 || captureLogin) && (code == 200 || code == 803)) {
+                    JSONObject next = captureLogin ? jar : new JSONObject(cookies.toString());
+                    boolean changed = false;
                     for (Map.Entry<String, List<String>> field : con.getHeaderFields().entrySet()) if ("Set-Cookie".equalsIgnoreCase(field.getKey())) {
                         for (String value : field.getValue()) for (HttpCookie c : HttpCookie.parse(value)) {
-                            if (Set.of("MUSIC_U", "__csrf", "NMTID").contains(c.getName()) && !c.getValue().isEmpty()) { next.put(c.getName(), c.getValue()); changed = true; }
+                            if (Set.of("MUSIC_U", "__csrf", "NMTID").contains(c.getName()) && !c.getValue().isEmpty()) {
+                                next.put(c.getName(), c.getValue());
+                                changed = true;
+                            }
                         }
                     }
-                    if (changed) { boolean loginChanged = !next.optString("MUSIC_U").equals(cookies.optString("MUSIC_U")); saveCookies(next); if (loginChanged) epoch++; }
+                    if (!captureLogin) {
+                        JSONObject profile = identify ? result.optJSONObject("profile") : null;
+                        boolean loginChanged = !next.optString("MUSIC_U").equals(cookies.optString("MUSIC_U"));
+                        if (profile != null && profile.optLong("userId") > 0 && !next.optString("MUSIC_U").isEmpty()) {
+                            JSONArray saved = readAccounts();
+                            JSONArray updated = updatingAccounts(saved, profile, next);
+                            if (changed || activeAccountId != profile.optLong("userId")
+                                    || !prefs.contains("saved-accounts")) {
+                                commitAccounts(updated, next, profile.getLong("userId"));
+                            }
+                        } else if (changed) { saveCookies(next); }
+                        if (loginChanged) epoch++;
+                    }
                 }
             }
             if (code != 200 && !(path.startsWith("/login/qrcode/") && code >= 800 && code <= 803)) throw new IOException(code == 301 ? "需要登录" : result.optString("message", result.optString("msg", "接口错误 ("+code+")")));
@@ -334,12 +546,16 @@ final class MusicApi {
     volatile String lastResolvedType = "";
 
     String audioURL(long id, String requestedQuality) throws Exception {
+        return audioURL(id, requestedQuality, sessionEpoch());
+    }
+
+    String audioURL(long id, String requestedQuality, long submittedSession) throws Exception {
         // 该档拿不到地址时逐档下降；只对「没有 url」降档，拿到地址就用。
         for (String quality : qualityFallbacks(requestedQuality)) {
             JSONObject payload = new JSONObject()
                     .put("ids", "["+id+"]").put("level", quality).put("encodeType", "flac");
             if ("sky".equals(quality)) payload.put("immerseType", "c51");
-            JSONObject result = request("/song/enhance/player/url/v1", payload);
+            JSONObject result = request("/song/enhance/player/url/v1", payload, submittedSession);
             JSONObject found = result.getJSONArray("data").getJSONObject(0);
             String url = found.optString("url", "");
             if (!url.isEmpty() && !url.equals("null")) {
@@ -350,7 +566,7 @@ final class MusicApi {
             }
         }
         {
-            JSONObject legacy = request("/song/enhance/player/url", new JSONObject().put("ids", "["+id+"]").put("br", 320000));
+            JSONObject legacy = request("/song/enhance/player/url", new JSONObject().put("ids", "["+id+"]").put("br", 320000), submittedSession);
             JSONObject found = legacy.getJSONArray("data").getJSONObject(0);
             String url = found.optString("url", "");
             if (!url.isEmpty() && !url.equals("null")) { lastResolvedLevel = "exhigh"; return checkedMediaURL(url); }

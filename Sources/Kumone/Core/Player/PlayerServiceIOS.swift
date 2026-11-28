@@ -680,7 +680,7 @@ final class PlayerService: ObservableObject {
         let scope = offlineAccountScope
         Task {
             await fmAdvance()
-            guard scope == offlineAccountScope else { return }
+            guard scope == offlineAccountScope, !QQMusicAuth.shared.isActivePlatform else { return }
             try? await MusicAPI.fmTrash(id: track.id)
         }
     }
@@ -704,7 +704,13 @@ final class PlayerService: ObservableObject {
         if fmUpcoming.isEmpty {
             for attempt in 0..<3 {
                 guard isCurrent(generation) else { return }
-                let tracks = try? await MusicAPI.personalFM()
+                let tracks: [Track]?
+                if QQMusicAuth.shared.isActivePlatform {
+                    let qqTracks = await QQMusicAuth.shared.fetchFMTracks()
+                    tracks = qqTracks.isEmpty ? nil : qqTracks
+                } else {
+                    tracks = try? await MusicAPI.personalFM()
+                }
                 guard isCurrent(generation) else { return }
                 if let tracks, !tracks.isEmpty {
                     fmUpcoming = tracks
@@ -921,17 +927,33 @@ final class PlayerService: ObservableObject {
 
         // ── 以下与最初版本（34737e1）逐字一致：取地址 → 直连 AVURLAsset → 装 item ──
         let settingsQuality = SettingsManager.shared.audioQuality.normalized.apiLevel
-        var data = try? await MusicAPI.songURL(ids: [track.id], level: settingsQuality).first
-        if data?.url == nil, settingsQuality != AudioQuality.standard.apiLevel {
-            data = try? await MusicAPI.songURL(ids: [track.id], level: AudioQuality.standard.apiLevel).first
-        }
-        guard generation == resolveGeneration else { return }
-
         var resolvedURL: URL?
-        if let urlString = data?.url {
-            resolvedURL = URL(string: urlString.replacingOccurrences(of: "http://", with: "https://"))
+        var data: SongURLData?
+        var resolvedServedQuality: String?
+        var resolvedIsFLAC = false
+        if let qqMeta = QQMusicAuth.shared.trackMeta(for: track.id) {
+            if let qqResolved = await QQMusicAuth.shared.resolveAudio(
+                songmid: qqMeta.mid,
+                mediaMid: qqMeta.mediaMid,
+                preferredQuality: settingsQuality
+            ) {
+                resolvedURL = qqResolved.url
+                resolvedServedQuality = qqResolved.level
+                resolvedIsFLAC = qqResolved.fileType.lowercased() == "flac"
+                    || qqResolved.url.pathExtension.lowercased() == "flac"
+                    || qqResolved.url.absoluteString.lowercased().contains(".flac")
+            }
+        } else {
+            data = try? await MusicAPI.songURL(ids: [track.id], level: settingsQuality).first
+            if data?.url == nil, settingsQuality != AudioQuality.standard.apiLevel {
+                data = try? await MusicAPI.songURL(ids: [track.id], level: AudioQuality.standard.apiLevel).first
+            }
+            if let urlString = data?.url {
+                resolvedURL = URL(string: urlString.replacingOccurrences(of: "http://", with: "https://"))
+            }
+            resolvedServedQuality = data?.servedQualityLevel
+            resolvedIsFLAC = data?.type?.lowercased() == "flac"
         }
-
         guard generation == resolveGeneration else { return }
 
         guard let url = resolvedURL else {
@@ -953,14 +975,14 @@ final class PlayerService: ObservableObject {
         }
 
         consecutiveFailures = 0
-        servedQuality = data?.servedQualityLevel
+        servedQuality = resolvedServedQuality
         if data?.freeTrialInfo != nil {
             isTrial = true
             ToastCenter.shared.show(String(localized: "VIP 歌曲，当前为试听片段"))
         }
 
         // 无损 / Hi-Res / 母带：换帧精确引擎（见 flacPlayer 的注释）。
-        if data?.type?.lowercased() == "flac" {
+        if resolvedIsFLAC {
             await installFLACSource(url, for: track, generation: generation,
                                     durationMS: data?.time, resumeAt: resumeAt)
             return
@@ -1353,10 +1375,18 @@ final class PlayerService: ObservableObject {
             updateLyricsCursor(at: progress)
         }
         guard !usesOfflineQueue else { return }
-        let response = try? await MusicAPI.lyric(id: track.id)
+        let response: LyricResponse?
+        if let qqMeta = QQMusicAuth.shared.trackMeta(for: track.id) {
+            response = await QQMusicAuth.shared.fetchLyrics(songmid: qqMeta.mid)
+        } else if QQMusicAuth.shared.isActivePlatform {
+            response = nil
+        } else {
+            response = try? await MusicAPI.lyric(id: track.id)
+        }
         guard generation == resolveGeneration, let response else { return }
         lyrics = LyricsParser.parse(response)
         updateLyricsCursor(at: progress)
+        saveLastLyricsSnapshot(trackID: track.id, scope: scope, response: response)
         // 歌词文本很小：听过就缓存，不依赖「歌曲缓存」开关或是否已下载。
         if let scope {
             await OfflineMetadataStore.shared.keepPlaybackData(track: track, lyrics: response, scope: scope)
@@ -1749,9 +1779,8 @@ final class PlayerService: ObservableObject {
                 try session.validate()
                 applyPlaybackSession(session)
                 NowPlayingManager.shared.updateMetadata(for: session.currentTrack, duration: duration)
-                // 冷启动就把上次那首的歌词读进内存（命中离线缓存则立刻可显示），
-                // 不必等用户按播放才出现歌词。进度已由 applyPlaybackSession 从
-                // session.progress 恢复。
+                // 冷启动同步恢复上次那首的歌词缓存，底栏首帧即可显示歌词，同时后台刷新。
+                restoreCachedLyricsSynchronously(for: session.currentTrack)
                 Task {
                     await loadLyrics(for: session.currentTrack, generation: resolveGeneration)
                 }
@@ -1770,9 +1799,42 @@ final class PlayerService: ObservableObject {
             currentTrack = activeQueue[idx]
             duration = activeQueue[idx].duration
             NowPlayingManager.shared.updateMetadata(for: activeQueue[idx], duration: duration)
+            restoreCachedLyricsSynchronously(for: activeQueue[idx])
             Task {
                 await loadLyrics(for: activeQueue[idx], generation: resolveGeneration)
             }
+        }
+    }
+
+    private struct LastLyricsSnapshot: Codable {
+        let trackID: Int
+        let scope: String?
+        let response: LyricResponse
+    }
+
+    private static var lastLyricsFileURL: URL {
+        let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Kumone", isDirectory: true)
+        try? FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
+        return support.appendingPathComponent("last-lyrics.json")
+    }
+
+    private func restoreCachedLyricsSynchronously(for track: Track) {
+        guard let data = try? Data(contentsOf: Self.lastLyricsFileURL),
+              let snap = try? JSONDecoder().decode(LastLyricsSnapshot.self, from: data),
+              snap.trackID == track.id
+        else { return }
+        if let savedScope = snap.scope, let currentScope = offlineAccountScope, savedScope != currentScope {
+            return
+        }
+        lyrics = LyricsParser.parse(snap.response)
+        updateLyricsCursor(at: progress)
+    }
+
+    private func saveLastLyricsSnapshot(trackID: Int, scope: String?, response: LyricResponse) {
+        let snap = LastLyricsSnapshot(trackID: trackID, scope: scope, response: response)
+        if let data = try? JSONEncoder().encode(snap) {
+            try? data.write(to: Self.lastLyricsFileURL, options: .atomic)
         }
     }
 

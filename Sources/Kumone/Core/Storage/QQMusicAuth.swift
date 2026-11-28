@@ -1,0 +1,2154 @@
+import Foundation
+import Security
+import WebKit
+#if canImport(UIKit)
+import UIKit
+#endif
+
+/// QQ Music account authentication and multi-account persistence (reverse-engineered from Beans 2.0.3).
+/// Shares the unified 3-account slot pool with AccountStore and enforces single-account mutual exclusion.
+@MainActor
+final class QQMusicAuth: ObservableObject {
+    static let shared = QQMusicAuth()
+
+    static let webLoginURL = URL(string: "https://y.qq.com/")!
+    static let webLoginUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15"
+    private static let apiUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+
+    private static let identityKeys = ["uin", "p_uin", "wxuin", "wxopenid"]
+    private static let credentialKeys = [
+        "qm_keyst", "qqmusic_key", "music_key", "musickey",
+        "wxskey", "wx_skey", "p_skey", "skey",
+    ]
+    private static let retainedKeys: Set<String> = [
+        "uin", "p_uin", "wxuin", "wxopenid", "euin",
+        "qm_keyst", "qqmusic_key", "music_key", "musickey",
+        "wxskey", "wx_skey", "p_skey", "skey",
+        "pt4_token", "pt2gguin", "pt_login_sig", "pt4_aid",
+        "qmusic_st", "pgv_pvid", "pgv_info",
+        "ptnick", "nick", "nickname", "login_type", "tmeLoginType",
+        "qqmusic_fromtag", "psrf_qqopenid", "psrf_qqaccess_token",
+        "psrf_qqrefresh_token", "psrf_qqunionid", "psrf_musickey_createtime",
+    ]
+    private static let cookieDomains = ["qq.com", "y.qq.com", "ptlogin2.qq.com"]
+
+    private static let keychainService = "com.antunes.qqmusic"
+    private static let savedAccountsKeychainAccount = "saved-accounts.v1"
+    private static let legacyCookiesKeychainAccount = "cookies.v1"
+    private static let activeUinKey = "antunes.qqmusic.activeUin.v1"
+    private static let legacyNickKey = "antunes.qqmusic.nickname.v1"
+    private static let legacyUinKey = "antunes.qqmusic.uin.v1"
+    private static let legacyVipKey = "antunes.qqmusic.vip.v1"
+    private static let legacyAvatarKey = "antunes.qqmusic.avatar.v1"
+
+    struct SavedAccountSummary: Identifiable, Equatable {
+        let id: String
+        let nickname: String
+        let vipBadge: String
+        let avatarURL: String
+    }
+
+    struct PlaylistSummary: Identifiable, Equatable, Hashable, Codable {
+        let id: String
+        let name: String
+        let coverURL: String
+        var trackCount: Int
+        var isToplist: Bool = false
+        var dirid: Int = 0
+    }
+
+    struct TrackMeta: Sendable, Equatable, Codable {
+        let mid: String
+        let mediaMid: String
+    }
+
+    private struct SavedRecord: Codable, Equatable {
+        let uin: String
+        var nickname: String
+        var vipBadge: String
+        var avatarURL: String
+        var cookies: [String: String]
+    }
+
+    enum AuthError: LocalizedError {
+        case missingIdentity(fromWeb: Bool)
+        case missingCredential(fromWeb: Bool)
+        case accountLimitReached
+        case accountNotFound
+        case cannotRemoveActive
+        case saveFailed
+
+        var errorDescription: String? {
+            switch self {
+            case .missingIdentity(let fromWeb):
+                return fromWeb
+                    ? "未读取到 QQ/微信账号标识，请确认网页登录已经完成"
+                    : "Cookie 格式或登录态无效，请确认已完整复制"
+            case .missingCredential(let fromWeb):
+                return fromWeb
+                    ? "已读取到账号，但缺少 QQ 音乐登录凭证，请在网页中重新登录后再同步"
+                    : "Cookie 格式或登录态无效，请确认已完整复制"
+            case .accountLimitReached:
+                return "最多保存三个账号，请先移除一个"
+            case .accountNotFound:
+                return "未找到已保存的 QQ 音乐账号"
+            case .cannotRemoveActive:
+                return "请先切换或退出当前账号"
+            case .saveFailed:
+                return "QQ 音乐登录状态保存失败"
+            }
+        }
+    }
+
+    @Published private(set) var isLoggedIn = false {
+        didSet { Theme.isQQActive = isLoggedIn }
+    }
+    @Published private(set) var nickname = ""
+    @Published private(set) var uin = ""
+    @Published private(set) var vipBadge = ""
+    @Published private(set) var avatarURL = ""
+    @Published private(set) var savedAccounts: [SavedAccountSummary] = []
+    @Published private(set) var likedPlaylist: PlaylistSummary?
+    @Published private(set) var likedTrackIDs: Set<Int> = []
+    @Published private(set) var createdPlaylists: [PlaylistSummary] = []
+    @Published private(set) var collectedPlaylists: [PlaylistSummary] = []
+
+    private var records: [SavedRecord] = []
+    private var activeUin = ""
+    private var trackRegistry: [Int: TrackMeta] = [:]
+    private let defaults = UserDefaults.standard
+    private static let guidKey = "antunes.qqmusic.guid.v1"
+
+    func trackMeta(for id: Int) -> TrackMeta? {
+        trackRegistry[id]
+    }
+
+    func registerTrack(id: Int, mid: String, mediaMid: String) {
+        guard id > 0, !mid.isEmpty else { return }
+        trackRegistry[id] = TrackMeta(mid: mid, mediaMid: mediaMid.isEmpty ? mid : mediaMid)
+    }
+
+    private func guid() -> String {
+        if let existing = defaults.string(forKey: Self.guidKey), !existing.isEmpty {
+            return existing
+        }
+        let generated = String(UInt64.random(in: 1_000_000_000...9_999_999_999))
+        defaults.set(generated, forKey: Self.guidKey)
+        return generated
+    }
+
+    var isActivePlatform: Bool {
+        isLoggedIn && !AccountStore.shared.hasAuthCookie
+    }
+
+    var displaySummary: String {
+        let name = nickname.isEmpty ? Self.defaultNickname(for: uin) : nickname
+        return vipBadge.isEmpty ? name : "\(name) · \(vipBadge)"
+    }
+
+    var cookieHeader: String {
+        guard isLoggedIn, let rec = records.first(where: { $0.uin == activeUin }) else { return "" }
+        return Self.buildCookieHeader(rec.cookies)
+    }
+
+    private init() {
+        if let loaded = Self.loadRecordsFromKeychain() {
+            records = loaded
+            activeUin = defaults.string(forKey: Self.activeUinKey) ?? ""
+        } else if let legacyCookies = Self.loadLegacyCookiesFromKeychain() {
+            let legacyUin = defaults.string(forKey: Self.legacyUinKey) ?? Self.extractUin(from: legacyCookies)
+            if !legacyUin.isEmpty, !Self.extractIdentity(from: legacyCookies).isEmpty, Self.hasCredential(in: legacyCookies) {
+                let rec = SavedRecord(
+                    uin: legacyUin,
+                    nickname: defaults.string(forKey: Self.legacyNickKey) ?? Self.defaultNickname(for: legacyUin),
+                    vipBadge: defaults.string(forKey: Self.legacyVipKey) ?? "",
+                    avatarURL: defaults.string(forKey: Self.legacyAvatarKey) ?? "",
+                    cookies: legacyCookies
+                )
+                records = [rec]
+                activeUin = legacyUin
+                _ = Self.saveRecordsToKeychain(records)
+                defaults.set(activeUin, forKey: Self.activeUinKey)
+                Self.deleteLegacyCookiesFromKeychain()
+            }
+        }
+        restoreTrackRegistry()
+        publishState()
+        Theme.isQQActive = isLoggedIn
+        Task { @MainActor in
+            let scope = AccountStore.shared.offlineScope
+            DownloadManager.shared.activate(accountScope: scope)
+            #if os(iOS)
+            SettingsManager.shared.syncSectionSettings(forAccountKey: scope)
+            #endif
+        }
+    }
+
+    func syncFromWebCookies(_ httpCookies: [HTTPCookie]) async throws {
+        var merged: [String: String] = [:]
+        for cookie in httpCookies {
+            let domain = cookie.domain.lowercased()
+            let matched = Self.cookieDomains.contains { domain == $0 || domain.hasSuffix(".\($0)") }
+            guard matched else { continue }
+            let name = cookie.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            let value = cookie.value.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !name.isEmpty, !value.isEmpty {
+                merged[name] = value
+            }
+        }
+        try await completeLogin(rawCookies: merged, fromWeb: true)
+    }
+
+    func importCookieHeader(_ rawHeader: String) async throws {
+        let parsed = Self.parseCookieString(rawHeader)
+        try await completeLogin(rawCookies: parsed, fromWeb: false)
+    }
+
+    func switchAccount(_ targetUin: String) async throws {
+        guard targetUin != activeUin else { return }
+        guard let existing = records.first(where: { $0.uin == targetUin }) else {
+            throw AuthError.accountNotFound
+        }
+        guard !Self.extractIdentity(from: existing.cookies).isEmpty, Self.hasCredential(in: existing.cookies) else {
+            throw AuthError.missingCredential(fromWeb: false)
+        }
+        let header = Self.buildCookieHeader(existing.cookies)
+        async let profileTask = Self.fetchProfile(uin: targetUin, cookieHeader: header, cookies: existing.cookies)
+        async let vipTask = Self.fetchVipBadge(uin: targetUin, cookieHeader: header)
+        let (profile, badge) = await (profileTask, vipTask)
+
+        var next = records
+        guard let idx = next.firstIndex(where: { $0.uin == targetUin }) else {
+            throw AuthError.accountNotFound
+        }
+        next[idx].nickname = profile.nickname
+        next[idx].vipBadge = !profile.vipBadge.isEmpty ? profile.vipBadge : badge
+        next[idx].avatarURL = profile.avatarURL
+
+        guard Self.saveRecordsToKeychain(next) else { throw AuthError.saveFailed }
+        AccountStore.shared.deactivateForSwitch()
+        records = next
+        activeUin = targetUin
+        defaults.set(activeUin, forKey: Self.activeUinKey)
+        publishState()
+        Theme.isQQActive = isLoggedIn
+        Task { @MainActor in
+            let scope = AccountStore.shared.offlineScope
+            DownloadManager.shared.activate(accountScope: scope)
+            #if os(iOS)
+            SettingsManager.shared.syncSectionSettings(forAccountKey: scope)
+            #endif
+        }
+    }
+
+    func removeSavedAccount(_ targetUin: String) throws {
+        guard targetUin != activeUin else { throw AuthError.cannotRemoveActive }
+        let next = records.filter { $0.uin != targetUin }
+        guard Self.saveRecordsToKeychain(next) else { throw AuthError.saveFailed }
+        records = next
+        publishState()
+        Theme.isQQActive = isLoggedIn
+        Task { @MainActor in
+            let scope = AccountStore.shared.offlineScope
+            DownloadManager.shared.activate(accountScope: scope)
+            #if os(iOS)
+            SettingsManager.shared.syncSectionSettings(forAccountKey: scope)
+            #endif
+        }
+    }
+
+    /// Deactivates the active QQ Music session when switching to a NetEase account,
+    /// while preserving all saved QQ Music accounts in the 3-slot list.
+    func deactivateForSwitch() {
+        guard !activeUin.isEmpty else { return }
+        activeUin = ""
+        defaults.set("", forKey: Self.activeUinKey)
+        publishState()
+        Theme.isQQActive = isLoggedIn
+        Task { @MainActor in
+            let scope = AccountStore.shared.offlineScope
+            DownloadManager.shared.activate(accountScope: scope)
+            #if os(iOS)
+            SettingsManager.shared.syncSectionSettings(forAccountKey: scope)
+            #endif
+        }
+    }
+
+    func logout() {
+        let current = activeUin
+        let next = records.filter { $0.uin != current }
+        _ = Self.saveRecordsToKeychain(next)
+        records = next
+        activeUin = ""
+        defaults.set("", forKey: Self.activeUinKey)
+        publishState()
+
+        let store = WKWebsiteDataStore.default().httpCookieStore
+        store.getAllCookies { existing in
+            for cookie in existing {
+                let domain = cookie.domain.lowercased()
+                if Self.cookieDomains.contains(where: { domain == $0 || domain.hasSuffix(".\($0)") }) {
+                    store.delete(cookie)
+                }
+            }
+        }
+    }
+
+    private func completeLogin(rawCookies: [String: String], fromWeb: Bool) async throws {
+        var filtered: [String: String] = [:]
+        for (rawK, rawV) in rawCookies {
+            let k = rawK.trimmingCharacters(in: .whitespacesAndNewlines)
+            let v = rawV.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !k.isEmpty, !v.isEmpty else { continue }
+            if Self.retainedKeys.contains(k) || !fromWeb {
+                filtered[k] = v
+            }
+        }
+
+        guard !Self.extractIdentity(from: filtered).isEmpty else {
+            throw AuthError.missingIdentity(fromWeb: fromWeb)
+        }
+        guard Self.hasCredential(in: filtered) else {
+            throw AuthError.missingCredential(fromWeb: fromWeb)
+        }
+
+        let resolvedUin = Self.extractUin(from: filtered)
+        let header = Self.buildCookieHeader(filtered)
+        async let profileTask = Self.fetchProfile(uin: resolvedUin, cookieHeader: header, cookies: filtered)
+        async let vipTask = Self.fetchVipBadge(uin: resolvedUin, cookieHeader: header)
+        let (profile, badge) = await (profileTask, vipTask)
+
+        let record = SavedRecord(
+            uin: resolvedUin,
+            nickname: profile.nickname,
+            vipBadge: !profile.vipBadge.isEmpty ? profile.vipBadge : badge,
+            avatarURL: profile.avatarURL,
+            cookies: filtered
+        )
+
+        var next = records
+        if let idx = next.firstIndex(where: { $0.uin == resolvedUin }) {
+            next[idx] = record
+        } else {
+            let otherCount = AccountStore.shared.savedAccounts.count
+            guard next.count + otherCount < 3 else {
+                throw AuthError.accountLimitReached
+            }
+            next.append(record)
+        }
+
+        guard Self.saveRecordsToKeychain(next) else {
+            throw AuthError.saveFailed
+        }
+        AccountStore.shared.deactivateForSwitch()
+        records = next
+        activeUin = resolvedUin
+        defaults.set(activeUin, forKey: Self.activeUinKey)
+        publishState()
+        Theme.isQQActive = isLoggedIn
+        Task { @MainActor in
+            let scope = AccountStore.shared.offlineScope
+            DownloadManager.shared.activate(accountScope: scope)
+            #if os(iOS)
+            SettingsManager.shared.syncSectionSettings(forAccountKey: scope)
+            #endif
+        }
+    }
+
+    private func publishState() {
+        savedAccounts = records.map {
+            SavedAccountSummary(id: $0.uin, nickname: $0.nickname, vipBadge: $0.vipBadge, avatarURL: $0.avatarURL)
+        }
+        if let active = records.first(where: { $0.uin == activeUin }),
+           !Self.extractIdentity(from: active.cookies).isEmpty,
+           Self.hasCredential(in: active.cookies) {
+            let switchedAccount = uin != active.uin
+            isLoggedIn = true
+            uin = active.uin
+            nickname = active.nickname
+            vipBadge = active.vipBadge
+            avatarURL = active.avatarURL
+            if switchedAccount || (likedPlaylist == nil && createdPlaylists.isEmpty && collectedPlaylists.isEmpty) {
+                restoreCachedLibrary(for: active.uin)
+            }
+        } else {
+            isLoggedIn = false
+            uin = ""
+            nickname = ""
+            vipBadge = ""
+            avatarURL = ""
+            likedPlaylist = nil
+            likedTrackIDs = []
+            createdPlaylists = []
+            collectedPlaylists = []
+        }
+    }
+
+    func refreshLibrary() async {
+        guard isLoggedIn, let active = records.first(where: { $0.uin == activeUin }) else { return }
+        let currentUin = active.uin
+        let header = Self.buildCookieHeader(active.cookies)
+        let gtk = Self.calcGtk(active.cookies)
+        guard !currentUin.isEmpty, currentUin.allSatisfy(\.isNumber) else { return }
+
+        var liked: PlaylistSummary?
+        var created: [PlaylistSummary] = []
+        var collected: [PlaylistSummary] = []
+        var createdIDs = Set<String>()
+        var collectedIDs = Set<String>()
+
+        let homeURL = "https://c.y.qq.com/rsc/fcgi-bin/fcg_get_profile_homepage.fcg?cid=205360838&userid=\(currentUin)&reqfrom=1&g_tk=\(gtk)&loginUin=\(currentUin)&hostUin=0&format=json&inCharset=utf8&outCharset=utf-8&notice=0&platform=yqq.json&needNewCode=0"
+        if let home = await Self.httpGetJSON(homeURL, cookieHeader: header, referer: "https://y.qq.com/portal/profile.html"),
+           let data = home["data"] as? [String: Any] {
+            if let creator = data["creator"] as? [String: Any] {
+                let nick = (creator["nick"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let head = Self.httpsURL(creator["headpic"] as? String ?? "")
+                var vip = Self.parseVipBadge(from: creator)
+                if vip.isEmpty { vip = await Self.fetchVipBadge(uin: currentUin, cookieHeader: header) }
+                if let idx = records.firstIndex(where: { $0.uin == currentUin }) {
+                    if !nick.isEmpty { records[idx].nickname = nick }
+                    if !head.isEmpty { records[idx].avatarURL = head }
+                    if !vip.isEmpty { records[idx].vipBadge = vip }
+                    _ = Self.saveRecordsToKeychain(records)
+                    publishState()
+                }
+            }
+            if let mymusic = data["mymusic"] as? [[String: Any]], let fav = mymusic.first {
+                let id = Self.stringValue(fav["id"])
+                if !id.isEmpty, id != "0" {
+                    liked = PlaylistSummary(
+                        id: id,
+                        name: "我喜欢的音乐",
+                        coverURL: resolvePlaylistCoverURL(playlistID: id, remoteURL: "", isLiked: true),
+                        trackCount: fav["num0"] as? Int ?? 0,
+                        dirid: 201
+                    )
+                }
+            }
+            if let mydiss = data["mydiss"] as? [String: Any], let list = mydiss["list"] as? [[String: Any]] {
+                for item in list {
+                    let id = Self.stringValue(item["dissid"])
+                    guard !id.isEmpty, id != "0", createdIDs.insert(id).inserted else { continue }
+                    let name = (item["title"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    var count = (item["song_cnt"] as? Int) ?? (item["songnum"] as? Int) ?? Int(Self.stringValue(item["song_cnt"])) ?? 0
+                    if count == 0, let sub = item["subtitle"] as? String,
+                       let range = sub.range(of: #"\d+"#, options: .regularExpression),
+                       let parsed = Int(sub[range]) {
+                        count = parsed
+                    }
+                    created.append(PlaylistSummary(
+                        id: id,
+                        name: name.isEmpty ? "未命名歌单" : name,
+                        coverURL: resolvePlaylistCoverURL(playlistID: id, remoteURL: item["picurl"] as? String ?? ""),
+                        trackCount: count
+                    ))
+                }
+            }
+        }
+
+        let createdURL = "https://c.y.qq.com/rsc/fcgi-bin/fcg_user_created_diss?hostUin=0&hostuin=\(currentUin)&sin=0&size=200&g_tk=\(gtk)&loginUin=\(currentUin)&format=json&inCharset=utf8&outCharset=utf-8&notice=0&platform=yqq.json&needNewCode=0"
+        if let res = await Self.httpGetJSON(createdURL, cookieHeader: header, referer: "https://y.qq.com/portal/profile.html"),
+           let data = res["data"] as? [String: Any],
+           let list = data["disslist"] as? [[String: Any]] {
+            for item in list {
+                let tid = Self.stringValue(item["tid"])
+                guard !tid.isEmpty, tid != "0" else { continue }
+                let dirid = (item["dirid"] as? Int) ?? Int(Self.stringValue(item["dirid"])) ?? 0
+                let name = (item["diss_name"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let cover = resolvePlaylistCoverURL(playlistID: tid, remoteURL: item["diss_cover"] as? String ?? "")
+                let count = (item["song_cnt"] as? Int) ?? Int(Self.stringValue(item["song_cnt"])) ?? 0
+                if dirid == 201 {
+                    if liked == nil {
+                        liked = PlaylistSummary(
+                            id: tid,
+                            name: name.isEmpty ? "我喜欢的音乐" : name,
+                            coverURL: resolvePlaylistCoverURL(playlistID: tid, remoteURL: "", isLiked: true),
+                            trackCount: count,
+                            dirid: 201
+                        )
+                    }
+                    continue
+                }
+                if !createdIDs.insert(tid).inserted {
+                    if let idx = created.firstIndex(where: { $0.id == tid }) {
+                        if dirid > 0 { created[idx].dirid = dirid }
+                        if created[idx].trackCount == 0 && count > 0 { created[idx].trackCount = count }
+                    }
+                    continue
+                }
+                created.append(PlaylistSummary(id: tid, name: name.isEmpty ? "未命名歌单" : name, coverURL: cover, trackCount: count, dirid: dirid))
+            }
+        }
+
+        let favURL = "https://c.y.qq.com/fav/fcgi-bin/fcg_get_profile_order_asset.fcg?ct=20&cid=205360956&userid=\(currentUin)&reqtype=3&sin=0&ein=80&g_tk=\(gtk)&loginUin=\(currentUin)&hostUin=0&format=json&inCharset=utf8&outCharset=utf-8&notice=0&platform=yqq.json&needNewCode=0"
+        if let res = await Self.httpGetJSON(favURL, cookieHeader: header, referer: "https://y.qq.com/portal/profile.html"),
+           let data = res["data"] as? [String: Any],
+           let list = data["cdlist"] as? [[String: Any]] {
+            for item in list {
+                let id = Self.stringValue(item["dissid"])
+                guard !id.isEmpty, id != "0", collectedIDs.insert(id).inserted else { continue }
+                collected.append(PlaylistSummary(
+                    id: id,
+                    name: (item["dissname"] as? String ?? "未命名歌单"),
+                    coverURL: Self.httpsURL(item["logo"] as? String ?? ""),
+                    trackCount: item["songnum"] as? Int ?? 0
+                ))
+            }
+        }
+
+        guard activeUin == currentUin else { return }
+        likedPlaylist = liked
+        createdPlaylists = created
+        collectedPlaylists = collected
+        storeCachedLibrary(for: currentUin)
+        if let likedId = liked?.id, !likedId.isEmpty {
+            if let detail = try? await fetchPlaylistDetail(dissid: likedId), activeUin == currentUin {
+                likedTrackIDs = Set(detail.tracks.map(\.id))
+                storeCachedLibrary(for: currentUin)
+            }
+        } else {
+            likedTrackIDs = []
+            storeCachedLibrary(for: currentUin)
+        }
+    }
+
+    private static func calcGtk(_ cookies: [String: String]) -> Int {
+        let key = ["p_skey", "skey", "qm_keyst", "qqmusic_key"]
+            .compactMap { cookies[$0]?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first { !$0.isEmpty } ?? ""
+        var hash: Int32 = 5381
+        for unit in key.utf16 {
+            hash = hash &+ (hash &<< 5) &+ Int32(unit)
+        }
+        return Int(hash & 0x7fffffff)
+    }
+
+    private static func httpsURL(_ raw: String) -> String {
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if s.hasPrefix("//") { return "https:" + s }
+        if s.hasPrefix("http://") { return "https://" + s.dropFirst(7) }
+        return s
+    }
+
+    private static func stringValue(_ raw: Any?) -> String {
+        if let s = raw as? String { return s.trimmingCharacters(in: .whitespacesAndNewlines) }
+        if let n = raw as? NSNumber { return n.stringValue }
+        return ""
+    }
+
+    private static func httpGetJSON(_ urlString: String, cookieHeader: String, referer: String) async -> [String: Any]? {
+        guard let url = URL(string: urlString) else { return nil }
+        var req = URLRequest(url: url, timeoutInterval: 12)
+        req.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
+        req.setValue(referer, forHTTPHeaderField: "Referer")
+        req.setValue(apiUserAgent, forHTTPHeaderField: "User-Agent")
+        do {
+            let (data, response) = try await URLSession.shared.data(for: req)
+            guard (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
+            return try JSONSerialization.jsonObject(with: data) as? [String: Any]
+        } catch {
+            return nil
+        }
+    }
+
+    struct PlaylistDetail: Sendable {
+        let tracks: [Track]
+        let playCount: Int
+        let description: String
+    }
+
+    private struct CachedTrackEntry: Codable {
+        let track: Track
+        let mid: String
+        let mediaMid: String
+    }
+
+    private struct CachedPlaylistSnapshot: Codable {
+        let entries: [CachedTrackEntry]
+        let playCount: Int
+        let description: String
+    }
+
+    private struct CachedLibrarySnapshot: Codable {
+        let likedPlaylist: PlaylistSummary?
+        let createdPlaylists: [PlaylistSummary]
+        let collectedPlaylists: [PlaylistSummary]
+        let likedTrackIDs: [Int]
+    }
+
+    private struct CachedHomeSnapshot: Codable {
+        let playlists: [PlaylistSummary]
+        let charts: [PlaylistSummary]
+        let newSongs: [CachedTrackEntry]
+        let newAlbums: [AlbumSummary]
+        let topArtists: [ArtistSummary]
+    }
+
+    private var playlistDetailMemoryCache: [String: PlaylistDetail] = [:]
+
+    private static var playlistCacheDir: URL {
+        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("AntunesQQPlaylistCache", isDirectory: true)
+    }
+
+    private static var trackRegistryFileURL: URL {
+        playlistCacheDir.appendingPathComponent("track-registry.json")
+    }
+
+    private func restoreTrackRegistry() {
+        guard let data = try? Data(contentsOf: Self.trackRegistryFileURL),
+              let decoded = try? JSONDecoder().decode([Int: TrackMeta].self, from: data)
+        else { return }
+        trackRegistry = decoded
+    }
+
+    private func persistTrackRegistry() {
+        let trimmed = trackRegistry.count > 1500 ? Dictionary(uniqueKeysWithValues: Array(trackRegistry.prefix(1500))) : trackRegistry
+        let dir = Self.playlistCacheDir
+        if let data = try? JSONEncoder().encode(trimmed) {
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try? data.write(to: Self.trackRegistryFileURL, options: .atomic)
+        }
+    }
+
+    private func restoreCachedLibrary(for targetUin: String) {
+        let file = Self.playlistCacheDir.appendingPathComponent("library-\(targetUin).json")
+        guard let data = try? Data(contentsOf: file),
+              let snap = try? JSONDecoder().decode(CachedLibrarySnapshot.self, from: data)
+        else {
+            likedPlaylist = nil
+            createdPlaylists = []
+            collectedPlaylists = []
+            likedTrackIDs = []
+            return
+        }
+        if let liked = snap.likedPlaylist {
+            likedPlaylist = PlaylistSummary(
+                id: liked.id,
+                name: liked.name,
+                coverURL: resolvePlaylistCoverURL(playlistID: liked.id, remoteURL: "", isLiked: true),
+                trackCount: liked.trackCount,
+                isToplist: liked.isToplist,
+                dirid: liked.dirid > 0 ? liked.dirid : 201
+            )
+        } else {
+            likedPlaylist = nil
+        }
+        createdPlaylists = snap.createdPlaylists.map { p in
+            PlaylistSummary(
+                id: p.id,
+                name: p.name,
+                coverURL: resolvePlaylistCoverURL(playlistID: p.id, remoteURL: p.coverURL),
+                trackCount: p.trackCount,
+                isToplist: p.isToplist,
+                dirid: p.dirid
+            )
+        }
+        collectedPlaylists = snap.collectedPlaylists
+        likedTrackIDs = Set(snap.likedTrackIDs)
+    }
+
+    private func storeCachedLibrary(for targetUin: String) {
+        guard !targetUin.isEmpty else { return }
+        let snap = CachedLibrarySnapshot(
+            likedPlaylist: likedPlaylist,
+            createdPlaylists: createdPlaylists,
+            collectedPlaylists: collectedPlaylists,
+            likedTrackIDs: Array(likedTrackIDs)
+        )
+        let dir = Self.playlistCacheDir
+        if let data = try? JSONEncoder().encode(snap) {
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try? data.write(to: dir.appendingPathComponent("library-\(targetUin).json"), options: .atomic)
+        }
+    }
+
+    func cachedHomeData() -> (playlists: [PlaylistSummary], charts: [PlaylistSummary], newSongs: [Track], newAlbums: [AlbumSummary], topArtists: [ArtistSummary])? {
+        let scope = activeUin.isEmpty ? "0" : activeUin
+        let file = Self.playlistCacheDir.appendingPathComponent("home-\(scope).json")
+        guard let data = try? Data(contentsOf: file),
+              let snap = try? JSONDecoder().decode(CachedHomeSnapshot.self, from: data)
+        else { return nil }
+        for entry in snap.newSongs {
+            registerTrack(id: entry.track.id, mid: entry.mid, mediaMid: entry.mediaMid)
+        }
+        return (snap.playlists, snap.charts, snap.newSongs.map(\.track), snap.newAlbums, snap.topArtists)
+    }
+
+    private func storeCachedHomeData(playlists: [PlaylistSummary], charts: [PlaylistSummary], newSongs: [Track], newAlbums: [AlbumSummary], topArtists: [ArtistSummary]) {
+        guard !playlists.isEmpty || !charts.isEmpty || !newSongs.isEmpty else { return }
+        let scope = activeUin.isEmpty ? "0" : activeUin
+        let entries: [CachedTrackEntry] = newSongs.map { t in
+            let meta = trackRegistry[t.id]
+            return CachedTrackEntry(track: t, mid: meta?.mid ?? "", mediaMid: meta?.mediaMid ?? "")
+        }
+        let snap = CachedHomeSnapshot(playlists: playlists, charts: charts, newSongs: entries, newAlbums: newAlbums, topArtists: topArtists)
+        let dir = Self.playlistCacheDir
+        if let data = try? JSONEncoder().encode(snap) {
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try? data.write(to: dir.appendingPathComponent("home-\(scope).json"), options: .atomic)
+        }
+    }
+
+    func cachedExplore(category: String) -> [PlaylistSummary]? {
+        let safe = category.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? "default"
+        let file = Self.playlistCacheDir.appendingPathComponent("explore-\(safe).json")
+        guard let data = try? Data(contentsOf: file),
+              let list = try? JSONDecoder().decode([PlaylistSummary].self, from: data),
+              !list.isEmpty
+        else { return nil }
+        return list
+    }
+
+    private func storeCachedExplore(category: String, playlists: [PlaylistSummary]) {
+        guard !playlists.isEmpty else { return }
+        let safe = category.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? "default"
+        let dir = Self.playlistCacheDir
+        if let data = try? JSONEncoder().encode(playlists) {
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try? data.write(to: dir.appendingPathComponent("explore-\(safe).json"), options: .atomic)
+        }
+    }
+
+    func cachedPlaylistDetail(id: String) -> PlaylistDetail? {
+        if let hit = playlistDetailMemoryCache[id] {
+            return hit
+        }
+        let file = Self.playlistCacheDir.appendingPathComponent("\(id).json")
+        guard let data = try? Data(contentsOf: file),
+              let snap = try? JSONDecoder().decode(CachedPlaylistSnapshot.self, from: data)
+        else { return nil }
+        for entry in snap.entries {
+            registerTrack(id: entry.track.id, mid: entry.mid, mediaMid: entry.mediaMid)
+        }
+        let detail = PlaylistDetail(
+            tracks: snap.entries.map(\.track),
+            playCount: snap.playCount,
+            description: snap.description
+        )
+        playlistDetailMemoryCache[id] = detail
+        return detail
+    }
+
+    private func storePlaylistDetailCache(id: String, detail: PlaylistDetail) {
+        playlistDetailMemoryCache[id] = detail
+        let entries: [CachedTrackEntry] = detail.tracks.map { t in
+            let meta = trackRegistry[t.id]
+            return CachedTrackEntry(track: t, mid: meta?.mid ?? "", mediaMid: meta?.mediaMid ?? "")
+        }
+        let snap = CachedPlaylistSnapshot(entries: entries, playCount: detail.playCount, description: detail.description)
+        let dir = Self.playlistCacheDir
+        if let data = try? JSONEncoder().encode(snap) {
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try? data.write(to: dir.appendingPathComponent("\(id).json"), options: .atomic)
+        }
+        persistTrackRegistry()
+    }
+
+    func fetchPlaylistDetail(dissid: String) async throws -> PlaylistDetail {
+        guard isLoggedIn else { throw AuthError.accountNotFound }
+        let currentUin = activeUin.isEmpty ? "0" : activeUin
+        let header = cookieHeader
+        let urlString = "https://c.y.qq.com/qzone/fcg-bin/fcg_ucc_getcdinfo_byids_cp.fcg?type=1&json=1&utf8=1&onlysong=0&new_format=1&disstid=\(dissid)&loginUin=\(currentUin)&hostUin=0&format=json&inCharset=utf8&outCharset=utf-8&notice=0&platform=yqq.json&needNewCode=0"
+        guard let root = await Self.httpGetJSON(urlString, cookieHeader: header, referer: "https://y.qq.com/n/yqq/playlist"),
+              let cdlist = root["cdlist"] as? [[String: Any]],
+              let cd = cdlist.first
+        else {
+            let fallback = await fetchPlaylistDetailViaMusicu(dissid: dissid)
+            if !fallback.tracks.isEmpty { storePlaylistDetailCache(id: dissid, detail: fallback) }
+            return fallback
+        }
+
+        let playCount = (cd["visitnum"] as? Int) ?? (cd["listennum"] as? Int) ?? (cd["listen_num"] as? Int) ?? 0
+        let desc = (cd["desc"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let songs = cd["songlist"] as? [[String: Any]] ?? []
+        let result = songs.enumerated().compactMap { decodeQQTrack($0.element, fallbackIndex: $0.offset) }
+        let detail = PlaylistDetail(tracks: result, playCount: playCount, description: desc)
+        storePlaylistDetailCache(id: dissid, detail: detail)
+        return detail
+    }
+
+    private func fetchPlaylistDetailViaMusicu(dissid: String) async -> PlaylistDetail {
+        guard let tid = Int64(dissid.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+            return PlaylistDetail(tracks: [], playCount: 0, description: "")
+        }
+        let res = await postMusicu([
+            "comm": ["ct": 24, "cv": 0],
+            "req_0": [
+                "module": "music.srfDissInfo.aiDissInfo",
+                "method": "uniform_get_Dissinfo",
+                "param": ["disstid": tid, "userinfo": 1, "tag": 1, "song_begin": 0, "song_num": 200],
+            ],
+        ])
+        guard let req0 = res?["req_0"] as? [String: Any],
+              let data = req0["data"] as? [String: Any]
+        else { return PlaylistDetail(tracks: [], playCount: 0, description: "") }
+        let dirinfo = data["dirinfo"] as? [String: Any]
+        let playCount = dirinfo?["listennum"] as? Int ?? 0
+        let desc = Self.unescapeHTML(dirinfo?["desc"] as? String ?? "")
+        let songs = data["songlist"] as? [[String: Any]] ?? []
+        let tracks = songs.enumerated().compactMap { decodeQQTrack($0.element, fallbackIndex: $0.offset) }
+        return PlaylistDetail(tracks: tracks, playCount: playCount, description: desc)
+    }
+
+    func fetchPlaylistTracks(dissid: String) async throws -> [Track] {
+        try await fetchPlaylistDetail(dissid: dissid).tracks
+    }
+
+    struct ResolvedAudio: Sendable {
+        let url: URL
+        let fileType: String
+        let level: String
+    }
+
+    func resolveAudio(songmid: String, mediaMid: String, preferredQuality: String) async -> ResolvedAudio? {
+        let smid = songmid.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !smid.isEmpty else { return nil }
+        let mmid = mediaMid.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? smid : mediaMid.trimmingCharacters(in: .whitespacesAndNewlines)
+        let currentUin = isLoggedIn && !activeUin.isEmpty ? activeUin : "0"
+        let header = isLoggedIn ? cookieHeader : "uin=0; qqmusic_fromtag=66"
+        let g = guid()
+
+        let tiers: [(prefix: String, ext: String, level: String)]
+        switch preferredQuality {
+        case "standard":
+            tiers = [("M500", "mp3", "standard"), ("C400", "m4a", "standard")]
+        case "exhigh", "higher":
+            tiers = [("M800", "mp3", "exhigh"), ("M500", "mp3", "standard"), ("C400", "m4a", "standard")]
+        case "lossless":
+            tiers = [("F000", "flac", "lossless"), ("M800", "mp3", "exhigh"), ("M500", "mp3", "standard"), ("C400", "m4a", "standard")]
+        case "hires":
+            tiers = [("RS01", "flac", "hires"), ("F000", "flac", "lossless"), ("M800", "mp3", "exhigh"), ("M500", "mp3", "standard"), ("C400", "m4a", "standard")]
+        case "sky", "jyeffect":
+            let spatialLevel = preferredQuality == "jyeffect" ? "jyeffect" : "sky"
+            tiers = [("Q000", "flac", spatialLevel), ("RS01", "flac", "hires"), ("F000", "flac", "lossless"), ("M800", "mp3", "exhigh"), ("M500", "mp3", "standard"), ("C400", "m4a", "standard")]
+        case "jymaster":
+            tiers = [("AI00", "flac", "jymaster"), ("RS01", "flac", "hires"), ("F000", "flac", "lossless"), ("M800", "mp3", "exhigh"), ("M500", "mp3", "standard"), ("C400", "m4a", "standard")]
+        default:
+            tiers = [("F000", "flac", "lossless"), ("M800", "mp3", "exhigh"), ("M500", "mp3", "standard"), ("C400", "m4a", "standard")]
+        }
+
+        for tier in tiers {
+            if let url = await Self.requestVkeyURL(songmid: smid, filename: "\(tier.prefix)\(mmid).\(tier.ext)", uin: currentUin, guid: g, cookieHeader: header) {
+                if ["AI00", "Q000", "RS01"].contains(tier.prefix), !(await Self.isReachableAudioURL(url)) {
+                    continue
+                }
+                return ResolvedAudio(url: url, fileType: tier.ext, level: tier.level)
+            }
+        }
+        if let fallback = await Self.requestVkeyURL(songmid: smid, filename: nil, uin: currentUin, guid: g, cookieHeader: header) {
+            let lower = fallback.absoluteString.lowercased()
+            let ext = lower.contains(".flac") ? "flac" : lower.contains(".mp3") ? "mp3" : "m4a"
+            return ResolvedAudio(url: fallback, fileType: ext, level: "standard")
+        }
+        return nil
+    }
+
+    func resolveAudioURL(songmid: String, mediaMid: String, preferredQuality: String) async -> URL? {
+        await resolveAudio(songmid: songmid, mediaMid: mediaMid, preferredQuality: preferredQuality)?.url
+    }
+
+    private static func isReachableAudioURL(_ url: URL) async -> Bool {
+        var req = URLRequest(url: url, timeoutInterval: 6)
+        req.httpMethod = "HEAD"
+        req.setValue("https://y.qq.com/", forHTTPHeaderField: "Referer")
+        do {
+            let (_, resp) = try await URLSession.shared.data(for: req)
+            if let http = resp as? HTTPURLResponse {
+                return http.statusCode == 200 || http.statusCode == 206
+            }
+            return false
+        } catch {
+            return false
+        }
+    }
+
+    private static func requestVkeyURL(songmid: String, filename: String?, uin: String, guid: String, cookieHeader: String) async -> URL? {
+        guard let url = URL(string: "https://u.y.qq.com/cgi-bin/musicu.fcg") else { return nil }
+        var param: [String: Any] = [
+            "guid": guid,
+            "songmid": [songmid],
+            "songtype": [0],
+            "uin": uin,
+            "loginflag": 1,
+            "platform": "20",
+        ]
+        if let filename, !filename.isEmpty {
+            param["filename"] = [filename]
+        }
+        let body: [String: Any] = [
+            "comm": ["uin": uin, "format": "json", "ct": 20, "cv": 0],
+            "req": [
+                "module": "CDN.SrfCdnDispatchServer",
+                "method": "GetCdnDispatch",
+                "param": ["guid": guid, "calltype": 0, "userip": ""],
+            ],
+            "req_0": [
+                "module": "vkey.GetVkeyServer",
+                "method": "CgiGetVkey",
+                "param": param,
+            ],
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: body) else { return nil }
+        var req = URLRequest(url: url, timeoutInterval: 12)
+        req.httpMethod = "POST"
+        req.httpBody = data
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("https://y.qq.com", forHTTPHeaderField: "Referer")
+        req.setValue("Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:80.0) Gecko/20100101 Firefox/80.0", forHTTPHeaderField: "User-Agent")
+        req.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
+
+        do {
+            let (respData, response) = try await URLSession.shared.data(for: req)
+            guard (response as? HTTPURLResponse)?.statusCode == 200,
+                  let root = try JSONSerialization.jsonObject(with: respData) as? [String: Any],
+                  let req0 = root["req_0"] as? [String: Any],
+                  let r0Data = req0["data"] as? [String: Any],
+                  let infos = r0Data["midurlinfo"] as? [[String: Any]],
+                  var purl = (infos.first?["purl"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !purl.isEmpty
+            else { return nil }
+
+            if purl.hasPrefix("http://") || purl.hasPrefix("https://") {
+                return URL(string: httpsURL(purl))
+            }
+            let sip0 = (r0Data["sip"] as? [String] ?? []).map(httpsURL).first { $0.hasPrefix("https://") }
+            let sip1 = ((root["req"] as? [String: Any])?["data"] as? [String: Any])?["sip"] as? [String] ?? []
+            var host = sip0 ?? sip1.map(httpsURL).first { $0.hasPrefix("https://") } ?? "https://isure.stream.qqmusic.qq.com/"
+            if !host.hasSuffix("/") { host += "/" }
+            while purl.hasPrefix("/") { purl.removeFirst() }
+            return URL(string: host + purl)
+        } catch {
+            return nil
+        }
+    }
+
+    func fetchLyrics(songmid: String) async -> LyricResponse? {
+        let smid = songmid.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !smid.isEmpty,
+              let encoded = smid.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed)
+        else { return nil }
+        let header = isLoggedIn ? cookieHeader : "uin=0; qqmusic_fromtag=66"
+        let urlString = "https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg?songmid=\(encoded)&format=json&nobase64=1&g_tk=5381"
+        guard let root = await Self.httpGetJSON(urlString, cookieHeader: header, referer: "https://y.qq.com/") else { return nil }
+        let lyric = Self.unescapeHTML(root["lyric"] as? String ?? "")
+        let trans = Self.unescapeHTML(root["trans"] as? String ?? "")
+        guard !lyric.isEmpty else { return nil }
+        return LyricResponse(
+            lrc: .init(lyric: lyric),
+            tlyric: trans.isEmpty ? nil : .init(lyric: trans),
+            romalrc: nil,
+            yrc: nil,
+            ytlrc: nil,
+            yromalrc: nil,
+            lyricUser: nil,
+            transUser: nil,
+            nolyric: nil,
+            uncollected: nil
+        )
+    }
+
+    private static func unescapeHTML(_ raw: String) -> String {
+        guard !raw.isEmpty else { return "" }
+        return raw
+            .replacingOccurrences(of: "&apos;", with: "'")
+            .replacingOccurrences(of: "&#39;", with: "'")
+            .replacingOccurrences(of: "&quot;", with: "\"")
+            .replacingOccurrences(of: "&lt;", with: "<")
+            .replacingOccurrences(of: "&gt;", with: ">")
+            .replacingOccurrences(of: "&#10;", with: "\n")
+            .replacingOccurrences(of: "&#13;", with: "\r")
+            .replacingOccurrences(of: "&amp;", with: "&")
+    }
+
+    // MARK: - Home / Explore / FM / Search / Comments (Isolated QQ Mode)
+
+    private func postMusicu(_ body: [String: Any]) async -> [String: Any]? {
+        guard let url = URL(string: "https://u.y.qq.com/cgi-bin/musicu.fcg"),
+              let data = try? JSONSerialization.data(withJSONObject: body)
+        else { return nil }
+        var req = URLRequest(url: url, timeoutInterval: 12)
+        req.httpMethod = "POST"
+        req.httpBody = data
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("https://y.qq.com/", forHTTPHeaderField: "Referer")
+        req.setValue(Self.apiUserAgent, forHTTPHeaderField: "User-Agent")
+        req.setValue(isLoggedIn ? cookieHeader : "uin=0; qqmusic_fromtag=66", forHTTPHeaderField: "Cookie")
+        do {
+            let (respData, response) = try await URLSession.shared.data(for: req)
+            guard (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
+            return try JSONSerialization.jsonObject(with: respData) as? [String: Any]
+        } catch {
+            return nil
+        }
+    }
+
+    private func decodeQQTrack(_ s: [String: Any], fallbackIndex: Int) -> Track? {
+        let mid = (s["mid"] as? String ?? s["songmid"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !mid.isEmpty else { return nil }
+        let fileObj = s["file"] as? [String: Any]
+        var mediaMid = (fileObj?["media_mid"] as? String ?? s["strMediaMid"] as? String ?? mid).trimmingCharacters(in: .whitespacesAndNewlines)
+        if mediaMid.isEmpty { mediaMid = mid }
+        let rawId = (s["id"] as? Int) ?? (s["songid"] as? Int) ?? 0
+        let id = rawId > 0 ? rawId : (abs(mid.hashValue) % 1_000_000_000 + 1_000_000_000)
+        let name = s["name"] as? String ?? s["songname"] as? String ?? "未知歌曲"
+        let singers = (s["singer"] as? [[String: Any]] ?? []).map { sg -> [String: Any] in
+            ["id": sg["id"] as? Int ?? 0, "name": sg["name"] as? String ?? ""]
+        }
+        let albumObj = s["album"] as? [String: Any]
+        let albumId = albumObj?["id"] as? Int ?? s["albumid"] as? Int ?? 0
+        let albumName = albumObj?["name"] as? String ?? s["albumname"] as? String ?? ""
+        let albumMid = (albumObj?["mid"] as? String ?? s["albummid"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let cover = albumMid.isEmpty ? "" : "https://y.gtimg.cn/music/photo_new/T002R300x300M000\(albumMid).jpg"
+        let dt = (s["interval"] as? Int ?? 0) * 1000
+        let trackJSON: [String: Any] = [
+            "id": id,
+            "name": name,
+            "ar": singers,
+            "al": ["id": albumId, "name": albumName, "picUrl": cover],
+            "dt": dt,
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: trackJSON),
+              let track = try? JSONDecoder().decode(Track.self, from: data)
+        else { return nil }
+        registerTrack(id: track.id, mid: mid, mediaMid: mediaMid)
+        return track
+    }
+
+    private static func categoryId(for name: String) -> Int {
+        switch name {
+        case "华语": return 165
+        case "流行": return 6
+        case "摇滚": return 11
+        case "民谣": return 28
+        case "电子": return 24
+        case "轻音乐": return 15
+        case "影视原声": return 133
+        case "ACG": return 39
+        case "欧美": return 167
+        case "日语": return 169
+        case "韩语": return 168
+        case "说唱": return 18
+        case "古风": return 194
+        case "爵士": return 12
+        case "古典": return 13
+        default: return 10000000
+        }
+    }
+
+    private func fetchDissByTag(categoryId: Int, sortId: Int, sin: Int, ein: Int) async -> [PlaylistSummary] {
+        let header = isLoggedIn ? cookieHeader : "uin=0; qqmusic_fromtag=66"
+        let url = "https://c.y.qq.com/splcloud/fcgi-bin/fcg_get_diss_by_tag.fcg?picmid=1&rnd=\(Double.random(in: 0...1))&g_tk=5381&loginUin=0&hostUin=0&format=json&inCharset=utf8&outCharset=utf-8&notice=0&platform=yqq.json&needNewCode=0&categoryId=\(categoryId)&sortId=\(sortId)&sin=\(sin)&ein=\(ein)"
+        guard let root = await Self.httpGetJSON(url, cookieHeader: header, referer: "https://y.qq.com/"),
+              let data = root["data"] as? [String: Any],
+              let list = data["list"] as? [[String: Any]]
+        else { return [] }
+        return list.compactMap { item in
+            let id = Self.stringValue(item["dissid"])
+            guard !id.isEmpty else { return nil }
+            return PlaylistSummary(
+                id: id,
+                name: Self.unescapeHTML(item["dissname"] as? String ?? "QQ 音乐歌单"),
+                coverURL: Self.httpsURL(item["imgurl"] as? String ?? ""),
+                trackCount: item["song_cnt"] as? Int ?? 0
+            )
+        }
+    }
+
+    private func fetchTopLists() async -> [PlaylistSummary] {
+        let header = isLoggedIn ? cookieHeader : "uin=0; qqmusic_fromtag=66"
+        guard let root = await Self.httpGetJSON("https://c.y.qq.com/v8/fcg-bin/fcg_myqq_toplist.fcg?format=json", cookieHeader: header, referer: "https://y.qq.com/"),
+              let data = root["data"] as? [String: Any],
+              let list = data["topList"] as? [[String: Any]]
+        else { return [] }
+        return list.compactMap { item in
+            let id = Self.stringValue(item["id"])
+            guard !id.isEmpty else { return nil }
+            return PlaylistSummary(
+                id: id,
+                name: item["topTitle"] as? String ?? "QQ 音乐榜单",
+                coverURL: Self.httpsURL(item["picUrl"] as? String ?? ""),
+                trackCount: 0,
+                isToplist: true
+            )
+        }
+    }
+
+    func fetchHomeData() async -> (playlists: [PlaylistSummary], charts: [PlaylistSummary], newSongs: [Track], newAlbums: [AlbumSummary], topArtists: [ArtistSummary]) {
+        async let playlistsTask = fetchDissByTag(categoryId: 10000000, sortId: 5, sin: 0, ein: 15)
+        async let chartsTask = fetchTopLists()
+        async let muTask = postMusicu([
+            "comm": ["ct": 24],
+            "new_song": ["module": "newsong.NewSongServer", "method": "get_new_song_info", "param": ["type": 5]],
+            "new_album": ["module": "newalbum.NewAlbumServer", "method": "get_new_album_info", "param": ["area": 1, "sin": 0, "num": 16]],
+            "singers": ["module": "music.musichallSinger.SingerList", "method": "GetSingerListIndex", "param": ["area": -100, "sex": -100, "genre": -100, "index": -100, "sin": 0, "cur_page": 1]],
+        ])
+        let (playlists, charts, mu) = await (playlistsTask, chartsTask, muTask)
+        var songs: [Track] = []
+        if let ns = mu?["new_song"] as? [String: Any],
+           let data = ns["data"] as? [String: Any],
+           let list = data["songlist"] as? [[String: Any]] {
+            for (idx, item) in list.prefix(24).enumerated() {
+                if let t = decodeQQTrack(item, fallbackIndex: idx) { songs.append(t) }
+            }
+        }
+        var newAlbums: [AlbumSummary] = []
+        if let na = mu?["new_album"] as? [String: Any],
+           let data = na["data"] as? [String: Any],
+           let list = data["albums"] as? [[String: Any]] {
+            newAlbums = list.compactMap { a -> AlbumSummary? in
+                let mid = (a["mid"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !mid.isEmpty else { return nil }
+                let singers = a["singers"] as? [[String: Any]] ?? []
+                let artist = singers.first?["name"] as? String ?? ""
+                return AlbumSummary(
+                    id: mid,
+                    mid: mid,
+                    name: a["name"] as? String ?? "未知专辑",
+                    artistName: artist,
+                    coverURL: "https://y.gtimg.cn/music/photo_new/T002R300x300M000\(mid).jpg"
+                )
+            }
+        }
+        var topArtists: [ArtistSummary] = []
+        if let sg = mu?["singers"] as? [String: Any],
+           let data = sg["data"] as? [String: Any],
+           let list = data["singerlist"] as? [[String: Any]] {
+            topArtists = list.prefix(12).compactMap { item -> ArtistSummary? in
+                let smid = (item["singer_mid"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !smid.isEmpty else { return nil }
+                let pic = Self.httpsURL(item["singer_pic"] as? String ?? "https://y.gtimg.cn/music/photo_new/T001R300x300M000\(smid).jpg")
+                return ArtistSummary(
+                    id: smid,
+                    mid: smid,
+                    name: item["singer_name"] as? String ?? "未知歌手",
+                    coverURL: pic
+                )
+            }
+        }
+        storeCachedHomeData(playlists: playlists, charts: charts, newSongs: songs, newAlbums: newAlbums, topArtists: topArtists)
+        return (playlists, charts, songs, newAlbums, topArtists)
+    }
+
+    func fetchExplore(category: String, offset: Int) async -> (playlists: [PlaylistSummary], more: Bool) {
+        if category == "排行榜" {
+            let list = await fetchTopLists()
+            if offset == 0 { storeCachedExplore(category: category, playlists: list) }
+            return (list, false)
+        }
+        let catId = Self.categoryId(for: category)
+        let sortId = category == "精品歌单" ? 2 : 5
+        let list = await fetchDissByTag(categoryId: catId, sortId: sortId, sin: offset, ein: offset + 29)
+        if offset == 0 { storeCachedExplore(category: category, playlists: list) }
+        return (list, list.count >= 30)
+    }
+
+    func fetchToplistDetail(topId: String) async throws -> PlaylistDetail {
+        let header = isLoggedIn ? cookieHeader : "uin=0; qqmusic_fromtag=66"
+        let url = "https://c.y.qq.com/v8/fcg-bin/fcg_v8_toplist_cp.fcg?format=json&page=detail&type=top&topid=\(topId)&song_begin=0&song_num=100"
+        guard let root = await Self.httpGetJSON(url, cookieHeader: header, referer: "https://y.qq.com/") else {
+            return PlaylistDetail(tracks: [], playCount: 0, description: "")
+        }
+        let info = root["topinfo"] as? [String: Any]
+        let playCount = info?["listennum"] as? Int ?? 0
+        let desc = Self.unescapeHTML(info?["info"] as? String ?? "")
+        let songlist = root["songlist"] as? [[String: Any]] ?? []
+        var tracks: [Track] = []
+        for (idx, item) in songlist.enumerated() {
+            if let d = item["data"] as? [String: Any], let t = decodeQQTrack(d, fallbackIndex: idx) {
+                tracks.append(t)
+            }
+        }
+        let detail = PlaylistDetail(tracks: tracks, playCount: playCount, description: desc)
+        if !tracks.isEmpty { storePlaylistDetailCache(id: "top-\(topId)", detail: detail) }
+        return detail
+    }
+
+    func fetchFMTracks() async -> [Track] {
+        let topId = ["26", "27", "4", "62"].randomElement() ?? "26"
+        let detail = (try? await fetchToplistDetail(topId: topId)) ?? PlaylistDetail(tracks: [], playCount: 0, description: "")
+        return Array(detail.tracks.shuffled().prefix(20))
+    }
+
+    func searchSongs(query: String, limit: Int = 30) async -> [Track] {
+        let res = await postMusicu([
+            "comm": ["ct": 19, "cv": 1859, "uin": 0],
+            "req": [
+                "module": "music.search.SearchCgiService",
+                "method": "DoSearchForQQMusicDesktop",
+                "param": ["query": query, "search_type": 0, "num_per_page": min(max(limit, 10), 50), "page_num": 1, "grp": 1, "remoteplace": "txt.newclient.top"],
+            ],
+        ])
+        guard let req = res?["req"] as? [String: Any],
+              let data = req["data"] as? [String: Any],
+              let body = data["body"] as? [String: Any],
+              let songObj = body["song"] as? [String: Any],
+              let list = songObj["list"] as? [[String: Any]]
+        else { return [] }
+        return list.enumerated().compactMap { decodeQQTrack($0.element, fallbackIndex: $0.offset) }
+    }
+
+    func searchPlaylists(query: String, limit: Int = 20) async -> [PlaylistSummary] {
+        let res = await postMusicu([
+            "comm": ["ct": 19, "cv": 1859, "uin": 0],
+            "req": [
+                "module": "music.search.SearchCgiService",
+                "method": "DoSearchForQQMusicDesktop",
+                "param": ["query": query, "search_type": 3, "num_per_page": min(max(limit, 10), 40), "page_num": 1, "grp": 1, "remoteplace": "txt.newclient.top"],
+            ],
+        ])
+        guard let req = res?["req"] as? [String: Any],
+              let data = req["data"] as? [String: Any],
+              let body = data["body"] as? [String: Any],
+              let sl = body["songlist"] as? [String: Any],
+              let list = sl["list"] as? [[String: Any]]
+        else { return [] }
+        return list.compactMap { item in
+            let id = Self.stringValue(item["dissid"])
+            guard !id.isEmpty else { return nil }
+            return PlaylistSummary(
+                id: id,
+                name: Self.unescapeHTML(item["dissname"] as? String ?? "QQ 音乐歌单"),
+                coverURL: Self.httpsURL(item["imgurl"] as? String ?? ""),
+                trackCount: item["song_count"] as? Int ?? 0
+            )
+        }
+    }
+
+    struct AlbumSummary: Identifiable, Hashable, Sendable, Codable {
+        let id: String
+        let mid: String
+        let name: String
+        let artistName: String
+        let coverURL: String
+    }
+
+    struct ArtistSummary: Identifiable, Hashable, Sendable, Codable {
+        let id: String
+        let mid: String
+        let name: String
+        let coverURL: String
+    }
+
+    struct AlbumDetail: Sendable {
+        let album: AlbumSummary
+        let description: String
+        let songs: [Track]
+    }
+
+    struct ArtistDetail: Sendable {
+        let artist: ArtistSummary
+        let hotSongs: [Track]
+        let albums: [AlbumSummary]
+    }
+
+    func searchArtists(query: String, limit: Int = 20) async -> [ArtistSummary] {
+        let res = await postMusicu([
+            "comm": ["ct": 19, "cv": 1859, "uin": 0],
+            "req": [
+                "module": "music.search.SearchCgiService",
+                "method": "DoSearchForQQMusicDesktop",
+                "param": ["query": query, "search_type": 1, "num_per_page": min(max(limit, 10), 40), "page_num": 1, "grp": 1, "remoteplace": "txt.newclient.top"],
+            ],
+        ])
+        guard let req = res?["req"] as? [String: Any],
+              let data = req["data"] as? [String: Any],
+              let body = data["body"] as? [String: Any],
+              let sg = body["singer"] as? [String: Any],
+              let list = sg["list"] as? [[String: Any]]
+        else { return [] }
+        return list.compactMap { item in
+            let mid = (item["singerMID"] as? String ?? item["mid"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !mid.isEmpty else { return nil }
+            let name = item["singerName"] as? String ?? item["name"] as? String ?? "未知歌手"
+            let pic = Self.httpsURL(item["singerPic"] as? String ?? "https://y.gtimg.cn/music/photo_new/T001R300x300M000\(mid).jpg")
+            return ArtistSummary(id: mid, mid: mid, name: name, coverURL: pic)
+        }
+    }
+
+    func searchAlbums(query: String, limit: Int = 20) async -> [AlbumSummary] {
+        let res = await postMusicu([
+            "comm": ["ct": 19, "cv": 1859, "uin": 0],
+            "req": [
+                "module": "music.search.SearchCgiService",
+                "method": "DoSearchForQQMusicDesktop",
+                "param": ["query": query, "search_type": 2, "num_per_page": min(max(limit, 10), 40), "page_num": 1, "grp": 1, "remoteplace": "txt.newclient.top"],
+            ],
+        ])
+        guard let req = res?["req"] as? [String: Any],
+              let data = req["data"] as? [String: Any],
+              let body = data["body"] as? [String: Any],
+              let alb = body["album"] as? [String: Any],
+              let list = alb["list"] as? [[String: Any]]
+        else { return [] }
+        return list.compactMap { item in
+            let mid = (item["albumMID"] as? String ?? item["mid"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !mid.isEmpty else { return nil }
+            let name = item["albumName"] as? String ?? item["name"] as? String ?? "未知专辑"
+            let artist = item["singerName"] as? String ?? ""
+            let pic = Self.httpsURL(item["albumPic"] as? String ?? "https://y.gtimg.cn/music/photo_new/T002R300x300M000\(mid).jpg")
+            return AlbumSummary(id: mid, mid: mid, name: name, artistName: artist, coverURL: pic)
+        }
+    }
+
+    func fetchAlbumDetail(albumMid: String) async -> AlbumDetail? {
+        let mid = albumMid.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !mid.isEmpty else { return nil }
+        let res = await postMusicu([
+            "comm": ["ct": 24, "cv": 0],
+            "info": [
+                "module": "music.musichallAlbum.AlbumInfoServer",
+                "method": "GetAlbumDetail",
+                "param": ["albumMid": mid],
+            ],
+            "songs": [
+                "module": "music.musichallAlbum.AlbumSongList",
+                "method": "GetAlbumSongList",
+                "param": ["albumMid": mid, "begin": 0, "num": 100, "order": 2],
+            ],
+        ])
+        let infoData = (res?["info"] as? [String: Any])?["data"] as? [String: Any]
+        let basic = infoData?["basicInfo"] as? [String: Any]
+        let singerList = ((infoData?["singer"] as? [String: Any])?["singerList"] as? [[String: Any]]) ?? []
+        let artistName = singerList.first?["name"] as? String ?? ""
+        let albumName = basic?["albumName"] as? String ?? "未知专辑"
+        let desc = Self.unescapeHTML(basic?["desc"] as? String ?? "")
+        let songList = (((res?["songs"] as? [String: Any])?["data"] as? [String: Any])?["songList"] as? [[String: Any]]) ?? []
+        let tracks = songList.enumerated().compactMap { idx, item -> Track? in
+            guard let info = item["songInfo"] as? [String: Any] else { return nil }
+            return decodeQQTrack(info, fallbackIndex: idx)
+        }
+        let summary = AlbumSummary(
+            id: mid,
+            mid: mid,
+            name: albumName,
+            artistName: artistName,
+            coverURL: "https://y.gtimg.cn/music/photo_new/T002R300x300M000\(mid).jpg"
+        )
+        return AlbumDetail(album: summary, description: desc, songs: tracks)
+    }
+
+    func fetchArtistDetail(singerMid: String) async -> ArtistDetail? {
+        let smid = singerMid.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !smid.isEmpty else { return nil }
+        let res = await postMusicu([
+            "comm": ["ct": 24, "cv": 0],
+            "songs": [
+                "module": "musichall.song_list_server",
+                "method": "GetSingerSongList",
+                "param": ["singerMid": smid, "order": 1, "number": 60, "begin": 0],
+            ],
+            "albums": [
+                "module": "music.musichallAlbum.AlbumListServer",
+                "method": "GetAlbumList",
+                "param": ["singerMid": smid, "order": 0, "number": 40, "begin": 0],
+            ],
+        ])
+        let sList = (((res?["songs"] as? [String: Any])?["data"] as? [String: Any])?["songList"] as? [[String: Any]]) ?? []
+        guard !sList.isEmpty else { return nil }
+        var singerName = ""
+        var tracks: [Track] = []
+        for (idx, item) in sList.enumerated() {
+            guard let info = item["songInfo"] as? [String: Any] else { continue }
+            if singerName.isEmpty, let sgs = info["singer"] as? [[String: Any]] {
+                singerName = sgs.first(where: { ($0["mid"] as? String) == smid })?["name"] as? String
+                    ?? sgs.first?["name"] as? String ?? ""
+            }
+            if let t = decodeQQTrack(info, fallbackIndex: idx) { tracks.append(t) }
+        }
+        if singerName.isEmpty { singerName = "未知歌手" }
+        let aList = (((res?["albums"] as? [String: Any])?["data"] as? [String: Any])?["albumList"] as? [[String: Any]]) ?? []
+        let albums: [AlbumSummary] = aList.compactMap { a in
+            let amid = (a["albumMid"] as? String ?? a["mid"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !amid.isEmpty else { return nil }
+            return AlbumSummary(
+                id: amid,
+                mid: amid,
+                name: a["albumName"] as? String ?? a["name"] as? String ?? "未知专辑",
+                artistName: singerName,
+                coverURL: "https://y.gtimg.cn/music/photo_new/T002R300x300M000\(amid).jpg"
+            )
+        }
+        let summary = ArtistSummary(
+            id: smid,
+            mid: smid,
+            name: singerName,
+            coverURL: "https://y.gtimg.cn/music/photo_new/T001R300x300M000\(smid).jpg"
+        )
+        return ArtistDetail(artist: summary, hotSongs: tracks, albums: albums)
+    }
+
+    func fetchCollections() async -> (albums: [AlbumSummary], artists: [ArtistSummary]) {
+        guard isLoggedIn, !activeUin.isEmpty,
+              let rec = records.first(where: { $0.uin == activeUin }) else { return ([], []) }
+        let header = Self.buildCookieHeader(rec.cookies)
+        let gtk = Self.calcGtk(rec.cookies)
+        var albums: [AlbumSummary] = []
+        var artists: [ArtistSummary] = []
+        if activeUin.allSatisfy(\.isNumber) {
+            let albUrl = "https://c.y.qq.com/fav/fcgi-bin/fcg_get_profile_order_asset.fcg?ct=20&cid=205360956&userid=\(activeUin)&reqtype=2&sin=0&ein=80&g_tk=\(gtk)&loginUin=\(activeUin)&hostUin=0&format=json&inCharset=utf8&outCharset=utf-8&notice=0&platform=yqq.json&needNewCode=0"
+            if let albRes = await Self.httpGetJSON(albUrl, cookieHeader: header, referer: "https://y.qq.com/portal/profile.html"),
+               let data = albRes["data"] as? [String: Any],
+               let list = data["albumlist"] as? [[String: Any]] {
+                albums = list.compactMap { a -> AlbumSummary? in
+                    let amid = (a["albummid"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !amid.isEmpty else { return nil }
+                    return AlbumSummary(
+                        id: amid,
+                        mid: amid,
+                        name: a["albumname"] as? String ?? "未知专辑",
+                        artistName: a["singername"] as? String ?? "",
+                        coverURL: "https://y.gtimg.cn/music/photo_new/T002R300x300M000\(amid).jpg"
+                    )
+                }
+            }
+            if let sgRes = await postMusicu([
+                "comm": androidComm(),
+                "req_0": [
+                    "module": "music.concern.RelationList",
+                    "method": "GetFollowSingerList",
+                    "param": ["From": 0, "Size": 80, "HostUin": activeUin],
+                ],
+            ]),
+               let req0 = sgRes["req_0"] as? [String: Any],
+               let sData = req0["data"] as? [String: Any],
+               let sList = (sData["List"] as? [[String: Any]]) ?? (sData["list"] as? [[String: Any]]) {
+                artists = sList.compactMap { s -> ArtistSummary? in
+                    let smid = (s["Mid"] as? String ?? s["mid"] as? String ?? s["singer_mid"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !smid.isEmpty else { return nil }
+                    let name = s["Name"] as? String ?? s["name"] as? String ?? s["nick"] as? String ?? "未知歌手"
+                    let pic = Self.httpsURL(s["Avatar"] as? String ?? s["pic"] as? String ?? "https://y.gtimg.cn/music/photo_new/T001R300x300M000\(smid).jpg")
+                    return ArtistSummary(id: smid, mid: smid, name: name, coverURL: pic)
+                }
+            }
+        }
+        return (albums, artists)
+    }
+
+    func fetchComments(songID: Int) async -> SongCommentsPage {
+        let header = isLoggedIn ? cookieHeader : "uin=0; qqmusic_fromtag=66"
+        let url = "https://c.y.qq.com/base/fcgi-bin/fcg_global_comment_h5.fcg?format=json&cid=205360772&reqtype=2&biztype=1&topid=\(songID)&cmd=8&needmusiccrit=0&pagenum=0&pagesize=30"
+        guard let root = await Self.httpGetJSON(url, cookieHeader: header, referer: "https://y.qq.com/") else {
+            return SongCommentsPage()
+        }
+        func parse(_ list: [[String: Any]]?) -> [SongComment] {
+            guard let list else { return [] }
+            return list.enumerated().compactMap { idx, c in
+                let raw = Self.unescapeHTML(c["rootcommentcontent"] as? String ?? "")
+                    .replacingOccurrences(of: #"\[em\]e\d+\[/em\]"#, with: "", options: .regularExpression)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !raw.isEmpty else { return nil }
+                let cidStr = c["commentid"] as? String ?? "\(idx)"
+                let cid = abs(cidStr.hashValue)
+                let sec = c["time"] as? TimeInterval ?? 0
+                let date = sec > 0 ? Date(timeIntervalSince1970: sec > 10_000_000_000 ? sec / 1000 : sec) : nil
+                return SongComment(
+                    id: cid,
+                    nickname: c["nick"] as? String ?? "QQ音乐用户",
+                    avatarURL: Self.httpsURL(c["avatarurl"] as? String ?? ""),
+                    content: raw,
+                    time: date,
+                    likedCount: c["praisenum"] as? Int ?? 0
+                )
+            }
+        }
+        let hot = parse((root["hot_comment"] as? [String: Any])?["commentlist"] as? [[String: Any]])
+        let comObj = root["comment"] as? [String: Any]
+        let latest = parse(comObj?["commentlist"] as? [[String: Any]])
+        let total = comObj?["commenttotal"] as? Int ?? latest.count
+        return SongCommentsPage(hot: hot, latest: latest, total: total, more: false)
+    }
+
+    // MARK: - Cookie Parsing & Helpers
+
+    static func parseCookieString(_ raw: String) -> [String: String] {
+        var cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleaned.lowercased().hasPrefix("cookie:") {
+            cleaned = String(cleaned.dropFirst(7)).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        cleaned = cleaned.replacingOccurrences(of: "\r", with: ";")
+            .replacingOccurrences(of: "\n", with: ";")
+
+        var out: [String: String] = [:]
+        for part in cleaned.split(separator: ";") {
+            guard let eq = part.firstIndex(of: "=") else { continue }
+            let k = part[..<eq].trimmingCharacters(in: .whitespacesAndNewlines)
+            let v = part[part.index(after: eq)...].trimmingCharacters(in: .whitespacesAndNewlines)
+            if !k.isEmpty, !v.isEmpty {
+                out[k] = v
+            }
+        }
+        return out
+    }
+
+    private static func extractIdentity(from dict: [String: String]) -> String {
+        for key in identityKeys {
+            let v = (dict[key] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !v.isEmpty, v != "0", v.lowercased() != "o0" {
+                return v
+            }
+        }
+        return ""
+    }
+
+    private static func hasCredential(in dict: [String: String]) -> Bool {
+        credentialKeys.contains { !(dict[$0] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    }
+
+    private static func extractUin(from dict: [String: String]) -> String {
+        for key in identityKeys {
+            let v = (dict[key] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !v.isEmpty, v != "0" else { continue }
+            if key == "wxopenid" { return v }
+            var s = v
+            while s.first == "o" || s.first == "O" { s.removeFirst() }
+            while s.first == "0" { s.removeFirst() }
+            if !s.isEmpty { return s }
+        }
+        return ""
+    }
+
+    private static func defaultNickname(for uin: String) -> String {
+        uin.isEmpty ? "QQ音乐用户" : "QQ音乐用户 \(uin)"
+    }
+
+    private static func buildCookieHeader(_ dict: [String: String]) -> String {
+        dict.sorted { $0.key < $1.key }
+            .filter { !$0.value.isEmpty }
+            .map { "\($0.key)=\($0.value)" }
+            .joined(separator: "; ")
+    }
+
+    // MARK: - Profile & VIP Fetch
+
+    private struct ProfileResult: Sendable {
+        let nickname: String
+        let avatarURL: String
+        let vipBadge: String
+        init(nickname: String, avatarURL: String, vipBadge: String = "") {
+            self.nickname = nickname
+            self.avatarURL = avatarURL
+            self.vipBadge = vipBadge
+        }
+    }
+
+    private static func fetchProfile(uin: String, cookieHeader: String, cookies: [String: String]) async -> ProfileResult {
+        var fallbackNick = ""
+        for k in ["ptnick", "nick", "nickname"] {
+            if let raw = cookies[k]?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
+                fallbackNick = (raw.removingPercentEncoding ?? raw).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !fallbackNick.isEmpty { break }
+            }
+        }
+        if fallbackNick.isEmpty { fallbackNick = defaultNickname(for: uin) }
+
+        guard !uin.isEmpty, uin.allSatisfy(\.isNumber),
+              let url = URL(string: "https://c.y.qq.com/rsc/fcgi-bin/fcg_get_profile_homepage.fcg?cid=205360838&userid=\(uin)&reqfrom=1&g_tk=5381&loginUin=\(uin)&hostUin=0&format=json&inCharset=utf8&outCharset=utf-8&notice=0&platform=yqq.json&needNewCode=0")
+        else {
+            return ProfileResult(nickname: fallbackNick, avatarURL: "")
+        }
+
+        var req = URLRequest(url: url, timeoutInterval: 10)
+        req.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
+        req.setValue("https://y.qq.com/", forHTTPHeaderField: "Referer")
+        req.setValue(apiUserAgent, forHTTPHeaderField: "User-Agent")
+
+        do {
+            let (data, response) = try await URLSession.shared.data(for: req)
+            guard (response as? HTTPURLResponse)?.statusCode == 200,
+                  let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let payload = root["data"] as? [String: Any],
+                  let creator = payload["creator"] as? [String: Any]
+            else {
+                return ProfileResult(nickname: fallbackNick, avatarURL: "")
+            }
+            let nick = (creator["nick"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            var head = (creator["headpic"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if head.hasPrefix("http://") {
+                head = "https://" + head.dropFirst(7)
+            }
+            let vip = Self.parseVipBadge(from: creator)
+            return ProfileResult(nickname: nick.isEmpty ? fallbackNick : nick, avatarURL: head, vipBadge: vip)
+        } catch {
+            return ProfileResult(nickname: fallbackNick, avatarURL: "")
+        }
+    }
+
+    private static func parseVipBadge(from creator: [String: Any]) -> String {
+        guard let lvinfo = creator["lvinfo"] as? [[String: Any]] else { return "" }
+        var best = ""
+        var bestRank = 0
+        for item in lvinfo {
+            let url = (item["iconurl"] as? String ?? "").lowercased()
+            if url.isEmpty || url.contains("grey") || url.contains("gray") || url.contains("off") { continue }
+            let file = (url.split(separator: "/").last.map(String.init)) ?? url
+            if let svipRange = file.range(of: #"svip[^0-9]*([1-9][0-9]*)"#, options: .regularExpression) {
+                let matched = String(file[svipRange])
+                let digits = matched.filter(\.isNumber)
+                if let lv = Int(digits), 200 + lv > bestRank {
+                    bestRank = 200 + lv
+                    best = "SVIP\(lv)"
+                }
+                continue
+            }
+            if let vipRange = file.range(of: #"(?:^|[_-])[a-z]*vip[^0-9]*([1-9][0-9]*)"#, options: .regularExpression) {
+                let matched = String(file[vipRange])
+                let digits = matched.filter(\.isNumber)
+                if let lv = Int(digits), 100 + lv > bestRank {
+                    bestRank = 100 + lv
+                    best = "VIP\(lv)"
+                }
+            }
+        }
+        return best
+    }
+
+    private static func fetchVipBadge(uin: String, cookieHeader: String) async -> String {
+        guard let url = URL(string: "https://u.y.qq.com/cgi-bin/musicu.fcg") else { return "" }
+        let body: [String: Any] = [
+            "comm": ["ct": 24, "cv": 0, "uin": uin.isEmpty ? "0" : uin],
+            "req_0": [
+                "module": "music.member.getVipInfo",
+                "method": "get_vip_info",
+                "param": [String: Any](),
+            ],
+        ]
+        guard let jsonData = try? JSONSerialization.data(withJSONObject: body) else { return "" }
+
+        var req = URLRequest(url: url, timeoutInterval: 10)
+        req.httpMethod = "POST"
+        req.httpBody = jsonData
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
+        req.setValue("https://y.qq.com/", forHTTPHeaderField: "Referer")
+        req.setValue(apiUserAgent, forHTTPHeaderField: "User-Agent")
+
+        do {
+            let (data, response) = try await URLSession.shared.data(for: req)
+            guard (response as? HTTPURLResponse)?.statusCode == 200,
+                  let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let req0 = root["req_0"] as? [String: Any],
+                  let payload = req0["data"] as? [String: Any]
+            else { return "" }
+
+            if (payload["super_vip"] as? Int ?? 0) > 0 || (payload["svip"] as? Int ?? 0) > 0 {
+                return "超级会员"
+            }
+            if (payload["vip"] as? Int ?? 0) > 0 || (payload["green_vip"] as? Int ?? 0) > 0 || (payload["is_vip"] as? Int ?? 0) > 0 {
+                return "绿钻 VIP"
+            }
+            if let vipType = payload["vip_type"] as? String, !vipType.isEmpty, vipType != "0" {
+                return "VIP"
+            }
+        } catch {}
+        return ""
+    }
+
+    struct PrivateSessionItem: Identifiable, Sendable, Hashable {
+        let id: String
+        let sessionId: String
+        let userId: String
+        let nickname: String
+        let avatarURL: String
+        let lastMsg: String
+        let lastTime: Int64
+        let unread: Int
+    }
+
+    struct PrivateMessageItem: Identifiable, Sendable, Hashable {
+        let id: String
+        let fromUin: String
+        let isSelf: Bool
+        let text: String
+        let time: Int64
+    }
+
+    private func androidComm() -> [String: Any] {
+        var authst = ""
+        if let rec = records.first(where: { $0.uin == activeUin }) {
+            for k in ["qm_keyst", "qqmusic_key", "musickey", "music_key", "p_skey", "skey"] {
+                if let v = rec.cookies[k]?.trimmingCharacters(in: .whitespacesAndNewlines), !v.isEmpty {
+                    authst = v
+                    break
+                }
+            }
+        }
+        var comm: [String: Any] = [
+            "ct": 11,
+            "cv": 13020508,
+            "tmeAppID": "qqmusic",
+            "format": "json",
+            "inCharset": "utf-8",
+            "outCharset": "utf-8",
+            "uin": activeUin.isEmpty ? "0" : activeUin,
+        ]
+        if !authst.isEmpty { comm["authst"] = authst }
+        return comm
+    }
+
+    private static func extractMessageText(_ msg: [String: Any]?) -> String {
+        guard let msg else { return "" }
+        if let meta = msg["meta_data"] as? [String: Any] {
+            let content = (meta["content"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !content.isEmpty { return content }
+            let title = (meta["title"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !title.isEmpty { return title }
+        }
+        let tips = (msg["tips"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !tips.isEmpty { return tips }
+        let msgType = msg["msg_type"] as? Int ?? 0
+        if msgType == 2 { return "[图片]" }
+        if msgType == 3 { return "[语音]" }
+        if msgType == 5 || msgType == 6 { return "[视频]" }
+        return "[消息]"
+    }
+
+    func fetchPrivateSessions(size: Int = 30) async throws -> [PrivateSessionItem] {
+        guard isLoggedIn else { throw AuthError.missingCredential(fromWeb: false) }
+        let payload: [String: Any] = [
+            "comm": androidComm(),
+            "req_0": [
+                "module": "music.privateMsg.PrivateMsgRead",
+                "method": "GetSessionList",
+                "param": [
+                    "last_id": "",
+                    "order": 1,
+                    "size": max(1, min(size, 50)),
+                    "last_time": 0,
+                    "from": 0,
+                    "FansFlag": 1,
+                ],
+            ],
+        ]
+        guard let res = await postMusicu(payload),
+              let req0 = res["req_0"] as? [String: Any],
+              (req0["code"] as? Int ?? -1) == 0,
+              let data = req0["data"] as? [String: Any]
+        else {
+            throw NSError(domain: "QQMusicAuth", code: -1, userInfo: [NSLocalizedDescriptionKey: "QQ 音乐私信加载失败"])
+        }
+        let sessions = data["sessions"] as? [[String: Any]] ?? []
+        return sessions.enumerated().map { idx, s in
+            let user = s["user"] as? [String: Any]
+            let newMsg = s["new_msg"] as? [String: Any]
+            let sessionId = Self.stringValue(s["session_id"])
+            var peerUin = Self.stringValue(user?["uin"])
+            if peerUin.isEmpty { peerUin = Self.stringValue(user?["encrypt_uin"]) }
+            let nickRaw = (user?["nick"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let nick = nickRaw.isEmpty ? "QQ音乐用户" : nickRaw
+            let avatar = Self.httpsURL(user?["avatar"] as? String ?? "")
+            let unread = s["new_msg_cnt"] as? Int ?? 0
+            let rawTime = (s["sort_time"] as? Int64) ?? Int64(s["sort_time"] as? Int ?? (newMsg?["time"] as? Int ?? 0))
+            let ts = rawTime > 10_000_000_000 ? rawTime : rawTime * 1000
+            return PrivateSessionItem(
+                id: sessionId.isEmpty ? "\(peerUin)-\(idx)" : sessionId,
+                sessionId: sessionId,
+                userId: peerUin,
+                nickname: nick,
+                avatarURL: avatar,
+                lastMsg: Self.extractMessageText(newMsg),
+                lastTime: ts,
+                unread: unread
+            )
+        }
+    }
+
+    func fetchPrivateMessages(sessionId: String, userId: String, size: Int = 50) async throws -> [PrivateMessageItem] {
+        guard isLoggedIn else { throw AuthError.missingCredential(fromWeb: false) }
+        var param: [String: Any] = ["order": 1, "size": max(1, min(size, 50)), "flag": 0]
+        if !sessionId.isEmpty { param["session_id"] = sessionId }
+        if !userId.isEmpty { param["user_id"] = userId }
+        let payload: [String: Any] = [
+            "comm": androidComm(),
+            "req_0": [
+                "module": "music.privateMsg.PrivateMsgRead",
+                "method": "GetMessage",
+                "param": param,
+            ],
+        ]
+        guard let res = await postMusicu(payload),
+              let req0 = res["req_0"] as? [String: Any],
+              (req0["code"] as? Int ?? -1) == 0,
+              let data = req0["data"] as? [String: Any]
+        else {
+            throw NSError(domain: "QQMusicAuth", code: -1, userInfo: [NSLocalizedDescriptionKey: "QQ 音乐聊天记录加载失败"])
+        }
+        let myUin = activeUin
+        let msgs = data["messages"] as? [[String: Any]] ?? []
+        return msgs.enumerated().map { idx, m in
+            let from = m["from_user"] as? [String: Any]
+            let fromUin = Self.stringValue(from?["uin"])
+            let rawTime = (m["time"] as? Int64) ?? Int64(m["time"] as? Int ?? (m["sort_time"] as? Int ?? 0))
+            let ts = rawTime > 10_000_000_000 ? rawTime : rawTime * 1000
+            let msgId = Self.stringValue(m["id"])
+            return PrivateMessageItem(
+                id: msgId.isEmpty ? "\(idx)-\(ts)" : msgId,
+                fromUin: fromUin,
+                isSelf: !myUin.isEmpty && myUin == fromUin,
+                text: Self.extractMessageText(m),
+                time: ts
+            )
+        }.sorted { $0.time < $1.time }
+    }
+
+    func sendPrivateMessage(sessionId: String, userId: String, text: String) async throws {
+        guard isLoggedIn else { throw AuthError.missingCredential(fromWeb: false) }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        var param: [String: Any] = [
+            "last_msg_seq": 0,
+            "user_id": userId,
+            "entrance": 0,
+            "client_key": UUID().uuidString,
+            "msg_type": 1,
+            "meta_data": ["content": trimmed],
+            "user_input": trimmed,
+            "super_msg_flag": 0,
+        ]
+        if !sessionId.isEmpty { param["session_id"] = sessionId }
+        let payload: [String: Any] = [
+            "comm": androidComm(),
+            "req_0": [
+                "module": "music.privateMsg.PrivateMsgWrite",
+                "method": "SendMessageAsync",
+                "param": param,
+            ],
+        ]
+        guard let res = await postMusicu(payload),
+              let req0 = res["req_0"] as? [String: Any],
+              (req0["code"] as? Int ?? -1) == 0
+        else {
+            throw NSError(domain: "QQMusicAuth", code: -1, userInfo: [NSLocalizedDescriptionKey: "QQ 音乐私信发送失败"])
+        }
+    }
+
+    func createPlaylist(name: String) async throws -> (id: String, dirid: Int) {
+        guard isLoggedIn else { throw AuthError.missingCredential(fromWeb: false) }
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw NSError(domain: "QQMusicAuth", code: -1, userInfo: [NSLocalizedDescriptionKey: "请输入歌单名称"])
+        }
+        let payload: [String: Any] = [
+            "comm": androidComm(),
+            "req_0": [
+                "module": "music.musicasset.PlaylistBaseWrite",
+                "method": "AddPlaylist",
+                "param": ["dirName": trimmed],
+            ],
+        ]
+        guard let res = await postMusicu(payload),
+              let req0 = res["req_0"] as? [String: Any],
+              (req0["code"] as? Int ?? -1) == 0,
+              let data = req0["data"] as? [String: Any]
+        else {
+            throw NSError(domain: "QQMusicAuth", code: -1, userInfo: [NSLocalizedDescriptionKey: "QQ 音乐创建歌单失败"])
+        }
+        let dirid = data["dirId"] as? Int ?? 0
+        let tid = Self.stringValue(data["tid"])
+        await refreshLibrary()
+        return (tid.isEmpty || tid == "0" ? String(dirid) : tid, dirid)
+    }
+
+    func deletePlaylist(dirid: Int) async throws {
+        guard isLoggedIn, dirid > 0, dirid != 201 else {
+            throw NSError(domain: "QQMusicAuth", code: -1, userInfo: [NSLocalizedDescriptionKey: "无法删除该歌单"])
+        }
+        let payload: [String: Any] = [
+            "comm": androidComm(),
+            "req_0": [
+                "module": "music.musicasset.PlaylistBaseWrite",
+                "method": "DelPlaylist",
+                "param": ["dirId": dirid],
+            ],
+        ]
+        guard let res = await postMusicu(payload),
+              let req0 = res["req_0"] as? [String: Any],
+              (req0["code"] as? Int ?? -1) == 0
+        else {
+            throw NSError(domain: "QQMusicAuth", code: -1, userInfo: [NSLocalizedDescriptionKey: "QQ 音乐删除歌单失败"])
+        }
+        await refreshLibrary()
+    }
+
+    func updatePlaylistInfo(dirid: Int, name: String, desc: String) async throws {
+        guard isLoggedIn, dirid > 0 else {
+            throw NSError(domain: "QQMusicAuth", code: -1, userInfo: [NSLocalizedDescriptionKey: "歌单标识无效"])
+        }
+        var param: [String: Any] = ["dirId": dirid, "dirDesc": desc, "desc": desc, "mask": 95]
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty { param["dirName"] = trimmed }
+        let payload: [String: Any] = [
+            "comm": androidComm(),
+            "req_0": [
+                "module": "music.musicasset.PlaylistBaseWrite",
+                "method": "EditPlaylist",
+                "param": param,
+            ],
+        ]
+        guard let res = await postMusicu(payload),
+              let req0 = res["req_0"] as? [String: Any],
+              (req0["code"] as? Int ?? -1) == 0
+        else {
+            throw NSError(domain: "QQMusicAuth", code: -1, userInfo: [NSLocalizedDescriptionKey: "QQ 音乐保存歌单信息失败"])
+        }
+        await refreshLibrary()
+    }
+
+    static let likedLocalNotice = "由于官方收藏音乐没有封面和简介，但仍您可在以下用户名旁的箭头处修改封面和简介，您上传的封面和简介仅留存用作个人的歌单美化"
+
+    private func localDescKey(playlistID: String) -> String {
+        "antunes.qqmusic.localDesc.v1.\(activeUin.isEmpty ? "0" : activeUin).\(playlistID)"
+    }
+
+    func localPlaylistDescription(playlistID: String) -> String {
+        defaults.string(forKey: localDescKey(playlistID: playlistID)) ?? ""
+    }
+
+    func saveLocalPlaylistDescription(playlistID: String, description: String) {
+        defaults.set(description, forKey: localDescKey(playlistID: playlistID))
+    }
+
+    private static var customCoversDir: URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("AntunesQQCovers", isDirectory: true)
+    }
+
+    func defaultLikedPlaylistCoverURL() -> URL? {
+        let dir = Self.customCoversDir
+        let fileURL = dir.appendingPathComponent("qq-liked-default-v2.png")
+        if FileManager.default.fileExists(atPath: fileURL.path) {
+            return fileURL
+        }
+        try? FileManager.default.removeItem(at: dir.appendingPathComponent("qq-liked-default-v1.png"))
+        #if canImport(UIKit)
+        let size = CGSize(width: 800, height: 800)
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = true
+        let renderer = UIGraphicsImageRenderer(size: size, format: format)
+        let img = renderer.image { ctx in
+            UIColor.white.setFill()
+            ctx.fill(CGRect(origin: .zero, size: size))
+
+            let paragraph = NSMutableParagraphStyle()
+            paragraph.alignment = .center
+            paragraph.lineSpacing = 12
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: UIFont.systemFont(ofSize: 32, weight: .regular),
+                .foregroundColor: UIColor(white: 0.42, alpha: 1.0),
+                .paragraphStyle: paragraph,
+            ]
+            let text = Self.likedLocalNotice as NSString
+            let insetX: CGFloat = 96
+            let maxRect = CGSize(width: size.width - insetX * 2, height: size.height * 0.5)
+            let bounds = text.boundingRect(
+                with: maxRect,
+                options: [.usesLineFragmentOrigin, .usesFontLeading],
+                attributes: attrs,
+                context: nil
+            )
+            // Place slightly above vertical center so gradient title overlay at the bottom never covers it.
+            let y = (size.height * 0.42) - (bounds.height / 2)
+            let drawRect = CGRect(x: insetX, y: max(80, y), width: size.width - insetX * 2, height: ceil(bounds.height) + 8)
+            text.draw(in: drawRect, withAttributes: attrs)
+        }
+        if let png = img.pngData() {
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            if (try? png.write(to: fileURL, options: .atomic)) != nil {
+                return fileURL
+            }
+        }
+        #endif
+        return nil
+    }
+
+    func resolvePlaylistCoverURL(playlistID: String, remoteURL: String, isLiked: Bool = false) -> String {
+        let dir = Self.customCoversDir
+        if let files = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.contentModificationDateKey], options: .skipsHiddenFiles) {
+            let prefix = "\(playlistID)-"
+            let legacy = "\(playlistID).jpg"
+            let matched = files
+                .filter { $0.lastPathComponent.hasPrefix(prefix) || $0.lastPathComponent == legacy }
+                .sorted {
+                    let d0 = (try? $0.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                    let d1 = (try? $1.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                    return d0 > d1
+                }
+            if let newest = matched.first {
+                return newest.absoluteString
+            }
+        }
+        if isLiked, let fallback = defaultLikedPlaylistCoverURL() {
+            return fallback.absoluteString
+        }
+        return Self.httpsURL(remoteURL)
+    }
+
+    func saveCustomPlaylistCover(playlistID: String, imageData: Data) throws -> URL {
+        let dir = Self.customCoversDir
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        var finalData = imageData
+        #if canImport(UIKit)
+        if let img = UIImage(data: imageData), let jpeg = img.jpegData(compressionQuality: 0.9) {
+            finalData = jpeg
+        }
+        #endif
+        if let existing = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
+            let prefix = "\(playlistID)-"
+            let legacy = "\(playlistID).jpg"
+            for f in existing where f.lastPathComponent.hasPrefix(prefix) || f.lastPathComponent == legacy {
+                try? FileManager.default.removeItem(at: f)
+            }
+        }
+        let stamp = Int(Date().timeIntervalSince1970)
+        let fileURL = dir.appendingPathComponent("\(playlistID)-\(stamp).jpg")
+        try finalData.write(to: fileURL, options: .atomic)
+        let urlStr = fileURL.absoluteString
+        if let liked = likedPlaylist, liked.id == playlistID {
+            likedPlaylist = PlaylistSummary(id: liked.id, name: liked.name, coverURL: urlStr, trackCount: liked.trackCount, isToplist: liked.isToplist, dirid: liked.dirid)
+        }
+        if let idx = createdPlaylists.firstIndex(where: { $0.id == playlistID }) {
+            let old = createdPlaylists[idx]
+            createdPlaylists[idx] = PlaylistSummary(id: old.id, name: old.name, coverURL: urlStr, trackCount: old.trackCount, isToplist: old.isToplist, dirid: old.dirid)
+        }
+        storeCachedLibrary(for: activeUin)
+        return fileURL
+    }
+
+    func modifyPlaylistSongs(dirid: Int, tid: Int64 = 0, songIDs: [Int], add: Bool) async throws {
+        guard isLoggedIn, dirid > 0, !songIDs.isEmpty else {
+            throw NSError(domain: "QQMusicAuth", code: -1, userInfo: [NSLocalizedDescriptionKey: "歌单或歌曲无效"])
+        }
+        let vSongInfo: [[String: Any]] = songIDs.filter { $0 > 0 }.map { ["songId": $0, "songType": 0] }
+        let payload: [String: Any] = [
+            "comm": androidComm(),
+            "req_0": [
+                "module": "music.musicasset.PlaylistDetailWrite",
+                "method": add ? "AddSonglist" : "DelSonglist",
+                "param": [
+                    "dirId": dirid,
+                    "tid": tid,
+                    "bFmtUtf8": true,
+                    "v_songInfo": vSongInfo,
+                ],
+            ],
+        ]
+        guard let res = await postMusicu(payload),
+              let req0 = res["req_0"] as? [String: Any],
+              (req0["code"] as? Int ?? -1) == 0
+        else {
+            throw NSError(domain: "QQMusicAuth", code: -1, userInfo: [NSLocalizedDescriptionKey: add ? "添加到 QQ 音乐歌单失败" : "从 QQ 音乐歌单移除失败"])
+        }
+        if dirid == 201 {
+            for sid in songIDs {
+                if add { likedTrackIDs.insert(sid) } else { likedTrackIDs.remove(sid) }
+            }
+        }
+    }
+
+    func toggleLike(trackID: Int) async throws {
+        let willLike = !likedTrackIDs.contains(trackID)
+        try await modifyPlaylistSongs(dirid: 201, tid: 0, songIDs: [trackID], add: willLike)
+    }
+
+    func subscribePlaylist(dissid: String, subscribe: Bool) async throws {
+        guard isLoggedIn, let tid = Int64(dissid.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+            throw NSError(domain: "QQMusicAuth", code: -1, userInfo: [NSLocalizedDescriptionKey: "歌单编号无效"])
+        }
+        let payload: [String: Any] = [
+            "comm": androidComm(),
+            "req_0": [
+                "module": "music.musicasset.PlaylistFavWrite",
+                "method": subscribe ? "FavPlaylist" : "CancelFavPlaylist",
+                "param": ["v_tid": [tid]],
+            ],
+        ]
+        guard let res = await postMusicu(payload),
+              let req0 = res["req_0"] as? [String: Any],
+              (req0["code"] as? Int ?? -1) == 0
+        else {
+            throw NSError(domain: "QQMusicAuth", code: -1, userInfo: [NSLocalizedDescriptionKey: subscribe ? "收藏歌单失败" : "取消收藏失败"])
+        }
+        await refreshLibrary()
+    }
+
+    func likeComment(songID: Int, commentID: String, like: Bool) async throws {
+        guard isLoggedIn else { throw AuthError.missingCredential(fromWeb: false) }
+        let payload: [String: Any] = [
+            "comm": androidComm(),
+            "req_0": [
+                "module": "music.globalComment.CommentWriteServer",
+                "method": "PraiseComment",
+                "param": [
+                    "BizType": 1,
+                    "BizId": String(songID),
+                    "CmId": commentID,
+                    "OpType": like ? 1 : 2,
+                ],
+            ],
+        ]
+        guard let res = await postMusicu(payload),
+              let req0 = res["req_0"] as? [String: Any],
+              (req0["code"] as? Int ?? -1) == 0
+        else {
+            throw NSError(domain: "QQMusicAuth", code: -1, userInfo: [NSLocalizedDescriptionKey: like ? "评论点赞失败" : "取消点赞失败"])
+        }
+    }
+
+    // MARK: - Keychain
+
+    private static func saveRecordsToKeychain(_ list: [SavedRecord]) -> Bool {
+        guard let data = try? JSONEncoder().encode(list) else { return false }
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: keychainService,
+            kSecAttrAccount as String: savedAccountsKeychainAccount,
+        ]
+        SecItemDelete(query as CFDictionary)
+        var item = query
+        item[kSecValueData as String] = data
+        item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        return SecItemAdd(item as CFDictionary, nil) == errSecSuccess
+    }
+
+    private static func loadRecordsFromKeychain() -> [SavedRecord]? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: keychainService,
+            kSecAttrAccount as String: savedAccountsKeychainAccount,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+        var item: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
+              let data = item as? Data,
+              let decoded = try? JSONDecoder().decode([SavedRecord].self, from: data)
+        else { return nil }
+        return decoded
+    }
+
+    private static func loadLegacyCookiesFromKeychain() -> [String: String]? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: keychainService,
+            kSecAttrAccount as String: legacyCookiesKeychainAccount,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+        var item: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
+              let data = item as? Data,
+              let decoded = try? JSONDecoder().decode([String: String].self, from: data)
+        else { return nil }
+        return decoded
+    }
+
+    private static func deleteLegacyCookiesFromKeychain() {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: keychainService,
+            kSecAttrAccount as String: legacyCookiesKeychainAccount,
+        ]
+        SecItemDelete(query as CFDictionary)
+    }
+}

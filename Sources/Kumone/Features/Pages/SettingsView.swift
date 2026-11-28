@@ -70,13 +70,17 @@ struct SettingsView: View {
     @AppStorage("libraryShowsCloud") private var libraryShowsCloud = true
     @EnvironmentObject private var settings: SettingsManager
     @EnvironmentObject private var account: AccountStore
+    @ObservedObject private var qqAuth = QQMusicAuth.shared
     @Environment(\.openDestination) private var openDestination
     #if os(macOS)
     @AppStorage(SettingsManager.Keys.menuBarPlayer) private var showMenuBarPlayer = false
     @State private var navigationPath: [SettingsPage] = []
     #else
-    @State private var editingProfileBioFor: Int?
+    @State private var editingProfileBioFor: String?
     @State private var profileBioDraft = ""
+    @State private var showAddAccount = false
+    @State private var switchingAccount: String?
+    @EnvironmentObject private var toasts: ToastCenter
     #endif
 
     fileprivate enum SettingsPage: Hashable {
@@ -534,24 +538,162 @@ struct SettingsView: View {
 
             Section("账号") {
                 if let profile = account.profile {
-                    LabeledContent("当前账号", value: profile.nickname)
+                    HStack(spacing: 10) {
+                        accountRowAvatar(profile.avatarUrl?.resizedImageURL(64))
+                        Text(profile.nickname)
+                        Text("当前账号")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Text("网易云")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                     #if os(iOS)
                     if let userID = account.authenticatedAccountID, userID > 0 {
-                        Button("自定义个人简介") {
-                            profileBioDraft = settings.customProfileBio(for: userID)
-                            editingProfileBioFor = userID
+                        Button {
+                            let key = String(userID)
+                            profileBioDraft = settings.customProfileBio(forKey: key)
+                            editingProfileBioFor = key
+                        } label: {
+                            Text("自定义个人简介")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                                .padding(.leading, 36)
                         }
                     }
                     #endif
-                    Button("退出登录", role: .destructive) {
-                        Task {
-                            do { try await AccountStore.shared.logout() }
-                            catch { ToastCenter.shared.show(error.localizedDescription) }
+                } else if qqAuth.isLoggedIn {
+                    HStack(spacing: 10) {
+                        accountRowAvatar(URL(string: qqAuth.avatarURL))
+                        Text(qqAuth.nickname.isEmpty ? "QQ音乐用户" : qqAuth.nickname)
+                        Text("当前账号")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Text("QQ 音乐")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    #if os(iOS)
+                    if !qqAuth.uin.isEmpty {
+                        Button {
+                            let key = "qq:\(qqAuth.uin)"
+                            profileBioDraft = settings.customProfileBio(forKey: key)
+                            editingProfileBioFor = key
+                        } label: {
+                            Text("自定义个人简介")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                                .padding(.leading, 36)
                         }
                     }
+                    #endif
                 } else {
                     Text("未登录")
                         .foregroundStyle(.secondary)
+                }
+            }
+
+            Section {
+                #if os(iOS)
+                let totalSavedCount = account.savedAccounts.count + qqAuth.savedAccounts.count
+                ForEach(account.savedAccounts.filter { $0.id != account.authenticatedAccountID }) { saved in
+                    let key = "ne:\(saved.id)"
+                    HStack {
+                        Button {
+                            switchingAccount = key
+                            Task {
+                                defer { switchingAccount = nil }
+                                do { try await account.switchSavedAccount(saved.id) }
+                                catch { toasts.show(String(localized: "切换失败，当前账号未更改：\(error.localizedDescription)")) }
+                            }
+                        } label: {
+                            HStack(spacing: 10) {
+                                accountRowAvatar(saved.avatarUrl?.resizedImageURL(64))
+                                Text(saved.nickname.isEmpty ? String(localized: "网易云账号") : saved.nickname)
+                                Spacer()
+                                Text("网易云")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .buttonStyle(.borderless)
+                        .disabled(switchingAccount != nil)
+                        if switchingAccount == key { ProgressView() }
+                        Button(role: .destructive) {
+                            do { try account.removeSavedAccount(saved.id) }
+                            catch { toasts.show(error.localizedDescription) }
+                        } label: {
+                            Image(systemName: "minus.circle")
+                        }
+                        .buttonStyle(.borderless)
+                        .accessibilityLabel("移除此账号")
+                        .disabled(switchingAccount != nil)
+                    }
+                }
+                ForEach(qqAuth.savedAccounts.filter { !qqAuth.isLoggedIn || $0.id != qqAuth.uin }) { saved in
+                    let key = "qq:\(saved.id)"
+                    HStack {
+                        Button {
+                            switchingAccount = key
+                            Task {
+                                defer { switchingAccount = nil }
+                                do {
+                                    try await qqAuth.switchAccount(saved.id)
+                                    toasts.show("✓ 已切换至 QQ 音乐")
+                                } catch {
+                                    toasts.show(String(localized: "切换失败，当前账号未更改：\(error.localizedDescription)"))
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 10) {
+                                accountRowAvatar(URL(string: saved.avatarURL))
+                                Text(saved.nickname.isEmpty ? "QQ音乐用户" : saved.nickname)
+                                Spacer()
+                                Text("QQ 音乐")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .buttonStyle(.borderless)
+                        .disabled(switchingAccount != nil)
+                        if switchingAccount == key { ProgressView() }
+                        Button(role: .destructive) {
+                            do { try qqAuth.removeSavedAccount(saved.id) }
+                            catch { toasts.show(error.localizedDescription) }
+                        } label: {
+                            Image(systemName: "minus.circle")
+                        }
+                        .buttonStyle(.borderless)
+                        .accessibilityLabel("移除此账号")
+                        .disabled(switchingAccount != nil)
+                    }
+                }
+                if totalSavedCount < 3 {
+                    Button("添加账号（\(totalSavedCount)/3）") { showAddAccount = true }
+                        .disabled(switchingAccount != nil)
+                } else {
+                    Button("重新登录已保存账号（3/3）") { showAddAccount = true }
+                        .disabled(switchingAccount != nil)
+                }
+                #endif
+                if account.profile != nil || qqAuth.isLoggedIn {
+                    Button("退出登录", role: .destructive) {
+                        Task {
+                            if qqAuth.isLoggedIn {
+                                qqAuth.logout()
+                                ToastCenter.shared.show("已退出登录")
+                            }
+                            if account.profile != nil {
+                                do { try await AccountStore.shared.logout() }
+                                catch { ToastCenter.shared.show(error.localizedDescription) }
+                            }
+                        }
+                    }
+                    #if os(iOS)
+                    .disabled(switchingAccount != nil)
+                    #endif
                 }
             }
 
@@ -570,18 +712,27 @@ struct SettingsView: View {
         }
         .formStyle(.grouped)
         #if os(iOS)
+        .sheet(isPresented: $showAddAccount) {
+            LoginSheet()
+                .environmentObject(account)
+                .environmentObject(toasts)
+        }
         .alert("自定义个人简介", isPresented: Binding(
             get: { editingProfileBioFor != nil },
             set: { if !$0 { editingProfileBioFor = nil } }
-        ), presenting: editingProfileBioFor) { userID in
-            TextField("留空使用网易云音乐简介", text: $profileBioDraft)
+        ), presenting: editingProfileBioFor) { bioKey in
+            TextField(bioKey.hasPrefix("qq:") ? "留空使用会员信息" : "留空使用网易云音乐简介", text: $profileBioDraft)
             Button("取消", role: .cancel) {}
             Button("保存") {
-                guard account.authenticatedAccountID == userID else { return }
-                settings.setCustomProfileBio(profileBioDraft, for: userID)
+                if bioKey.hasPrefix("qq:") {
+                    guard qqAuth.isLoggedIn, "qq:\(qqAuth.uin)" == bioKey else { return }
+                    settings.setCustomProfileBio(profileBioDraft, forKey: bioKey)
+                } else if let userID = Int(bioKey), account.authenticatedAccountID == userID {
+                    settings.setCustomProfileBio(profileBioDraft, forKey: bioKey)
+                }
             }
-        } message: { _ in
-            Text("仅修改本机显示，不会更新网易云音乐上的简介。")
+        } message: { bioKey in
+            Text(bioKey.hasPrefix("qq:") ? "仅修改本机显示，不会更新 QQ 音乐上的资料。" : "仅修改本机显示，不会更新网易云音乐上的简介。")
         }
         #endif
         #if os(macOS)
@@ -611,6 +762,20 @@ struct SettingsView: View {
             }
         }
         #endif
+    }
+
+    @ViewBuilder
+    private func accountRowAvatar(_ url: URL?) -> some View {
+        if let url {
+            CachedAsyncImage(url: url, animated: false)
+                .frame(width: 26, height: 26)
+                .clipShape(Circle())
+        } else {
+            Image(systemName: "person.crop.circle")
+                .font(.system(size: 22))
+                .foregroundStyle(Theme.accent)
+                .frame(width: 26, height: 26)
+        }
     }
 
     private var appVersion: String {

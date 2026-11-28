@@ -349,11 +349,19 @@ struct TrackRow: View {
             } label: {
                 Image(systemName: liked ? "heart.fill" : "heart")
                     .font(.system(size: 12))
-                    .foregroundStyle(liked ? AnyShapeStyle(Theme.accent) : AnyShapeStyle(.secondary))
+                    .foregroundStyle(liked ? AnyShapeStyle(Color(red: 1.0, green: 77 / 255, blue: 109 / 255)) : AnyShapeStyle(.secondary))
             }
             .buttonStyle(.pressable)
             .opacity(liked || isHovering ? 1 : 0)
 
+            #if os(iOS)
+            if style == .full, downloadState.isDownloaded {
+                Image(systemName: "arrow.down.circle.fill")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .accessibilityLabel("已下载")
+            }
+            #endif
             Text(Formatters.duration(track.duration))
                 .font(.system(size: 11.5).monospacedDigit())
                 #if os(iOS)

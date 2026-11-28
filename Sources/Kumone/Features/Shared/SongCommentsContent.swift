@@ -44,7 +44,12 @@ final class SongCommentsContent: ObservableObject {
         phase = .loading
         loadMoreError = nil
         do {
-            let page = try await MusicAPI.songComments(songID: songID, limit: pageSize, offset: 0, using: client)
+            let page: SongCommentsPage
+            if QQMusicAuth.shared.isActivePlatform || QQMusicAuth.shared.trackMeta(for: songID) != nil {
+                page = await QQMusicAuth.shared.fetchComments(songID: songID)
+            } else {
+                page = try await MusicAPI.songComments(songID: songID, limit: pageSize, offset: 0, using: client)
+            }
             var hotIDs: Set<Int> = []
             hot = page.hot.filter { hotIDs.insert($0.id).inserted }
             latestIDs = []

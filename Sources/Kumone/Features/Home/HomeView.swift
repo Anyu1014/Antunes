@@ -181,10 +181,14 @@ final class HomeViewModel: ObservableObject {
 struct HomeView: View {
     @EnvironmentObject private var account: AccountStore
     @EnvironmentObject private var player: PlayerService
+    @ObservedObject private var qqAuth = QQMusicAuth.shared
     @StateObject private var model = HomeViewModel.shared
     @AppStorage(HomeFeed.hiddenSectionsKey) private var hiddenHomeSections = ""
 
     var body: some View {
+        if qqAuth.isLoggedIn && !account.hasAuthCookie {
+            QQHomeView()
+        } else {
         GeometryReader { geometry in
             #if os(iOS)
             if model.loadedAccountID == account.authenticatedAccountID,
@@ -205,6 +209,7 @@ struct HomeView: View {
         .navigationTitle("推荐")
         .task(id: account.authenticatedAccountID) {
             await model.load(accountID: account.authenticatedAccountID)
+        }
         }
     }
 

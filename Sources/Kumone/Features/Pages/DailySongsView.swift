@@ -143,6 +143,13 @@ struct DailySongsView: View {
     }
 
     private func load() async {
+        if !account.hasAuthCookie && QQMusicAuth.shared.isLoggedIn {
+            isLoading = true
+            errorMessage = nil
+            tracks = await QQMusicAuth.shared.fetchFMTracks()
+            isLoading = false
+            return
+        }
         guard account.isLoggedIn else {
             isLoading = false
             errorMessage = String(localized: "登录后才能查看每日推荐")

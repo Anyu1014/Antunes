@@ -39,6 +39,12 @@ actor ImageCache {
         return await OfflineMetadataStore.shared.artwork(url: url, scope: scope)
     }
 
+    /// Synchronous memory-cache lookup so views like `GradientCollectionPage`
+    /// can render the final artwork and palette on frame 1 without flashing.
+    nonisolated func memoryImage(for url: URL) -> PlatformImage? {
+        memory.object(forKey: url.absoluteString as NSString)
+    }
+
     /// Surface local pixels before waiting for a larger version. The returned
     /// image still prefers the requested resolution, including after reconnect.
     func image(for url: URL, onCachedImage: CachedImageHandler? = nil) async -> PlatformImage? {

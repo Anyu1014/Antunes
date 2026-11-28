@@ -197,6 +197,10 @@ struct ListeningRankView: View {
         weekRecords = []
         allRecords = []
         errorMessage = nil
+        if !account.hasAuthCookie && QQMusicAuth.shared.isLoggedIn {
+            isLoading = false
+            return
+        }
         guard let uid = key.ownerID else {
             errorMessage = account.hasAuthCookie
                 ? String(localized: "账号资料尚未就绪") : String(localized: "登录后才有听歌排行")

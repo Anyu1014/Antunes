@@ -11,8 +11,13 @@ struct CollectionsView: View {
 
     @State private var tab: Tab = .albums
     @State private var isLoading = true
+    @State private var qqAlbums: [QQMusicAuth.AlbumSummary] = []
+    @State private var qqArtists: [QQMusicAuth.ArtistSummary] = []
 
     @EnvironmentObject private var account: AccountStore
+    @ObservedObject private var qqAuth = QQMusicAuth.shared
+
+    private var isQQMode: Bool { !account.hasAuthCookie && qqAuth.isLoggedIn }
 
     var body: some View {
         ScrollView {
@@ -28,7 +33,63 @@ struct CollectionsView: View {
                 .padding(.horizontal, Theme.Layout.contentInset)
                 .padding(.top, 12)
 
-                if isLoading, account.likedAlbums.isEmpty, account.likedArtists.isEmpty {
+                if isQQMode {
+                    if isLoading && qqAlbums.isEmpty && qqArtists.isEmpty {
+                        ProgressView()
+                            .frame(maxWidth: .infinity, minHeight: 300)
+                    } else {
+                        switch tab {
+                        case .albums:
+                            if qqAlbums.isEmpty {
+                                EmptyStateView(icon: "square.stack", title: "还没有收藏专辑")
+                                    .frame(minHeight: 300)
+                            } else {
+                                CardGrid {
+                                    ForEach(qqAlbums) { album in
+                                        NavigationLink {
+                                            QQAlbumDetailView(album: album)
+                                        } label: {
+                                            CoverCardBody(
+                                                coverURL: URL(string: album.coverURL),
+                                                title: album.name,
+                                                subtitle: album.artistName
+                                            )
+                                        }
+                                        .buttonStyle(.interactiveCard)
+                                    }
+                                }
+                                .padding(.horizontal, Theme.Layout.contentInset)
+                            }
+                        case .artists:
+                            if qqArtists.isEmpty {
+                                EmptyStateView(icon: "music.microphone", title: "还没有关注歌手")
+                                    .frame(minHeight: 300)
+                            } else {
+                                CardGrid(minWidth: 140) {
+                                    ForEach(qqArtists) { artist in
+                                        NavigationLink {
+                                            QQArtistDetailView(artist: artist)
+                                        } label: {
+                                            VStack(spacing: 10) {
+                                                CachedAsyncImage(url: URL(string: artist.coverURL))
+                                                    .frame(width: 128, height: 128)
+                                                    .clipShape(Circle())
+                                                Text(artist.name)
+                                                    .font(.system(size: 13, weight: .medium))
+                                                    .foregroundStyle(.primary)
+                                                    .lineLimit(1)
+                                            }
+                                            .frame(width: 140)
+                                            .contentShape(Rectangle())
+                                        }
+                                        .buttonStyle(.interactiveCard)
+                                    }
+                                }
+                                .padding(.horizontal, Theme.Layout.contentInset)
+                            }
+                        }
+                    }
+                } else if isLoading, account.likedAlbums.isEmpty, account.likedArtists.isEmpty {
                     ProgressView()
                         .frame(maxWidth: .infinity, minHeight: 300)
                 } else {
@@ -84,7 +145,13 @@ struct CollectionsView: View {
         }
         .navigationTitle("我的收藏")
         .task {
-            await account.refreshSublists()
+            if isQQMode {
+                let res = await qqAuth.fetchCollections()
+                qqAlbums = res.albums
+                qqArtists = res.artists
+            } else {
+                await account.refreshSublists()
+            }
             isLoading = false
         }
     }
