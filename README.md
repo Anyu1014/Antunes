@@ -4,18 +4,15 @@
 
 # Antunes
 
-随心而听的第三方网易云音乐客户端 · Android / iOS
+随心而听的第三方音乐客户端 · 网易云音乐 + QQ 音乐 · Android / iOS
 
 </div>
 
 ## 简介
 
-Antunes 是一个第三方网易云音乐客户端，一套源码同时产出 Android 与 iOS 两端。
+Antunes 是一个第三方音乐客户端，一套源码同时产出 Android 与 iOS 两端。网易云音乐之外，现已全面接入 QQ 音乐：QQ 音乐的音源与歌单详情都接进来了，在设置里管理，播放时可以在两个平台的音源之间切换。
 界面沿用 iOS 端的玻璃质感设计语言，Android 端用 WebView + 原生播放服务复刻同一套布局与交互：
 同一份 `app.js` / `app.css` 驱动界面，原生侧只负责音频播放、缓存、下载与系统集成。
-
-本项目基于 [missuo/kumone](https://github.com/missuo/kumone) 的 iOS 客户端改造而来，
-Android 端移植、双端界面统一与后续维护由 [Anyu](https://github.com/Anyu1014) 完成。
 
 ## 功能
 
@@ -55,7 +52,7 @@ Android 端移植、双端界面统一与后续维护由 [Anyu](https://github.c
 
 ## 致谢
 
-- **[missuo](https://github.com/missuo)** —— [kumone](https://github.com/missuo/kumone) 作者。本项目的 iOS 端、界面设计与绝大部分业务逻辑来自他的工作；没有 kumone 就没有 Antunes。
+- **[missuo](https://github.com/missuo/kumone)** —— [kumone](https://github.com/missuo/kumone) 作者。本项目的 iOS 端、界面设计与绝大部分业务逻辑来自他的工作；没有 kumone 就没有 Antunes。
 - **kumone 的贡献者与 MOE AI LLC** —— 上游协议实现、歌词与播放内核。
 - **node-qrcode**（Ryan Day、Soldair、Enrico La Monica）—— 二维码渲染，MIT License。
 
