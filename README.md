@@ -28,8 +28,8 @@ Antunes 是一个第三方音乐客户端，一套源码同时产出 Android 与
 
 | 平台 | 文件 | 说明 |
 | --- | --- | --- |
-| Android | `Antunes-1.6.apk` | Android 10（API 29）及以上 |
-| iOS | `Antunes-1.6.ipa` | iOS 17 及以上，需自签名安装 |
+| Android | `Antunes-2.4.apk` | Android 10（API 29）及以上 |
+| iOS | `Antunes-2.4.ipa` | iOS 17 及以上，需自签名安装 |
 
 安装包见本仓库的 [Releases](https://github.com/Anyu1014/Antunes/releases) 页面。
 
