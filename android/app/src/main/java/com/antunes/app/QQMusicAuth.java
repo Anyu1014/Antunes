@@ -1363,6 +1363,49 @@ final class QQMusicAuth {
         return new JSONObject().put("playlist", playlist);
     }
 
+    JSONObject fetchListeningRank(boolean week) throws Exception {
+        if (!isLoggedIn()) throw new IOException("请先登录 QQ 音乐");
+        JSONObject payload = new JSONObject()
+            .put("comm", buildAndroidComm())
+            .put("req_0", new JSONObject()
+                .put("module", "music.musicasset.PlayRecentlyRead")
+                .put("method", "GetPlayRecentlyInfo")
+                .put("param", new JSONObject()
+                    .put("requestCnt", 500)
+                    .put("type", 2)
+                    .put("updateTime", 0)
+                    .put("lastTime", 0)));
+        JSONObject res = postMusicu(payload);
+        JSONObject req0 = res != null ? res.optJSONObject("req_0") : null;
+        JSONObject data = req0 != null ? req0.optJSONObject("data") : null;
+        JSONArray list = data != null ? data.optJSONArray("songList") : null;
+        if (list == null && data != null) list = data.optJSONArray("songlist");
+        if (list == null && data != null) list = data.optJSONArray("list");
+        long weekCutoff = System.currentTimeMillis() - 7L * 24L * 60L * 60L * 1000L;
+        JSONArray out = new JSONArray();
+        if (list != null) {
+            for (int i = 0; i < list.length(); i++) {
+                JSONObject item = list.optJSONObject(i);
+                if (item == null) continue;
+                JSONObject rawTrack = item.optJSONObject("track");
+                if (rawTrack == null) rawTrack = item.optJSONObject("songInfo");
+                if (rawTrack == null) rawTrack = item.optJSONObject("song");
+                if (rawTrack == null) rawTrack = item;
+                JSONObject song = normalizeQQSong(rawTrack, i);
+                if (song == null || song.optString("mid", "").isEmpty()) continue;
+                long rawLast = item.optLong("lastTime", item.optLong("playTime", 0L));
+                long lastMs = rawLast > 10_000_000_000L ? rawLast : rawLast * 1000L;
+                int cnt = Math.max(1, item.optInt("listenCnt", item.optInt("playCnt", item.optInt("count", 1))));
+                if (week && lastMs > 0 && lastMs < weekCutoff) continue;
+                out.put(new JSONObject()
+                    .put("song", song)
+                    .put("playCount", cnt)
+                    .put("lastTime", lastMs));
+            }
+        }
+        return new JSONObject().put("data", out);
+    }
+
     JSONObject fetchFM() throws Exception {
         int[] topIds = {26, 27, 4, 62};
         int pick = topIds[new java.security.SecureRandom().nextInt(topIds.length)];

@@ -22,6 +22,7 @@ struct TrackRow: View {
     let track: Track
     let index: Int
     var style: TrackRowStyle = .full
+    var showRank: Bool = false
     var playability: TrackPlayability = .playable
     /// Extra trailing text (e.g. play count for recents).
     var trailingText: String?
@@ -50,13 +51,14 @@ struct TrackRow: View {
     /// re-evaluate this body four times a second.
     @ObservedObject private var downloadState: TrackDownloadState
 
-    init(track: Track, index: Int, style: TrackRowStyle = .full, playability: TrackPlayability = .playable,
+    init(track: Track, index: Int, style: TrackRowStyle = .full, showRank: Bool = false, playability: TrackPlayability = .playable,
          trailingText: String? = nil, removableFromPlaylistID: Int? = nil, onRemoved: (() -> Void)? = nil,
          onRecommendationReplaced: ((Track) -> Void)? = nil, keepArtworkWhileRefreshing: Bool = false,
          onPlay: @escaping () -> Void) {
         self.track = track
         self.index = index
         self.style = style
+        self.showRank = showRank
         self.playability = playability
         self.trailingText = trailingText
         self.removableFromPlaylistID = removableFromPlaylistID
@@ -77,7 +79,7 @@ struct TrackRow: View {
 
     private var hidesLeadingIndex: Bool {
         #if os(iOS)
-        return isCompact && showsArtwork
+        return isCompact && showsArtwork && !showRank
         #else
         return false
         #endif
@@ -323,6 +325,10 @@ struct TrackRow: View {
                         .foregroundStyle(.primary)
                 }
                 .buttonStyle(.pressable)
+            } else if showRank {
+                Text(String(index))
+                    .font(.system(size: index <= 3 ? 14 : 13, weight: index <= 3 ? .bold : .semibold).monospacedDigit())
+                    .foregroundStyle(index <= 3 ? AnyShapeStyle(Theme.accent) : AnyShapeStyle(.secondary))
             } else {
                 Text(String(index))
                     .font(.system(size: 12).monospacedDigit())
@@ -642,6 +648,7 @@ struct TrackListView: View {
 
     let tracks: [Track]
     var style: TrackRowStyle = .full
+    var showRank: Bool = false
     var privileges: [Int: TrackPrivilege] = [:]
     var source: PlaySource = .none
     /// The place this list belongs to, for the Dock menu's recents.
@@ -699,6 +706,7 @@ struct TrackListView: View {
             track: track,
             index: style == .albumTrack ? (track.trackNo > 0 ? track.trackNo : index + 1) : index + 1,
             style: style,
+            showRank: showRank,
             playability: playability(of: track),
             trailingText: sizeLabels[track.id],
             removableFromPlaylistID: removableFromPlaylistID,

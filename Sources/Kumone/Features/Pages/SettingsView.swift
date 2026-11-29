@@ -59,12 +59,13 @@ struct SettingsView: View {
     @AppStorage("tabOrder") private var tabOrder = "home,explore,library,search"
     @AppStorage("startTab") private var startTab = "auto"
     @AppStorage(HomeFeed.hiddenSectionsKey) private var hiddenHomeSections = ""
-    @AppStorage("libraryOrder") private var libraryOrder = "liked,daily,recents,collections,downloads,cloud"
+    @AppStorage("libraryOrder") private var libraryOrder = "liked,daily,recents,rank,collections,downloads,cloud"
     @AppStorage("libraryShowsCreatedPlaylists") private var libraryShowsCreatedPlaylists = true
     @AppStorage("libraryShowsCollectedPlaylists") private var libraryShowsCollectedPlaylists = true
     @AppStorage("libraryShowsLiked") private var libraryShowsLiked = true
     @AppStorage("libraryShowsDaily") private var libraryShowsDaily = true
     @AppStorage("libraryShowsRecents") private var libraryShowsRecents = true
+    @AppStorage("libraryShowsRank") private var libraryShowsRank = true
     @AppStorage("libraryShowsCollections") private var libraryShowsCollections = true
     @AppStorage("libraryShowsDownloads") private var libraryShowsDownloads = true
     @AppStorage("libraryShowsCloud") private var libraryShowsCloud = true
@@ -132,7 +133,11 @@ struct SettingsView: View {
     }
 
     private var orderedLibraryRows: [String] {
-        orderedKeys(["liked", "daily", "recents", "collections", "downloads", "cloud"], stored: libraryOrder)
+        let isQQ = !account.hasAuthCookie && qqAuth.isLoggedIn
+        let all = isQQ
+            ? ["liked", "daily", "recents", "rank", "collections", "downloads"]
+            : ["liked", "daily", "recents", "rank", "collections", "downloads", "cloud"]
+        return orderedKeys(all, stored: libraryOrder)
     }
 
     private func libraryRowTitle(_ key: String) -> String {
@@ -140,6 +145,7 @@ struct SettingsView: View {
         case "liked": return "我喜欢的音乐"
         case "daily": return "每日推荐"
         case "recents": return "最近播放"
+        case "rank": return "听歌排行"
         case "collections": return "我的收藏"
         case "downloads": return "我的下载"
         case "cloud": return "音乐云盘"
@@ -152,6 +158,7 @@ struct SettingsView: View {
         case "liked": return $libraryShowsLiked
         case "daily": return $libraryShowsDaily
         case "recents": return $libraryShowsRecents
+        case "rank": return $libraryShowsRank
         case "collections": return $libraryShowsCollections
         case "downloads": return $libraryShowsDownloads
         case "cloud": return $libraryShowsCloud
@@ -432,14 +439,25 @@ struct SettingsView: View {
                 }
 
                 DisclosureGroup("推荐页板块") {
-                    ForEach(HomeSupplement.shortcuts, id: \.self) { section in
-                        homeSectionToggle(section.title, key: section.rawValue)
-                    }
-                    ForEach(HomeFeedSlot.allCases, id: \.self) { slot in
-                        homeSectionToggle(HomeFeed.defaultTitle(for: slot), key: slot.rawValue)
-                    }
-                    ForEach(HomeSupplement.shelves, id: \.self) { section in
-                        homeSectionToggle(section.title, key: section.rawValue)
+                    if !account.hasAuthCookie && qqAuth.isLoggedIn {
+                        ForEach(HomeSupplement.shortcuts, id: \.self) { section in
+                            homeSectionToggle(section.title, key: section.rawValue)
+                        }
+                        homeSectionToggle("推荐歌单", key: HomeFeedSlot.recommendedPlaylists.rawValue)
+                        homeSectionToggle("新歌首发", key: HomeFeedSlot.regionalHits.rawValue)
+                        homeSectionToggle("排行榜", key: HomeFeedSlot.charts.rawValue)
+                        homeSectionToggle("新碟上架", key: HomeSupplement.newAlbums.rawValue)
+                        homeSectionToggle("推荐歌手", key: HomeSupplement.topArtists.rawValue)
+                    } else {
+                        ForEach(HomeSupplement.shortcuts, id: \.self) { section in
+                            homeSectionToggle(section.title, key: section.rawValue)
+                        }
+                        ForEach(HomeFeedSlot.allCases, id: \.self) { slot in
+                            homeSectionToggle(HomeFeed.defaultTitle(for: slot), key: slot.rawValue)
+                        }
+                        ForEach(HomeSupplement.shelves, id: \.self) { section in
+                            homeSectionToggle(section.title, key: section.rawValue)
+                        }
                     }
                 }
             }
@@ -551,14 +569,17 @@ struct SettingsView: View {
                     }
                     #if os(iOS)
                     if let userID = account.authenticatedAccountID, userID > 0 {
+                        let key = String(userID)
+                        let bio = settings.customProfileBio(forKey: key)
                         Button {
-                            let key = String(userID)
-                            profileBioDraft = settings.customProfileBio(forKey: key)
+                            profileBioDraft = bio
                             editingProfileBioFor = key
                         } label: {
-                            Text("自定义个人简介")
+                            Text(bio.isEmpty ? "自定义个人简介" : bio)
                                 .font(.subheadline)
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(bio.isEmpty ? AnyShapeStyle(Theme.accent) : AnyShapeStyle(.secondary))
+                                .lineLimit(2)
+                                .multilineTextAlignment(.leading)
                                 .padding(.leading, 36)
                         }
                     }
@@ -577,14 +598,17 @@ struct SettingsView: View {
                     }
                     #if os(iOS)
                     if !qqAuth.uin.isEmpty {
+                        let key = "qq:\(qqAuth.uin)"
+                        let bio = settings.customProfileBio(forKey: key)
                         Button {
-                            let key = "qq:\(qqAuth.uin)"
-                            profileBioDraft = settings.customProfileBio(forKey: key)
+                            profileBioDraft = bio
                             editingProfileBioFor = key
                         } label: {
-                            Text("自定义个人简介")
+                            Text(bio.isEmpty ? "自定义个人简介" : bio)
                                 .font(.subheadline)
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(bio.isEmpty ? AnyShapeStyle(Theme.accent) : AnyShapeStyle(.secondary))
+                                .lineLimit(2)
+                                .multilineTextAlignment(.leading)
                                 .padding(.leading, 36)
                         }
                     }

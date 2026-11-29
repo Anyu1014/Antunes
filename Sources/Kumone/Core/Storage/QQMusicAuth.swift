@@ -227,6 +227,7 @@ final class QQMusicAuth: ObservableObject {
 
         guard Self.saveRecordsToKeychain(next) else { throw AuthError.saveFailed }
         AccountStore.shared.deactivateForSwitch()
+        PlayerService.shared.suspendForAccountChange()
         records = next
         activeUin = targetUin
         defaults.set(activeUin, forKey: Self.activeUinKey)
@@ -263,6 +264,7 @@ final class QQMusicAuth: ObservableObject {
         guard !activeUin.isEmpty else { return }
         activeUin = ""
         defaults.set("", forKey: Self.activeUinKey)
+        PlayerService.shared.suspendForAccountChange()
         publishState()
         Theme.isQQActive = isLoggedIn
         Task { @MainActor in
@@ -281,6 +283,7 @@ final class QQMusicAuth: ObservableObject {
         records = next
         activeUin = ""
         defaults.set("", forKey: Self.activeUinKey)
+        PlayerService.shared.suspendForAccountChange()
         publishState()
 
         let store = WKWebsiteDataStore.default().httpCookieStore
@@ -1162,6 +1165,187 @@ final class QQMusicAuth: ObservableObject {
         let detail = PlaylistDetail(tracks: tracks, playCount: playCount, description: desc)
         if !tracks.isEmpty { storePlaylistDetailCache(id: "top-\(topId)", detail: detail) }
         return detail
+    }
+
+    private static func dailyDateKey() -> String {
+        let shifted = Date().addingTimeInterval(-6 * 3600)
+        let cal = Calendar.current
+        let c = cal.dateComponents([.year, .month, .day], from: shifted)
+        return String(format: "%04d-%02d-%02d", c.year ?? 2026, c.month ?? 1, c.day ?? 1)
+    }
+
+    func cachedDailyTracks() -> [Track]? {
+        let scope = activeUin.isEmpty ? "0" : activeUin
+        let file = Self.playlistCacheDir.appendingPathComponent("daily-\(scope)-\(Self.dailyDateKey()).json")
+        guard let data = try? Data(contentsOf: file),
+              let entries = try? JSONDecoder().decode([CachedTrackEntry].self, from: data),
+              !entries.isEmpty
+        else { return nil }
+        for entry in entries {
+            registerTrack(id: entry.track.id, mid: entry.mid, mediaMid: entry.mediaMid)
+        }
+        return entries.map(\.track)
+    }
+
+    func fetchDailyTracks() async -> [Track] {
+        if let cached = cachedDailyTracks(), !cached.isEmpty {
+            return cached
+        }
+        let scope = activeUin.isEmpty ? "0" : activeUin
+        let dateKey = Self.dailyDateKey()
+        let poolIDs = ["26", "27", "4", "62"]
+        var combined: [Track] = []
+        var seen = Set<Int>()
+        for topId in poolIDs.shuffled().prefix(2) {
+            if let detail = try? await fetchToplistDetail(topId: topId) {
+                for t in detail.tracks.shuffled() where seen.insert(t.id).inserted {
+                    combined.append(t)
+                    if combined.count >= 30 { break }
+                }
+            }
+            if combined.count >= 30 { break }
+        }
+        guard !combined.isEmpty else { return [] }
+        let entries: [CachedTrackEntry] = combined.map { t in
+            let meta = trackRegistry[t.id]
+            return CachedTrackEntry(track: t, mid: meta?.mid ?? "", mediaMid: meta?.mediaMid ?? "")
+        }
+        let dir = Self.playlistCacheDir
+        let prefix = "daily-\(scope)-"
+        if let existing = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
+            for f in existing where f.lastPathComponent.hasPrefix(prefix) {
+                try? FileManager.default.removeItem(at: f)
+            }
+        }
+        if let data = try? JSONEncoder().encode(entries) {
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try? data.write(to: dir.appendingPathComponent("\(prefix)\(dateKey).json"), options: .atomic)
+        }
+        persistTrackRegistry()
+        return combined
+    }
+
+    private struct LocalPlayEntry: Codable {
+        let track: Track
+        let mid: String
+        let mediaMid: String
+        var timestamps: [TimeInterval]
+    }
+
+    private func playCountsFileURL(for targetUin: String) -> URL {
+        Self.playlistCacheDir.appendingPathComponent("play-counts-\(targetUin).json")
+    }
+
+    private func loadLocalPlayCounts(for targetUin: String) -> [Int: LocalPlayEntry] {
+        guard !targetUin.isEmpty,
+              let data = try? Data(contentsOf: playCountsFileURL(for: targetUin)),
+              let decoded = try? JSONDecoder().decode([Int: LocalPlayEntry].self, from: data)
+        else { return [:] }
+        for entry in decoded.values {
+            registerTrack(id: entry.track.id, mid: entry.mid, mediaMid: entry.mediaMid)
+        }
+        return decoded
+    }
+
+    func recordPlay(track: Track) {
+        guard isActivePlatform, !activeUin.isEmpty else { return }
+        let now = Date().timeIntervalSince1970
+        var map = loadLocalPlayCounts(for: activeUin)
+        let meta = trackRegistry[track.id]
+        if var existing = map[track.id] {
+            if let last = existing.timestamps.last, now - last < 15 { return }
+            existing.timestamps.append(now)
+            if existing.timestamps.count > 200 {
+                existing.timestamps = Array(existing.timestamps.suffix(200))
+            }
+            map[track.id] = LocalPlayEntry(
+                track: track,
+                mid: meta?.mid ?? existing.mid,
+                mediaMid: meta?.mediaMid ?? existing.mediaMid,
+                timestamps: existing.timestamps
+            )
+        } else {
+            map[track.id] = LocalPlayEntry(
+                track: track,
+                mid: meta?.mid ?? "",
+                mediaMid: meta?.mediaMid ?? "",
+                timestamps: [now]
+            )
+        }
+        let dir = Self.playlistCacheDir
+        if let data = try? JSONEncoder().encode(map) {
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try? data.write(to: playCountsFileURL(for: activeUin), options: .atomic)
+        }
+    }
+
+    func fetchListeningRank(week: Bool) async -> [PlayRecord] {
+        guard isLoggedIn else { return [] }
+        let now = Date().timeIntervalSince1970
+        let weekCutoff = now - 7 * 24 * 3600
+        var merged: [Int: (track: Track, count: Int, lastTime: TimeInterval)] = [:]
+
+        // 1. Query QQ Music cloud recent play history (music.musicasset.PlayRecentlyRead/GetPlayRecentlyInfo)
+        let payload: [String: Any] = [
+            "comm": androidComm(),
+            "req_0": [
+                "module": "music.musicasset.PlayRecentlyRead",
+                "method": "GetPlayRecentlyInfo",
+                "param": [
+                    "requestCnt": 500,
+                    "type": 2,
+                    "updateTime": 0,
+                    "lastTime": 0,
+                ],
+            ],
+        ]
+        if let res = await postMusicu(payload),
+           let req0 = res["req_0"] as? [String: Any],
+           let data = req0["data"] as? [String: Any] {
+            let list = (data["songList"] as? [[String: Any]])
+                ?? (data["songlist"] as? [[String: Any]])
+                ?? (data["list"] as? [[String: Any]])
+                ?? []
+            for (idx, item) in list.enumerated() {
+                let rawTrack = (item["track"] as? [String: Any])
+                    ?? (item["songInfo"] as? [String: Any])
+                    ?? (item["song"] as? [String: Any])
+                    ?? item
+                guard let track = decodeQQTrack(rawTrack, fallbackIndex: idx) else { continue }
+                let rawLast = (item["lastTime"] as? Double)
+                    ?? Double(item["lastTime"] as? Int ?? item["playTime"] as? Int ?? 0)
+                let lastSec = rawLast > 10_000_000_000 ? rawLast / 1000.0 : rawLast
+                let cnt = max(1, (item["listenCnt"] as? Int) ?? (item["playCnt"] as? Int) ?? (item["count"] as? Int) ?? 1)
+                if week && lastSec > 0 && lastSec < weekCutoff { continue }
+                if let prev = merged[track.id] {
+                    merged[track.id] = (track, max(prev.count, cnt), max(prev.lastTime, lastSec))
+                } else {
+                    merged[track.id] = (track, cnt, lastSec)
+                }
+            }
+        }
+
+        // 2. Merge with accurate local play records
+        let localMap = loadLocalPlayCounts(for: activeUin)
+        for (id, entry) in localMap {
+            let validTS = week ? entry.timestamps.filter { $0 >= weekCutoff } : entry.timestamps
+            let c = validTS.count
+            guard c > 0 else { continue }
+            let last = validTS.last ?? 0
+            if let prev = merged[id] {
+                merged[id] = (prev.track, max(prev.count, c), max(prev.lastTime, last))
+            } else {
+                merged[id] = (entry.track, c, last)
+            }
+        }
+
+        return merged.values
+            .sorted { a, b in
+                if a.count != b.count { return a.count > b.count }
+                return a.lastTime > b.lastTime
+            }
+            .prefix(100)
+            .map { PlayRecord(song: $0.track, playCount: $0.count) }
     }
 
     func fetchFMTracks() async -> [Track] {

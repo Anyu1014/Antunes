@@ -831,6 +831,7 @@ final class PlayerService: ObservableObject {
         pendingAudioResourceLoader = nil
         scrobbleIfNeeded(completed: false)
         currentTrack = track
+        QQMusicAuth.shared.recordPlay(track: track)
         playbackAccountID = AccountStore.shared.profile?.userId
         progress = resumeAt
         duration = track.duration
@@ -1752,12 +1753,36 @@ final class PlayerService: ObservableObject {
         resolveGeneration += 1
         scrobbled = true
         pause()
+        stopFLAC()
         pendingAudioResourceLoader?.cancel()
         pendingAudioResourceLoader = nil
         itemStatusObservation?.invalidate()
         itemStatusObservation = nil
         engine.replaceCurrentItem(with: nil)
         releaseCurrentPlaybackResources()
+
+        queue = []
+        shuffledQueue = []
+        playNextList = []
+        currentIndex = -1
+        currentTrack = nil
+        playbackAccountID = nil
+        source = .none
+        isPlaying = false
+        isBuffering = false
+        duration = 0
+        progress = 0
+        servedQuality = nil
+        isTrial = false
+        isFMMode = false
+        fmUpcoming = []
+        fmRequestID = nil
+        lyrics = nil
+        lyricsCursor.activeIndex = nil
+        showNowPlaying = false
+        try? FileManager.default.removeItem(at: Self.lastLyricsFileURL)
+        NowPlayingManager.shared.clear()
+        persistState()
     }
 
     private func persistState() {

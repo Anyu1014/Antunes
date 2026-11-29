@@ -161,6 +161,27 @@ struct DownloadManagerTests {
         #expect(h.transport.started.isEmpty)
     }
 
+    @Test func playlistDownloadStatusRestoresWhenReturningToItsAccount() async throws {
+        let h = try DownloadHarness()
+        defer { h.close() }
+        let state = h.manager.trackState(for: h.track.id)
+        await h.manager.enqueue(tracks: [h.track], owner: "playlist:42", name: "Saved",
+                                quality: "exhigh", allowsMetered: true)
+        try await waitForDownload { h.transport.started.count == 1 }
+        try h.transport.finish(h.transport.started[0])
+        try await waitForDownload { state.isDownloaded && h.manager.downloadedSongs(in: "playlist:42").count == 1 }
+
+        h.manager.activate(accountScope: "other-account")
+        #expect(!state.isDownloaded && h.manager.downloadedSongs(in: "playlist:42").isEmpty)
+        h.manager.activate(accountScope: "guest")
+        #expect(!state.isDownloaded)
+        h.manager.activate(accountScope: "test-account")
+        try await waitForDownload { state.isDownloaded && h.manager.downloadedSongs(in: "playlist:42").count == 1 }
+
+        #expect(h.transport.started.count == 1)
+        #expect(try await h.store.availableRecords(accountScope: "test-account", trackID: h.track.id).count == 1)
+    }
+
     @Test func cancelledMetadataWorkerCannotEraseItsReplacement() async throws {
         let first = DownloadRestoreGate(), replacement = DownloadRestoreGate()
         var calls = 0, firstReturned = false

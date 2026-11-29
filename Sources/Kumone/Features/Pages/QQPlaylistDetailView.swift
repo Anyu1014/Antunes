@@ -8,6 +8,11 @@ struct QQPlaylistDetailView: View {
     let playlist: QQMusicAuth.PlaylistSummary
     @Environment(\.dismiss) private var dismiss
     @ObservedObject private var qqAuth = QQMusicAuth.shared
+    @ObservedObject private var downloads = DownloadManager.shared
+    #if os(iOS)
+    @Environment(\.miniPlayerFrame) private var miniPlayerFrame
+    @Environment(\.floatingChromeClearance) private var floatingChromeClearance
+    #endif
 
     @State private var tracks: [Track] = []
     @State private var playCount = 0
@@ -27,6 +32,11 @@ struct QQPlaylistDetailView: View {
     @State private var showSearch = false
     @State private var searchFocused = false
     @State private var containerSize: CGSize = .zero
+    @State private var isSelecting = false
+    @State private var selectedIDs: Set<Int> = []
+    @State private var addSelectionToPlaylist = false
+    @State private var locateTrackID: Int?
+    @State private var locateRequest = 0
 
     #if os(iOS)
     private var coverPreference = CollectionCoverPreference()
@@ -49,6 +59,15 @@ struct QQPlaylistDetailView: View {
 
     private var isOwnPlaylist: Bool {
         effectiveDirID > 0
+    }
+
+    private var creatorDisplayName: String {
+        isOwnPlaylist ? (qqAuth.nickname.isEmpty ? "QQ 音乐" : qqAuth.nickname) : "QQ 音乐"
+    }
+
+    private var countAndPlayText: String {
+        let count = tracks.isEmpty ? playlist.trackCount : tracks.count
+        return "\(count) 首" + (playCount > 0 ? " · \(Formatters.playCount(playCount)) 次播放" : "")
     }
 
     private var effectiveCoverURL: String {
@@ -77,9 +96,8 @@ struct QQPlaylistDetailView: View {
         containerSize.width > containerSize.height && containerSize.width >= 540
     }
 
-    private var heroWidth: CGFloat {
-        guard isLandscape else { return 0 }
-        return 12 + min(336, max(218, (containerSize.width - 24) * 0.38))
+    private func leftColumnWidth(_ width: CGFloat) -> CGFloat {
+        max(260, min(420, width * 0.42))
     }
 
     private var filteredTracks: [Track] {
@@ -92,35 +110,47 @@ struct QQPlaylistDetailView: View {
         }
     }
 
+    private var selectedTrackList: [Track] {
+        tracks.filter { selectedIDs.contains($0.id) }
+    }
+
     var body: some View {
-        GeometryReader { geo in
-            let wide = HomeView.splitsLandscape(geo.size)
-            #if os(iOS)
-            let showsGradient = CollectionGradientStyle(rawValue: coverPreference.style(landscape: wide)) != nil
-            #else
-            let showsGradient = false
-            #endif
-            content(size: geo.size)
-                .onAppear { containerSize = geo.size }
-                .onChange(of: geo.size) { containerSize = $0 }
-                .toolbar {
-                    #if os(iOS)
-                    if !wide || !showsGradient {
-                        ToolbarItem(placement: .topBarTrailing) {
-                            Button {
-                                withAnimation(AppAnimation.standard) {
-                                    showSearch.toggle()
-                                    if !showSearch { filterText = "" }
+        ScrollViewReader { proxy in
+            GeometryReader { geo in
+                let wide = HomeView.splitsLandscape(geo.size)
+                #if os(iOS)
+                let showsGradient = CollectionGradientStyle(rawValue: coverPreference.style(landscape: wide)) != nil
+                #else
+                let showsGradient = false
+                #endif
+                content(size: geo.size, wide: wide)
+                    .onAppear { containerSize = geo.size }
+                    .onChange(of: geo.size) { containerSize = $0 }
+                    .toolbar {
+                        #if os(iOS)
+                        if !wide || !showsGradient {
+                            ToolbarItem(placement: .topBarTrailing) {
+                                Button {
+                                    withAnimation(AppAnimation.standard) {
+                                        showSearch.toggle()
+                                        if !showSearch { filterText = "" }
+                                    }
+                                    searchFocused = showSearch
+                                } label: {
+                                    Image(systemName: "magnifyingglass")
                                 }
-                                searchFocused = showSearch
-                            } label: {
-                                Image(systemName: "magnifyingglass")
+                                .accessibilityLabel("在歌单内查找")
                             }
-                            .accessibilityLabel("在歌单内查找")
                         }
+                        #endif
                     }
-                    #endif
+            }
+            .onChange(of: locateRequest) { _ in
+                guard let id = locateTrackID else { return }
+                DispatchQueue.main.async {
+                    withAnimation(AppAnimation.standard) { proxy.scrollTo(id, anchor: .center) }
                 }
+            }
         }
         .navigationTitle("")
         #if os(iOS)
@@ -156,19 +186,19 @@ struct QQPlaylistDetailView: View {
     }
 
     @ViewBuilder
-    private func content(size: CGSize) -> some View {
+    private func content(size: CGSize, wide: Bool) -> some View {
         let displayed = (isLoading && tracks.isEmpty) || errorMessage != nil ? [] : filteredTracks
         #if os(iOS)
-        let styleKey = coverPreference.style(landscape: isLandscape)
+        let styleKey = coverPreference.style(landscape: wide)
         if let gradientStyle = CollectionGradientStyle(rawValue: styleKey) {
             GradientCollectionPage(
                 width: size.width,
-                landscapeLeftWidth: isLandscape ? heroWidth : nil,
+                landscapeLeftWidth: wide ? leftColumnWidth(size.width) : nil,
                 coverURL: URL(string: effectiveCoverURL),
                 style: gradientStyle,
                 portraitSquareCover: true,
-                title: playlist.name,
-                author: isOwnPlaylist ? (qqAuth.nickname.isEmpty ? "QQ 音乐" : qqAuth.nickname) : "QQ 音乐",
+                title: isLikedPlaylist ? "我喜欢的音乐" : playlist.name,
+                author: creatorDisplayName,
                 description: descriptionText.isEmpty ? nil : descriptionText,
                 editDescription: isOwnPlaylist ? { openEditor() } : nil,
                 isFavorite: isSubscribed,
@@ -176,61 +206,84 @@ struct QQPlaylistDetailView: View {
                 play: { player.play(tracks: tracks, source: .none) },
                 favorite: (!isOwnPlaylist && !playlist.isToplist) ? { toggleFavorite() } : nil,
                 search: {
-                    withAnimation(AppAnimation.standard) { showSearch.toggle() }
+                    withAnimation(AppAnimation.standard) {
+                        showSearch.toggle()
+                        if !showSearch { filterText = "" }
+                    }
                     searchFocused = showSearch
                 }
             ) {
-                if showSearch {
-                    PlaylistSearchField(text: $filterText, isFocused: $searchFocused, placeholder: "搜索歌单内歌曲")
-                        .padding(.horizontal, Theme.Layout.contentInset)
-                        .padding(.bottom, 8)
+                if isSelecting {
+                    selectionBar
+                        .padding(.top, 8)
+                        .padding(.bottom, wide ? 8 : 4)
+                } else {
+                    HStack(spacing: 10) {
+                        Text(countAndPlayText)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                        Spacer(minLength: 4)
+                        selectToggleButton()
+                        downloadButton(compact: true)
+                    }
+                    .padding(.top, 8)
+                    .padding(.bottom, wide ? 8 : 4)
                 }
             } rows: {
-                if isLoading && tracks.isEmpty {
-                    ProgressView()
-                        .frame(maxWidth: .infinity, minHeight: 200)
-                } else if let errorMessage, tracks.isEmpty {
-                    ErrorStateView(message: errorMessage) { Task { await load() } }
-                        .frame(minHeight: 200)
-                } else if displayed.isEmpty {
-                    EmptyStateView(icon: "music.note.list", title: filterText.isEmpty ? "暂无歌曲" : "没有匹配的歌曲")
-                        .frame(minHeight: 200)
-                } else {
-                    TrackListView(tracks: displayed, source: .none, layout: .stack)
-                        .padding(.horizontal, Theme.Layout.contentInset - 10)
+                VStack(alignment: .leading, spacing: 12) {
+                    if showSearch {
+                        PlaylistSearchField(text: $filterText, isFocused: $searchFocused, placeholder: "搜索歌单内歌曲")
+                            .padding(.horizontal, 16)
+                            .padding(.top, 4)
+                    }
+                    trackListBody(displayed: displayed)
+                }
+                .id("playlistTop")
+            }
+            .overlay {
+                GeometryReader { geo in
+                    let clearance = miniPlayerFrame.map { max(0, geo.frame(in: .global).maxY - $0.minY) }
+                        ?? floatingChromeClearance ?? Theme.Layout.playerChromeClearance
+                    currentTrackLocator
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+                        .padding(.trailing, 16)
+                        .padding(.bottom, clearance + 24)
                 }
             }
-        } else if isLandscape {
+        } else if wide {
+            let leftWidth = leftColumnWidth(size.width)
             HStack(alignment: .top, spacing: 0) {
                 ScrollView {
-                    classicHeader
-                        .padding(.horizontal, 16)
-                        .padding(.top, 14)
-                    PlayerClearanceSpacer()
+                    VStack(alignment: .leading, spacing: 12) {
+                        compactHero
+                            .padding(.horizontal, 16)
+                            .padding(.top, 12)
+                        compactActionBar
+                            .padding(.horizontal, 16)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.bottom, Theme.Layout.playerChromeClearance)
                 }
-                .frame(width: heroWidth)
+                .frame(width: leftWidth)
+                .scrollIndicators(.hidden)
                 .compatSymmetricTopEdgeEffect()
+
+                Divider().opacity(0.35)
 
                 ScrollView {
                     VStack(alignment: .leading, spacing: 12) {
                         if showSearch {
                             PlaylistSearchField(text: $filterText, isFocused: $searchFocused, placeholder: "搜索歌单内歌曲")
-                                .padding(.horizontal, Theme.Layout.contentInset)
+                                .padding(.horizontal, 16)
                                 .padding(.top, 10)
                         }
-                        if isLoading && tracks.isEmpty {
-                            ProgressView().frame(maxWidth: .infinity, minHeight: 240)
-                        } else if let errorMessage, tracks.isEmpty {
-                            ErrorStateView(message: errorMessage) { Task { await load() } }.frame(minHeight: 240)
-                        } else if displayed.isEmpty {
-                            EmptyStateView(icon: "music.note.list", title: filterText.isEmpty ? "暂无歌曲" : "没有匹配的歌曲").frame(minHeight: 240)
-                        } else {
-                            TrackListView(tracks: displayed, source: .none, layout: .stack)
-                                .padding(.horizontal, Theme.Layout.contentInset - 10)
-                        }
+                        trackListBody(displayed: displayed)
+                            .padding(.top, 8)
                         PlayerClearanceSpacer()
                     }
                 }
+                .scrollIndicators(.hidden)
                 .compatSymmetricTopEdgeEffect()
             }
         } else {
@@ -241,38 +294,330 @@ struct QQPlaylistDetailView: View {
         #endif
     }
 
-    private func classicPortrait(displayed: [Track]) -> some View {
-        TrackListScrollView(trackIDs: displayed.map(\.id)) {
-            VStack(alignment: .leading, spacing: 16) {
-                classicHeader
-                    .padding(.horizontal, Theme.Layout.contentInset)
-                    .padding(.top, 14)
-                #if os(iOS)
-                if showSearch {
-                    PlaylistSearchField(text: $filterText, isFocused: $searchFocused, placeholder: "搜索歌单内歌曲")
-                        .padding(.horizontal, Theme.Layout.contentInset)
-                }
-                #endif
-                if isLoading && tracks.isEmpty {
-                    ProgressView()
-                        .frame(maxWidth: .infinity, minHeight: 240)
-                } else if let errorMessage, tracks.isEmpty {
-                    ErrorStateView(message: errorMessage) { Task { await load() } }
-                        .frame(minHeight: 240)
-                } else if displayed.isEmpty {
-                    EmptyStateView(icon: "music.note.list", title: filterText.isEmpty ? "暂无歌曲" : "没有匹配的歌曲")
-                        .frame(minHeight: 240)
-                }
-            }
-        } rows: { layout in
+    @ViewBuilder
+    private func trackListBody(displayed: [Track]) -> some View {
+        if isLoading && tracks.isEmpty {
+            ProgressView()
+                .frame(maxWidth: .infinity, minHeight: 200)
+        } else if let errorMessage, tracks.isEmpty {
+            ErrorStateView(message: errorMessage) { Task { await load() } }
+                .frame(minHeight: 200)
+        } else if displayed.isEmpty {
+            EmptyStateView(icon: "music.note.list", title: filterText.isEmpty ? "暂无歌曲" : "没有匹配的歌曲")
+                .frame(minHeight: 200)
+        } else {
             TrackListView(
                 tracks: displayed,
+                showRank: playlist.isToplist,
                 source: .none,
-                layout: layout
+                selection: isSelecting ? $selectedIDs : nil,
+                layout: .stack,
+                queue: tracks
             )
-            .padding(.horizontal, Theme.Layout.contentInset - 10)
-        } footer: {
-            PlayerClearanceSpacer()
+            .padding(.horizontal, 6)
+        }
+    }
+
+    private func classicPortrait(displayed: [Track]) -> some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 0, pinnedViews: [.sectionHeaders]) {
+                compactHero
+                    .padding(.horizontal, 16)
+                    .padding(.top, 12)
+                    .padding(.bottom, 4)
+                Section {
+                    VStack(alignment: .leading, spacing: 16) {
+                        #if os(iOS)
+                        if showSearch {
+                            PlaylistSearchField(text: $filterText, isFocused: $searchFocused, placeholder: "搜索歌单内歌曲")
+                                .padding(.horizontal, 16)
+                                .padding(.top, 4)
+                        }
+                        #endif
+                        trackListBody(displayed: displayed)
+                    }
+                    .padding(.top, 8)
+                    PlayerClearanceSpacer()
+                } header: {
+                    compactActionBar
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 8)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+            .id("playlistTop")
+        }
+    }
+
+    // MARK: - Compact Hero & Action Bar (1:1 NetEase Parity)
+
+    private var playlistEditorChevron: some View {
+        Button { openEditor() } label: {
+            Image(systemName: "chevron.right")
+                .font(.system(size: 9))
+                .frame(minWidth: 24, minHeight: 24)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(.tertiary)
+        .accessibilityLabel("打开歌单编辑")
+    }
+
+    private var compactHero: some View {
+        let trimmedDesc = descriptionText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let needsDescription = isOwnPlaylist && trimmedDesc.isEmpty
+        return VStack(alignment: .leading, spacing: 14) {
+            HStack(alignment: .top, spacing: 14) {
+                CachedAsyncImage(url: URL(string: effectiveCoverURL), animated: false) {
+                    RoundedRectangle(cornerRadius: Theme.Radius.standard, style: .continuous)
+                        .fill(Color.primary.opacity(0.06))
+                }
+                .frame(width: 120, height: 120)
+                .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.standard, style: .continuous))
+                .shadow(color: .black.opacity(0.2), radius: 10, y: 4)
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(isLikedPlaylist ? "我喜欢的音乐" : playlist.name)
+                        .font(.system(size: 16, weight: .bold))
+                        .lineLimit(3)
+
+                    HStack(spacing: 6) {
+                        if isOwnPlaylist, !qqAuth.avatarURL.isEmpty {
+                            CachedAsyncImage(url: URL(string: qqAuth.avatarURL), animated: false)
+                                .frame(width: 18, height: 18)
+                                .clipShape(Circle())
+                        } else {
+                            Image(systemName: "person.circle.fill")
+                                .font(.system(size: 16))
+                                .foregroundStyle(.secondary)
+                        }
+                        Text(creatorDisplayName)
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                        if needsDescription {
+                            playlistEditorChevron
+                        }
+                    }
+
+                    Text(countAndPlayText)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            if !trimmedDesc.isEmpty {
+                Button { openEditor() } label: {
+                    HStack(spacing: 4) {
+                        Text(trimmedDesc.replacingOccurrences(of: "\n", with: " "))
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                            .multilineTextAlignment(.leading)
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 9))
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("打开歌单编辑")
+            }
+        }
+    }
+
+    private var compactActionBar: some View {
+        Group {
+            if isSelecting {
+                selectionBar
+            } else {
+                HStack(spacing: 10) {
+                    Button {
+                        player.play(tracks: tracks, source: .none)
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "play.fill")
+                            Text("播放全部 (\(tracks.count))")
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.8)
+                        }
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 9)
+                        .background(Theme.accentGradient, in: Capsule())
+                        .shadow(color: Theme.accent.opacity(0.3), radius: 6, y: 2)
+                    }
+                    .buttonStyle(.pressable)
+                    .disabled(tracks.isEmpty)
+
+                    selectToggleButton()
+
+                    downloadButton(compact: true)
+
+                    if isLikedPlaylist {
+                        Button {
+                            startHeartbeat()
+                        } label: {
+                            Image(systemName: "heart.circle.fill")
+                                .font(.system(size: 18))
+                                .foregroundStyle(Theme.heartColor)
+                                .frame(width: 38, height: 38)
+                                .background(.primary.opacity(0.06), in: Circle())
+                        }
+                        .buttonStyle(.pressable)
+                        .accessibilityLabel("心动模式")
+                    } else if !isOwnPlaylist && !playlist.isToplist {
+                        Button { toggleFavorite() } label: {
+                            Image(systemName: isSubscribed ? "star.fill" : "star")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(isSubscribed ? Color(red: 0.95, green: 0.72, blue: 0.02) : .primary)
+                                .frame(width: 38, height: 38)
+                                .background(.primary.opacity(0.06), in: Circle())
+                        }
+                        .buttonStyle(.pressable)
+                        .accessibilityLabel(isSubscribed ? "取消收藏歌单" : "收藏歌单")
+                    }
+
+                    currentTrackLocator
+                }
+            }
+        }
+        .animation(AppAnimation.standard, value: isSelecting)
+    }
+
+    // MARK: - Selection, Download, Locator & Heartbeat
+
+    private func downloadButton(compact: Bool = false) -> some View {
+        DownloadCollectionButton(
+            tracks: tracks,
+            owner: "qq-playlist:\(playlist.id)",
+            name: playlist.name,
+            enabled: !tracks.isEmpty,
+            compact: compact
+        )
+    }
+
+    @ViewBuilder
+    private var currentTrackLocator: some View {
+        #if os(iOS)
+        PlaylistLocateButton(trackIDs: Set(tracks.map(\.id))) { id in
+            filterText = ""
+            showSearch = false
+            searchFocused = false
+            locateTrackID = id
+            locateRequest += 1
+        }
+        #endif
+    }
+
+    private func selectToggleButton() -> some View {
+        Button {
+            withAnimation(AppAnimation.standard) {
+                isSelecting.toggle()
+                if !isSelecting { selectedIDs = [] }
+            }
+        } label: {
+            Image(systemName: isSelecting ? "checkmark.circle.fill" : "checkmark.circle")
+                .font(.system(size: 18, weight: .regular))
+                .foregroundStyle(isSelecting ? Theme.accent : Color.primary)
+                .frame(width: 38, height: 38)
+                .background(.primary.opacity(0.06), in: Circle())
+        }
+        .buttonStyle(.pressable)
+        .accessibilityLabel(isSelecting ? "退出选择" : "选择歌曲")
+    }
+
+    private func selectionAction(_ symbol: String, _ label: String, enabled: Bool = true, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: 17))
+                .frame(width: 38, height: 38)
+                .background(.primary.opacity(0.06), in: Circle())
+                .opacity(enabled ? 1 : 0.35)
+        }
+        .buttonStyle(.pressable)
+        .disabled(!enabled)
+        .accessibilityLabel(label)
+    }
+
+    private var selectionBar: some View {
+        HStack(spacing: 10) {
+            Text("已选 \(selectedIDs.count) 首")
+                .font(.system(size: 13, weight: .medium))
+                .lineLimit(1)
+            Spacer(minLength: 0)
+            selectionAction("checkmark.circle", "全选") { toggleSelectAll() }
+            selectionAction("arrow.down.circle", "下载所选", enabled: !selectedIDs.isEmpty) { downloadSelection() }
+            selectionAction("heart", "收藏所选", enabled: !selectedIDs.isEmpty) { likeSelection() }
+            selectionAction("text.badge.plus", "添加到歌单", enabled: !selectedIDs.isEmpty) {
+                addSelectionToPlaylist = true
+            }
+            Button("完成") {
+                withAnimation(AppAnimation.standard) {
+                    isSelecting = false
+                    selectedIDs = []
+                }
+            }
+            .font(.system(size: 13, weight: .semibold))
+            .foregroundStyle(Theme.accent)
+        }
+        .padding(.vertical, 2)
+        .addToPlaylistPicker(isPresented: $addSelectionToPlaylist) {
+            AddToPlaylistSheet(tracks: selectedTrackList)
+        }
+    }
+
+    private func toggleSelectAll() {
+        let all = Set(tracks.map(\.id))
+        if selectedIDs.isSuperset(of: all) { selectedIDs = [] } else { selectedIDs = all }
+    }
+
+    private func downloadSelection() {
+        let picked = selectedTrackList
+        guard !picked.isEmpty else {
+            ToastCenter.shared.show("先选几首")
+            return
+        }
+        let owner = "qq-playlist:\(playlist.id)"
+        let name = playlist.name
+        MeteredDownloadCenter.shared.request(bulk: true, count: picked.count, network: downloads.network) { metered in
+            Task {
+                await downloads.enqueue(
+                    tracks: picked,
+                    owner: owner,
+                    name: name,
+                    quality: SettingsManager.shared.downloadQuality.rawValue,
+                    allowsMetered: metered
+                )
+            }
+        }
+    }
+
+    private func likeSelection() {
+        let picked = selectedTrackList
+        guard !picked.isEmpty else {
+            ToastCenter.shared.show("先选几首")
+            return
+        }
+        Task {
+            do {
+                try await qqAuth.modifyPlaylistSongs(dirid: 201, songIDs: picked.map(\.id), add: true)
+                ToastCenter.shared.show("已收藏 \(picked.count) 首")
+            } catch {
+                ToastCenter.shared.show(error.localizedDescription)
+            }
+        }
+    }
+
+    private func startHeartbeat() {
+        Task {
+            let fmTracks = await qqAuth.fetchFMTracks()
+            if !fmTracks.isEmpty {
+                player.play(tracks: fmTracks, source: .none)
+                ToastCenter.shared.show("已开启心动模式")
+            } else {
+                ToastCenter.shared.show("心动模式暂时不可用")
+            }
         }
     }
 
@@ -288,6 +633,8 @@ struct QQPlaylistDetailView: View {
             }
         }
     }
+
+    // MARK: - Edit Sheet
 
     private var editSheetContent: some View {
         NavigationStack {
@@ -437,73 +784,6 @@ struct QQPlaylistDetailView: View {
                 ToastCenter.shared.show(localOnly ? "已保存到本地" : "已保存")
             } catch {
                 editError = error.localizedDescription
-            }
-        }
-    }
-
-    private var classicHeader: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack(alignment: .top, spacing: 16) {
-                CachedAsyncImage(url: URL(string: effectiveCoverURL), animated: false)
-                    .frame(width: 112, height: 112)
-                    .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.large, style: .continuous))
-                    .shadow(color: .black.opacity(0.14), radius: 8, y: 4)
-
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(playlist.name)
-                        .font(.system(size: 20, weight: .bold))
-                        .lineLimit(2)
-                    Text("\(tracks.isEmpty ? playlist.trackCount : tracks.count) 首" + (playCount > 0 ? " · \(Formatters.playCount(playCount)) 次播放" : ""))
-                        .font(.system(size: 13))
-                        .foregroundStyle(.secondary)
-                    if isOwnPlaylist || !descriptionText.isEmpty {
-                        Button { openEditor() } label: {
-                            HStack(spacing: 4) {
-                                Text(descriptionText.isEmpty ? "添加歌单简介" : descriptionText)
-                                    .font(.system(size: 12))
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(2)
-                                    .multilineTextAlignment(.leading)
-                                Image(systemName: "chevron.right")
-                                    .font(.system(size: 10, weight: .semibold))
-                                    .foregroundStyle(.tertiary)
-                            }
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("打开歌单编辑")
-                    }
-                }
-                Spacer(minLength: 0)
-            }
-
-            HStack(spacing: 12) {
-                Button {
-                    player.play(tracks: tracks, source: .none)
-                } label: {
-                    Label("播放全部 (\(tracks.count))", systemImage: "play.fill")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 20)
-                        .padding(.vertical, 10)
-                        .background(Theme.accentGradient, in: Capsule())
-                        .shadow(color: .black.opacity(0.22), radius: 6, y: 2)
-                }
-                .buttonStyle(.pressable)
-                .disabled(tracks.isEmpty)
-
-                if !isOwnPlaylist && !playlist.isToplist {
-                    Button { toggleFavorite() } label: {
-                        Image(systemName: isSubscribed ? "heart.fill" : "heart")
-                            .font(.system(size: 17, weight: .medium))
-                            .foregroundStyle(isSubscribed ? Theme.heartColor : Color.primary)
-                            .frame(width: 40, height: 40)
-                            .background(Color.primary.opacity(0.08), in: Circle())
-                    }
-                    .buttonStyle(.pressable)
-                    .accessibilityLabel(isSubscribed ? "取消收藏歌单" : "收藏歌单")
-                }
-
-                Spacer()
             }
         }
     }

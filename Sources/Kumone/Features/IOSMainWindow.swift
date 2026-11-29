@@ -521,8 +521,6 @@ public struct IOSMainWindow: View {
                     LyricStripPill(morphing: morphing)
                         .opacity(folded ? 0 : 1)
                         .animation(nil, value: folded)
-                        .contentShape(Rectangle())
-                        .onTapGesture { setExpanded(false) }
                         .allowsHitTesting(!folded && tabsExpanded.wrappedValue)
                         .accessibilityHidden(folded)
 
@@ -539,29 +537,53 @@ public struct IOSMainWindow: View {
                 .contentShape(Capsule(style: .continuous))
                 .nativeGlassCapsule()
                 .glassMorphID("lyric", in: barGlass)
-                .onTapGesture { if !folded { setExpanded(false) } }
+                // 仅在板块展开时点歌词条才收起板块；歌词已展开时不触发状态变更。
+                .onTapGesture {
+                    if !folded && tabsExpanded.wrappedValue { setExpanded(false) }
+                }
             }
 
             if showsNav {
-                // 展开和收起走同一套布局：标签条一直按「展开后的目标宽度」排好，
-                // 胶囊只负责把它露出来或盖回去，头像则在原地淡入淡出。
-                // 这样两个方向都不需要插入/移除动画，也不会逐帧重排图标。
-                ZStack(alignment: .trailing) {
-                    tabBar(compact: true)
-                        .frame(width: navTargetWidth, height: 64, alignment: .trailing)
-                        .opacity(expanded ? 1 : 0)
-                        .allowsHitTesting(expanded)
-                        .accessibilityHidden(!expanded)
+                if #available(iOS 26.0, *) {
+                    // iOS 26+：保持原有 navWidth × 64 槽位布局不变；
+                    // 展开态由原生 UITabBar 自身渲染 Liquid Glass 胶囊与私有色散折射球，
+                    // 收起态由独立头像圆球承载玻璃材质。
+                    ZStack(alignment: .trailing) {
+                        tabBar
+                            .frame(width: navTargetWidth, height: 64, alignment: .trailing)
+                            .scaleEffect(x: expanded ? 1 : 0.55, y: expanded ? 1 : 0.94, anchor: .trailing)
+                            .opacity(expanded ? 1 : 0)
+                            .allowsHitTesting(expanded)
+                            .accessibilityHidden(!expanded)
 
-                    avatarButton(setExpanded: setExpanded)
-                        .opacity(expanded ? 0 : 1)
-                        .allowsHitTesting(!expanded)
-                        .accessibilityHidden(expanded)
+                        if !expanded {
+                            avatarButton(setExpanded: setExpanded)
+                                .frame(width: 64, height: 64)
+                                .clipShape(Circle())
+                                .nativeGlassCircle()
+                                .glassMorphID("nav", in: barGlass)
+                                .transition(.opacity.combined(with: .scale(scale: 0.88)))
+                        }
+                    }
+                    .frame(width: navWidth, height: 64, alignment: .trailing)
+                } else {
+                    ZStack(alignment: .trailing) {
+                        tabBar
+                            .frame(width: navTargetWidth, height: 64, alignment: .trailing)
+                            .opacity(expanded ? 1 : 0)
+                            .allowsHitTesting(expanded)
+                            .accessibilityHidden(!expanded)
+
+                        avatarButton(setExpanded: setExpanded)
+                            .opacity(expanded ? 0 : 1)
+                            .allowsHitTesting(!expanded)
+                            .accessibilityHidden(expanded)
+                    }
+                    .frame(width: navWidth, height: 64, alignment: .trailing)
+                    .clipShape(Capsule(style: .continuous))
+                    .nativeGlassCapsule()
+                    .glassMorphID("nav", in: barGlass)
                 }
-                .frame(width: navWidth, height: 64, alignment: .trailing)
-                .clipShape(Capsule(style: .continuous))
-                .nativeGlassCapsule()
-                .glassMorphID("nav", in: barGlass)
             }
         }
         // iOS 26：两颗胶囊放进同一个玻璃容器。系统会让靠得够近的两片玻璃
@@ -609,16 +631,11 @@ public struct IOSMainWindow: View {
             && !settings.onlyLibrarySection && visibleTabItems.count >= 4
     }
 
-    private func tabBar(compact: Bool) -> some View {
+    private var tabBar: some View {
         GlassTabBar(items: visibleTabItems, selection: $selectedTab) { tab in
             popToRoot(tab)
         }
-        // Compact pill next to the「词」circle stretches to fill what is left;
-        // the normal bar keeps the width its labels ask for.
-        .frame(maxWidth: compact ? .infinity : nil)
-        .frame(width: compact ? nil : min(UIScreen.main.bounds.width - 48,
-                                         CGFloat(visibleTabItems.count) * (showsTabBarLabels ? 56 : 48)
-                                           + (showsTabBarLabels ? 104 : 88)))
+        .frame(maxWidth: .infinity)
     }
 
     /// Bottom bar morph，与安卓端 360ms cubic-bezier(.32,.72,0,1) 一致。
@@ -1251,10 +1268,12 @@ struct IOSLibraryView: View {
     @EnvironmentObject private var account: AccountStore
     @Environment(\.scenePhase) private var scenePhase
     @State private var hasUnreadMessages = false
-    @AppStorage("libraryOrder") private var libraryOrder = "liked,daily,recents,collections,downloads,cloud"
+    @State private var showQuickAccountPopover = false
+    @AppStorage("libraryOrder") private var libraryOrder = "liked,daily,recents,rank,collections,downloads,cloud"
     @AppStorage("libraryShowsLiked") private var libraryShowsLiked = true
     @AppStorage("libraryShowsDaily") private var libraryShowsDaily = true
     @AppStorage("libraryShowsRecents") private var libraryShowsRecents = true
+    @AppStorage("libraryShowsRank") private var libraryShowsRank = true
     @AppStorage("libraryShowsCollections") private var libraryShowsCollections = true
     @AppStorage("libraryShowsDownloads") private var libraryShowsDownloads = true
     @AppStorage("libraryShowsCloud") private var libraryShowsCloud = true
@@ -1275,6 +1294,7 @@ struct IOSLibraryView: View {
         case "liked": return libraryShowsLiked
         case "daily": return libraryShowsDaily
         case "recents": return libraryShowsRecents
+        case "rank": return libraryShowsRank
         case "collections": return libraryShowsCollections
         case "downloads": return libraryShowsDownloads
         case "cloud": return libraryShowsCloud
@@ -1327,6 +1347,127 @@ struct IOSLibraryView: View {
         }
     }
 
+    private struct QuickAccountItem: Identifiable {
+        let id: String
+        let nickname: String
+        let platformLabel: String
+        let avatarURL: URL?
+        let isActive: Bool
+        let onSelect: () -> Void
+    }
+
+    private var quickAccountItems: [QuickAccountItem] {
+        var items: [QuickAccountItem] = []
+        for saved in account.savedAccounts {
+            let isActive = account.hasAuthCookie && account.authenticatedAccountID == saved.id
+            items.append(QuickAccountItem(
+                id: "ne:\(saved.id)",
+                nickname: saved.nickname.isEmpty ? "网易云账号" : saved.nickname,
+                platformLabel: "网易云",
+                avatarURL: saved.avatarUrl?.resizedImageURL(80),
+                isActive: isActive,
+                onSelect: {
+                    showQuickAccountPopover = false
+                    guard !isActive else { return }
+                    Task {
+                        do {
+                            try await account.switchSavedAccount(saved.id)
+                        } catch {
+                            ToastCenter.shared.show("切换失败：\(error.localizedDescription)")
+                        }
+                    }
+                }
+            ))
+        }
+        for saved in qqAuth.savedAccounts {
+            let isActive = !account.hasAuthCookie && qqAuth.isLoggedIn && qqAuth.uin == saved.id
+            items.append(QuickAccountItem(
+                id: "qq:\(saved.id)",
+                nickname: saved.nickname.isEmpty ? "QQ音乐用户" : saved.nickname,
+                platformLabel: "QQ 音乐",
+                avatarURL: URL(string: saved.avatarURL),
+                isActive: isActive,
+                onSelect: {
+                    showQuickAccountPopover = false
+                    guard !isActive else { return }
+                    Task {
+                        do {
+                            try await qqAuth.switchAccount(saved.id)
+                            await qqAuth.refreshLibrary()
+                            ToastCenter.shared.show("已切换至 QQ 音乐")
+                        } catch {
+                            ToastCenter.shared.show("切换失败：\(error.localizedDescription)")
+                        }
+                    }
+                }
+            ))
+        }
+        return items.sorted { lhs, rhs in
+            if lhs.isActive != rhs.isActive { return lhs.isActive }
+            return false
+        }
+    }
+
+    @ViewBuilder
+    private var quickAccountPopoverContent: some View {
+        let content = VStack(spacing: 2) {
+            if quickAccountItems.isEmpty {
+                Text("暂无已登录账号")
+                    .font(.system(size: 13))
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 12)
+            } else {
+                ForEach(quickAccountItems) { item in
+                    Button(action: item.onSelect) {
+                        HStack(spacing: 10) {
+                            if let avatarURL = item.avatarURL {
+                                CachedAsyncImage(url: avatarURL, animated: false)
+                                    .frame(width: 30, height: 30)
+                                    .clipShape(Circle())
+                            } else {
+                                Image(systemName: "person.crop.circle.fill")
+                                    .resizable()
+                                    .scaledToFit()
+                                    .frame(width: 30, height: 30)
+                                    .foregroundStyle(.secondary)
+                            }
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(item.nickname)
+                                    .font(.system(size: 14, weight: .semibold))
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                                Text(item.platformLabel)
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                            Spacer(minLength: 4)
+                            if item.isActive {
+                                Image(systemName: "checkmark")
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundStyle(Theme.accent)
+                            }
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 9)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+        .padding(6)
+        .frame(width: 244)
+
+        if #available(iOS 16.4, *) {
+            content.presentationCompactAdaptation(.popover)
+        } else {
+            content
+        }
+    }
+
     @Environment(\.presentSettingsSheet) private var presentSettingsSheet
     @Environment(\.openSearch) private var openSearch
     @EnvironmentObject private var settings: SettingsManager
@@ -1362,6 +1503,15 @@ struct IOSLibraryView: View {
             // 的开关无关；两个按钮放进同一个 HStack，间距由这里定。
             ToolbarItem(placement: .topBarTrailing) {
                 HStack(spacing: 12) {
+                    Button {
+                        showQuickAccountPopover.toggle()
+                    } label: {
+                        Image(systemName: "person.2")
+                    }
+                    .accessibilityLabel("快速切换账号")
+                    .popover(isPresented: $showQuickAccountPopover, attachmentAnchor: .rect(.bounds), arrowEdge: .top) {
+                        quickAccountPopoverContent
+                    }
                     NavigationLink(value: Destination.messages) {
                         Image(systemName: "bubble.left.and.bubble.right")
                             .overlay(alignment: .topTrailing) {
@@ -1556,8 +1706,10 @@ struct IOSLibraryView: View {
                                     }
                                 }
                             case "rank":
-                                NavigationLink(value: Destination.listeningRank) {
-                                    Label { Text("听歌排行") } icon: { Image(systemName: "chart.bar.xaxis").foregroundStyle(.primary) }
+                                if libraryShowsRank {
+                                    NavigationLink(value: Destination.listeningRank) {
+                                        Label { Text("听歌排行") } icon: { Image(systemName: "chart.bar.xaxis").foregroundStyle(.primary) }
+                                    }
                                 }
                             case "collections":
                                 if libraryShowsCollections {
@@ -1571,21 +1723,18 @@ struct IOSLibraryView: View {
                                         Label { Text("我的下载") } icon: { Image(systemName: "arrow.down.circle.fill").foregroundStyle(.primary) }
                                     }
                                 }
-                            case "cloud":
-                                if libraryShowsCloud {
-                                    NavigationLink(value: Destination.cloud) {
-                                        Label { Text("音乐云盘") } icon: { Image(systemName: "icloud.fill").foregroundStyle(.primary) }
-                                    }
-                                }
                             default:
                                 EmptyView()
                             }
                         }
                     }
                 }
-                if columns != .left, libraryShowsCreatedPlaylists, !qqAuth.createdPlaylists.isEmpty {
+                let qqCreatedLists: [QQMusicAuth.PlaylistSummary] =
+                    (settings.showLikedInCreated ? (qqAuth.likedPlaylist.map { [$0] } ?? []) : [])
+                    + qqAuth.createdPlaylists
+                if columns != .left, libraryShowsCreatedPlaylists, !qqCreatedLists.isEmpty {
                     Section {
-                        ForEach(qqAuth.createdPlaylists) { playlist in
+                        ForEach(qqCreatedLists) { playlist in
                             NavigationLink {
                                 QQPlaylistDetailView(playlist: playlist)
                             } label: {

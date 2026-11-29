@@ -1,12 +1,24 @@
 import SwiftUI
 
 struct DailySongsView: View {
-    @State private var tracks: [Track] = []
-    @State private var isLoading = true
+    @State private var tracks: [Track]
+    @State private var isLoading: Bool
     @State private var errorMessage: String?
 
     private let player = PlayerService.shared
     @EnvironmentObject private var account: AccountStore
+
+    @MainActor
+    init() {
+        if !AccountStore.shared.hasAuthCookie && QQMusicAuth.shared.isLoggedIn,
+           let cached = QQMusicAuth.shared.cachedDailyTracks(), !cached.isEmpty {
+            _tracks = State(initialValue: cached)
+            _isLoading = State(initialValue: false)
+        } else {
+            _tracks = State(initialValue: [])
+            _isLoading = State(initialValue: true)
+        }
+    }
 
     var body: some View {
         let displayed = isLoading || errorMessage != nil ? [] : tracks
@@ -144,9 +156,9 @@ struct DailySongsView: View {
 
     private func load() async {
         if !account.hasAuthCookie && QQMusicAuth.shared.isLoggedIn {
-            isLoading = true
+            if tracks.isEmpty { isLoading = true }
             errorMessage = nil
-            tracks = await QQMusicAuth.shared.fetchFMTracks()
+            tracks = await QQMusicAuth.shared.fetchDailyTracks()
             isLoading = false
             return
         }

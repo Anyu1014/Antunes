@@ -133,6 +133,7 @@ public class MainActivity extends Activity {
                     case "qqExplore":result=qqAuth.fetchExplore(a.optString("category","推荐歌单"),a.optInt("offset",0));break;
                     case "qqToplistDetail":result=qqAuth.fetchToplistDetail(Integer.parseInt(a.getString("id")));break;
                     case "qqFm":result=qqAuth.fetchFM();break;
+                    case "qqListenRank":result=qqAuth.fetchListeningRank(a.optBoolean("week",true));break;
                     case "qqSearch":result=qqAuth.search(a.getString("query"),a.optInt("type",1),a.optInt("limit",30));break;
                     case "qqAlbumDetail":result=qqAuth.fetchAlbumDetail(a.getString("mid"));break;
                     case "qqArtistDetail":result=qqAuth.fetchArtistDetail(a.getString("mid"));break;
@@ -382,10 +383,12 @@ public class MainActivity extends Activity {
             });
             qqEmbeddedWeb=wv;
             rootContainer.addView(wv,lp);
-            wv.loadUrl(QQMusicAuth.WEB_LOGIN_URL);
+            wv.loadUrl(bounds.optString("url",QQMusicAuth.WEB_LOGIN_URL));
         }else{
             qqEmbeddedWeb.setLayoutParams(lp);
             qqEmbeddedWeb.setVisibility(View.VISIBLE);
+            String targetUrl=bounds.optString("url","");
+            if(!targetUrl.isEmpty()&&!targetUrl.equals(qqEmbeddedWeb.getUrl()))qqEmbeddedWeb.loadUrl(targetUrl);
         }
         reply(requestId,new JSONObject(),null);
     }

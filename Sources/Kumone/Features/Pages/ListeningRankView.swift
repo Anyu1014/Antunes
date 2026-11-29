@@ -198,6 +198,19 @@ struct ListeningRankView: View {
         allRecords = []
         errorMessage = nil
         if !account.hasAuthCookie && QQMusicAuth.shared.isLoggedIn {
+            isLoading = true
+            if let week = key.week {
+                let result = await QQMusicAuth.shared.fetchListeningRank(week: week)
+                guard isCurrent() else { return }
+                records = result
+            } else {
+                async let recent = QQMusicAuth.shared.fetchListeningRank(week: true)
+                async let all = QQMusicAuth.shared.fetchListeningRank(week: false)
+                let (weeks, totals) = await (recent, all)
+                guard isCurrent() else { return }
+                weekRecords = weeks
+                allRecords = totals
+            }
             isLoading = false
             return
         }

@@ -119,14 +119,21 @@ struct PlaylistDetail: Codable, Hashable {
     var tracks: [Track]
     let specialType: Int
     let updateTime: Int
+    let toplistType: String?
 
     private enum CodingKeys: String, CodingKey {
         case id, name, coverImgUrl, creator, description, trackCount, playCount
         case subscribedCount, subscribed, trackIds, tracks, specialType, updateTime
+        case toplistType
+    }
+
+    private enum ExtraKeys: String, CodingKey {
+        case ToplistType
     }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        let extra = try? decoder.container(keyedBy: ExtraKeys.self)
         id = try c.decode(Int.self, forKey: .id)
         name = (try? c.decode(String.self, forKey: .name)) ?? ""
         coverImgUrl = try? c.decode(String.self, forKey: .coverImgUrl)
@@ -140,6 +147,7 @@ struct PlaylistDetail: Codable, Hashable {
         tracks = (try? c.decode([Track].self, forKey: .tracks)) ?? []
         specialType = (try? c.decode(Int.self, forKey: .specialType)) ?? 0
         updateTime = (try? c.decode(Int.self, forKey: .updateTime)) ?? 0
+        toplistType = (try? extra?.decode(String.self, forKey: .ToplistType)) ?? (try? c.decode(String.self, forKey: .toplistType))
     }
 
     init(summary: PlaylistSummary) {
@@ -156,6 +164,7 @@ struct PlaylistDetail: Codable, Hashable {
         tracks = []
         specialType = summary.specialType
         updateTime = 0
+        toplistType = nil
     }
 }
 

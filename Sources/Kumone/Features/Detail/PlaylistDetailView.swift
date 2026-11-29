@@ -431,6 +431,10 @@ struct PlaylistDetailView: View {
     }
     #endif
 
+    private var isToplist: Bool {
+        !(model.detail?.toplistType ?? "").isEmpty || MusicAPI.knownToplistIDs.contains(playlistID)
+    }
+
     private func trackList(_ tracks: [Track], layout: TrackListView.Layout = .stack) -> some View {
         #if os(iOS)
         let selection = isSelecting ? $selectedIDs : nil
@@ -442,6 +446,7 @@ struct PlaylistDetailView: View {
         #endif
         return TrackListView(
             tracks: tracks,
+            showRank: isToplist,
             privileges: model.privileges,
             source: .playlist(playlistID),
             context: model.detail.map { .playlist(id: playlistID, name: $0.name) },
@@ -1143,7 +1148,7 @@ struct PlaylistDetailView: View {
 }
 
 #if os(iOS)
-private struct PlaylistLocateButton: View {
+struct PlaylistLocateButton: View {
     let trackIDs: Set<Int>
     let locate: (Int) -> Void
     @ObservedObject private var player = PlayerService.shared

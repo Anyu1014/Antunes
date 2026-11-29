@@ -8,9 +8,16 @@ struct IOSPlaybackQueueView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        content
-        .presentationDetents([.fraction(0.78), .large])
-        .presentationDragIndicator(.visible)
+        if #available(iOS 16.4, *) {
+            content
+                .presentationDetents([.fraction(0.78), .large])
+                .presentationDragIndicator(.visible)
+                .presentationContentInteraction(.scrolls)
+        } else {
+            content
+                .presentationDetents([.fraction(0.78), .large])
+                .presentationDragIndicator(.visible)
+        }
     }
 
     private var content: some View {

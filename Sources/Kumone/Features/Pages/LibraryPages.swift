@@ -163,37 +163,32 @@ struct CloudView: View {
     private var isFiltering: Bool { TrackSearch.query(model.filter) != nil }
 
     var body: some View {
-        if !AccountStore.shared.hasAuthCookie && QQMusicAuth.shared.isLoggedIn {
-            EmptyStateView(icon: "icloud", title: "QQ 音乐暂不支持音乐云盘")
-                .navigationTitle("音乐云盘")
-        } else {
-            ScrollViewReader { proxy in
-                list
-                    .navigationTitle(isSearchActive ? String(localized: "搜索云盘歌曲") : String(localized: "音乐云盘"))
-                    #if os(iOS)
-                    .scrollDismissesKeyboard(.interactively)
-                    .toolbar {
-                        if !isSearchActive && !model.items.isEmpty {
-                            ToolbarItem(placement: .navigationBarTrailing) {
-                                Button {
-                                    withAnimation(AppAnimation.standard) {
-                                        showSearch = true
-                                        proxy.scrollTo("cloudTop", anchor: .top)
-                                    }
-                                    searchFocused = true
-                                } label: {
-                                    Label("在云盘内查找", systemImage: "magnifyingglass")
+        ScrollViewReader { proxy in
+            list
+                .navigationTitle(isSearchActive ? String(localized: "搜索云盘歌曲") : String(localized: "音乐云盘"))
+                #if os(iOS)
+                .scrollDismissesKeyboard(.interactively)
+                .toolbar {
+                    if !isSearchActive && !model.items.isEmpty {
+                        ToolbarItem(placement: .navigationBarTrailing) {
+                            Button {
+                                withAnimation(AppAnimation.standard) {
+                                    showSearch = true
+                                    proxy.scrollTo("cloudTop", anchor: .top)
                                 }
-                                .accessibilityIdentifier("cloudSearchButton")
+                                searchFocused = true
+                            } label: {
+                                Label("在云盘内查找", systemImage: "magnifyingglass")
                             }
+                            .accessibilityIdentifier("cloudSearchButton")
                         }
                     }
-                    #endif
-            }
-            .task {
-                if !model.isComplete {
-                    await model.load()
                 }
+                #endif
+        }
+        .task {
+            if !model.isComplete {
+                await model.load()
             }
         }
     }

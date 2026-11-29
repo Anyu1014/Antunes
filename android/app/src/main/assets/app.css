@@ -1098,3 +1098,17 @@ body.chrome-hidden #chrome{display:none}
 :root[data-platform=qq] .playlist-picker-create button{background:var(--accent)}
 :root[data-platform=qq] .message-entry.has-unread::after{background:var(--accent)}
 :root[data-platform=qq] .playlist-vip{color:var(--accent);border-color:var(--accent)}
+
+.playlist-rank{width:26px;flex:none;text-align:center;font-size:13px;font-weight:600;font-variant-numeric:tabular-nums;color:var(--muted)}
+.playlist-rank.top{font-size:14px;font-weight:700;color:var(--accent)}
+
+.quick-account-backdrop{position:fixed;inset:0;z-index:85;background:transparent}
+.quick-account-menu{position:fixed;width:min(248px,calc(100vw - 24px));padding:6px;border-radius:18px;box-shadow:0 12px 32px rgba(0,0,0,.18);display:grid;gap:2px;animation:fade .14s ease-out}
+.quick-account-item{display:flex;align-items:center;gap:10px;width:100%;padding:9px 10px;border:none;border-radius:12px;background:transparent;color:var(--ink);text-align:left;font:inherit}
+.quick-account-item:active{background:color-mix(in srgb,var(--ink) 8%,transparent)}
+.quick-account-item .account-row-avatar{width:30px;height:30px;border-radius:50%;object-fit:cover;flex:none}
+.quick-account-meta{display:grid;min-width:0;flex:1}
+.quick-account-meta strong{font-size:14px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.quick-account-tag{font-size:11px;color:var(--muted)}
+.quick-account-tick{width:16px;height:16px;color:var(--accent);flex:none}
+.quick-account-empty{padding:12px;text-align:center;font-size:13px;color:var(--muted)}

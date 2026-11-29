@@ -1,15 +1,12 @@
 #if os(iOS)
 import SwiftUI
+import UIKit
 
-/// Tab content (56pt + 4pt inset = 64pt) inside the bottom row's persistent
-/// glass capsule, holding a sliding selection lens and the tab items.
-///   • the lens is the system's own Liquid Glass (`glassEffect`), not a drawn
-///     tint, so it refracts like every other glass surface on iOS 26/27;
-///   • items use a 23pt filled icon and a 10pt semibold label in one colour —
-///     primary @ 80% at rest, accent for whichever tab the lens is over;
-///   • the lens can be dragged: it tracks the finger, and the app only
-///     switches pages when the finger lifts, the way a system control commits
-///     on release rather than mid-gesture.
+/// 底部板块栏：
+/// • iOS 26+ 使用系统原生 `UITabBarController` 渲染原生 Liquid Glass 选中玻璃球
+///   （带系统私有色散边缘、凸面透镜放大与物理粘滞形变），并通过安全区抵消与胶囊外框补偿
+///   使原生胶囊 1:1 精确贴合 Antunes 原有的 `navTargetWidth × 64` 槽位；
+/// • iOS < 26 回退到自定义磨砂胶囊实现。
 struct GlassTabBar: View {
     struct Item: Identifiable {
         let tab: IOSTab
@@ -23,16 +20,378 @@ struct GlassTabBar: View {
     var onReselect: (IOSTab) -> Void = { _ in }
 
     @AppStorage("tabBarShowsLabels") private var showsLabels = false
+    @Environment(\.colorScheme) private var colorScheme
 
-    /// Finger x (in content space) while actively dragging the pill; nil at rest.
+    var body: some View {
+        if #available(iOS 26.0, *) {
+            NativeGlassTabBarRepresentable(
+                items: items,
+                selection: $selection,
+                showsLabels: showsLabels,
+                accentColor: UIColor(Theme.accent),
+                colorScheme: colorScheme,
+                onReselect: onReselect
+            )
+        } else {
+            LegacyGlassTabBar(items: items, selection: $selection, onReselect: onReselect)
+        }
+    }
+}
+
+// MARK: - iOS 26+ Native UITabBar Liquid Glass Bridge
+
+@available(iOS 26.0, *)
+private struct NativeGlassTabBarRepresentable: UIViewControllerRepresentable {
+    let items: [GlassTabBar.Item]
+    @Binding var selection: IOSTab
+    let showsLabels: Bool
+    let accentColor: UIColor
+    let colorScheme: ColorScheme
+    let onReselect: (IOSTab) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(parent: self)
+    }
+
+    func makeUIViewController(context: Context) -> ContainerController {
+        let container = ContainerController()
+        container.tabController.delegate = context.coordinator
+        context.coordinator.sync(controller: container.tabController, parent: self)
+        return container
+    }
+
+    func updateUIViewController(_ container: ContainerController, context: Context) {
+        context.coordinator.parent = self
+        let rebuilt = context.coordinator.sync(controller: container.tabController, parent: self)
+        if rebuilt {
+            container.invalidateBarMeasurement()
+        }
+    }
+
+    /// 外层容器控制器：抵消系统传进来的安全区（避免底部 34pt Home Indicator 干扰），
+    /// 并将 `LockedTabBarController` 铺满 SwiftUI 给定的 `navTargetWidth × 64` 槽位。
+    final class ContainerController: UIViewController {
+        let tabController = LockedTabBarController()
+
+        func invalidateBarMeasurement() {
+            tabController.invalidateBarMeasurement()
+        }
+
+        override func viewDidLoad() {
+            super.viewDidLoad()
+            view.backgroundColor = .clear
+            view.clipsToBounds = false
+
+            addChild(tabController)
+            // 锁定 traitOverrides 为竖屏 iPhone 规格，防止横屏（verticalSizeClass == .compact
+            // 或 Pro Max 横屏 horizontalSizeClass == .regular）时系统原生 UITabBar 自动缩小或变样。
+            tabController.traitOverrides.horizontalSizeClass = .compact
+            tabController.traitOverrides.verticalSizeClass = .regular
+            view.addSubview(tabController.view)
+            tabController.didMove(toParent: self)
+        }
+
+        override func viewSafeAreaInsetsDidChange() {
+            super.viewSafeAreaInsetsDidChange()
+            cancelParentSafeArea()
+            view.setNeedsLayout()
+        }
+
+        private func cancelParentSafeArea() {
+            let parentInsets = view.safeAreaInsets
+            let neg = UIEdgeInsets(
+                top: -parentInsets.top,
+                left: -parentInsets.left,
+                bottom: -parentInsets.bottom,
+                right: -parentInsets.right
+            )
+            if tabController.additionalSafeAreaInsets != neg {
+                tabController.additionalSafeAreaInsets = neg
+            }
+        }
+
+        override func viewDidLayoutSubviews() {
+            super.viewDidLayoutSubviews()
+            cancelParentSafeArea()
+            let bounds = view.bounds
+            guard bounds.width > 0, bounds.height > 0 else { return }
+            if tabController.view.frame != bounds {
+                tabController.view.frame = bounds
+            }
+        }
+    }
+
+    /// 继承 `UITabBarController`，在 `super.viewDidLayoutSubviews()` 之后立刻无动画钉死 `tabBar.frame`，
+    /// 并通过 KVO 实时守卫 `tabBar.center` / `tabBar.bounds`，杜绝展开或拖动期间任何一帧的向上闪烁。
+    final class LockedTabBarController: UITabBarController {
+        private var isAdjusting = false
+        private var lastMeasuredSize: CGSize = .zero
+        private var lockedBarFrame: CGRect?
+        private var frameObserver: NSKeyValueObservation?
+        private var centerObserver: NSKeyValueObservation?
+
+        func invalidateBarMeasurement() {
+            lastMeasuredSize = .zero
+            lockedBarFrame = nil
+            viewIfLoaded?.setNeedsLayout()
+        }
+
+        override func viewDidLoad() {
+            super.viewDidLoad()
+            configureTransparentSurface()
+            installPositionGuards()
+        }
+
+        private func configureTransparentSurface() {
+            view.backgroundColor = .clear
+            view.clipsToBounds = false
+            tabBar.clipsToBounds = false
+        }
+
+        private func withoutImplicitAnimation(_ updates: () -> Void) {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            UIView.performWithoutAnimation(updates)
+            CATransaction.commit()
+        }
+
+        private func applyPinnedFrame(_ locked: CGRect) {
+            withoutImplicitAnimation {
+                tabBar.layer.removeAnimation(forKey: "position")
+                tabBar.layer.removeAnimation(forKey: "bounds")
+                if tabBar.frame != locked {
+                    tabBar.frame = locked
+                }
+            }
+        }
+
+        private func installPositionGuards() {
+            frameObserver = tabBar.observe(\.frame, options: [.new]) { [weak self] _, _ in
+                MainActor.assumeIsolated { self?.enforceLockedFrameIfNeeded() }
+            }
+            centerObserver = tabBar.observe(\.center, options: [.new]) { [weak self] _, _ in
+                MainActor.assumeIsolated { self?.enforceLockedFrameIfNeeded() }
+            }
+        }
+
+        private func enforceLockedFrameIfNeeded() {
+            guard !isAdjusting,
+                  let locked = lockedBarFrame,
+                  isSameMeasuredSize(view.bounds.size),
+                  tabBar.frame != locked else { return }
+            isAdjusting = true
+            defer { isAdjusting = false }
+            applyPinnedFrame(locked)
+        }
+
+        private func isSameMeasuredSize(_ size: CGSize) -> Bool {
+            abs(lastMeasuredSize.width - size.width) < 0.5
+                && abs(lastMeasuredSize.height - size.height) < 0.5
+        }
+
+        override func viewDidLayoutSubviews() {
+            super.viewDidLayoutSubviews()
+            guard !isAdjusting else { return }
+            isAdjusting = true
+            defer { isAdjusting = false }
+
+            configureTransparentSurface()
+            let bounds = view.bounds
+            guard bounds.width > 0, bounds.height > 0 else { return }
+
+            // 尺寸未变且已锁死：无动画直接钉回 lockedBarFrame，拦截系统在展开后或拖动时的任何跳动。
+            if let locked = lockedBarFrame, isSameMeasuredSize(bounds.size) {
+                applyPinnedFrame(locked)
+                return
+            }
+
+            // 尺寸初次确定或改变时，无动画测量静止态原生胶囊 platter 的系统默认留白与垂直偏差并锁死。
+            withoutImplicitAnimation {
+                let baseH = max(tabBar.sizeThatFits(bounds.size).height, bounds.height)
+                tabBar.frame = CGRect(x: 0, y: (bounds.height - baseH) / 2, width: bounds.width, height: baseH)
+                tabBar.layoutIfNeeded()
+
+                var resolved = tabBar.frame
+                if let platterRect = findPlatterFrame(in: tabBar, relativeTo: view, targetWidth: bounds.width) {
+                    let leftInset = max(0, platterRect.minX)
+                    let rightInset = max(0, bounds.width - platterRect.maxX)
+                    let dy = bounds.midY - platterRect.midY
+                    resolved = CGRect(
+                        x: tabBar.frame.minX - leftInset,
+                        y: tabBar.frame.minY + dy,
+                        width: tabBar.frame.width + leftInset + rightInset,
+                        height: tabBar.frame.height
+                    )
+                    tabBar.frame = resolved
+                    tabBar.layoutIfNeeded()
+                }
+                lastMeasuredSize = bounds.size
+                lockedBarFrame = resolved
+            }
+        }
+
+        private func findPlatterFrame(in root: UIView, relativeTo target: UIView, targetWidth: CGFloat) -> CGRect? {
+            var candidates: [CGRect] = []
+            func walk(_ v: UIView, depth: Int) {
+                guard depth <= 5, !v.isHidden, v.alpha > 0.01 else { return }
+                let rect = v.convert(v.bounds, to: target)
+                let isCapsuleSized = rect.width > targetWidth * 0.45
+                    && rect.width <= targetWidth + 4
+                    && rect.height >= 44
+                    && rect.height <= 72
+                if depth > 0, isCapsuleSized {
+                    let cls = String(describing: type(of: v)).lowercased()
+                    if v.layer.cornerRadius >= 20 || cls.contains("platter") || cls.contains("glass") || cls.contains("background") {
+                        candidates.append(rect)
+                    }
+                }
+                for sub in v.subviews {
+                    walk(sub, depth: depth + 1)
+                }
+            }
+            walk(root, depth: 0)
+            return candidates.min(by: { $0.width < $1.width })
+        }
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, UITabBarControllerDelegate {
+        var parent: NativeGlassTabBarRepresentable
+        private var configuredTabs: [IOSTab] = []
+        private var configuredShowsLabels: Bool?
+        private var configuredAccentHex: String = ""
+        private static var iconCache: [String: UIImage] = [:]
+
+        init(parent: NativeGlassTabBarRepresentable) {
+            self.parent = parent
+        }
+
+        @discardableResult
+        func sync(controller: UITabBarController, parent: NativeGlassTabBarRepresentable) -> Bool {
+            controller.overrideUserInterfaceStyle = parent.colorScheme == .dark ? .dark : .light
+            controller.tabBar.tintColor = parent.accentColor
+            controller.tabBar.unselectedItemTintColor = UIColor.label
+
+            let nextTabs = parent.items.map(\.tab)
+            let accentHex = parent.accentColor.description
+            let needsRebuild = configuredTabs != nextTabs || configuredShowsLabels != parent.showsLabels
+
+            if needsRebuild {
+                configuredTabs = nextTabs
+                configuredShowsLabels = parent.showsLabels
+                configuredAccentHex = accentHex
+
+                let vcs: [UIViewController] = parent.items.map { item in
+                    let vc = UIViewController()
+                    vc.view.backgroundColor = .clear
+                    vc.view.isUserInteractionEnabled = false
+                    vc.tabBarItem = makeTabBarItem(item: item, showsLabels: parent.showsLabels)
+                    return vc
+                }
+                controller.setViewControllers(vcs, animated: false)
+            } else if configuredAccentHex != accentHex {
+                configuredAccentHex = accentHex
+                controller.tabBar.tintColor = parent.accentColor
+            }
+
+            if let targetIndex = nextTabs.firstIndex(of: parent.selection),
+               controller.selectedIndex != targetIndex {
+                controller.selectedIndex = targetIndex
+            }
+            return needsRebuild
+        }
+
+        private func makeTabBarItem(item: GlassTabBar.Item, showsLabels: Bool) -> UITabBarItem {
+            let labelText = Self.title(for: item.tab)
+            if showsLabels {
+                let normalImage = UIImage(systemName: item.icon)
+                let filledName = Self.filledSymbol(for: item.icon)
+                let selectedImage = UIImage(systemName: filledName) ?? normalImage
+                let tabItem = UITabBarItem(title: labelText, image: normalImage, selectedImage: selectedImage)
+                tabItem.accessibilityLabel = labelText
+                tabItem.accessibilityIdentifier = "section-tab-\(item.tab.rawValue)"
+                return tabItem
+            } else {
+                // 保持 Antunes 原有 23pt semibold 图标（未选中空心 / 选中实心），用 \u{00A0} 占位保持胶囊高度。
+                let filledName = Self.filledSymbol(for: item.icon)
+                let normalImg = Self.renderedIconOnlyArtwork(symbol: item.icon, pointSize: 23)
+                let selectedImg = Self.renderedIconOnlyArtwork(symbol: filledName, pointSize: 23) ?? normalImg
+                let tabItem = UITabBarItem(title: "\u{00A0}", image: normalImg, selectedImage: selectedImg)
+                tabItem.imageInsets = UIEdgeInsets(top: 6, left: 0, bottom: -6, right: 0)
+                tabItem.accessibilityLabel = labelText
+                tabItem.accessibilityIdentifier = "section-tab-\(item.tab.rawValue)"
+                return tabItem
+            }
+        }
+
+        private static func filledSymbol(for symbol: String) -> String {
+            switch symbol {
+            case "house": return "house.fill"
+            case "square.grid.2x2": return "square.grid.2x2.fill"
+            case "person": return "person.fill"
+            default: return symbol
+            }
+        }
+
+        private static func title(for tab: IOSTab) -> String {
+            switch tab {
+            case .home: return String(localized: "推荐")
+            case .explore: return String(localized: "精选")
+            case .fm: return String(localized: "漫游")
+            case .search: return String(localized: "搜索")
+            case .library: return String(localized: "我的")
+            }
+        }
+
+        private static func renderedIconOnlyArtwork(symbol: String, pointSize: CGFloat) -> UIImage? {
+            let key = "\(symbol)_\(Int(pointSize))"
+            if let cached = iconCache[key] { return cached }
+            let glyph = Image(systemName: symbol)
+                .font(.system(size: pointSize, weight: .semibold))
+                .foregroundStyle(.black)
+            let renderer = ImageRenderer(content: glyph)
+            renderer.scale = 3
+            guard let base = renderer.uiImage?.withRenderingMode(.alwaysTemplate) else { return nil }
+            let insets = UIEdgeInsets(top: -7, left: 0, bottom: 7, right: 0)
+            let aligned = base.withAlignmentRectInsets(insets)
+            iconCache[key] = aligned
+            return aligned
+        }
+
+        func tabBarController(_ tabBarController: UITabBarController, shouldSelect viewController: UIViewController) -> Bool {
+            guard let index = tabBarController.viewControllers?.firstIndex(of: viewController),
+                  index < parent.items.count else { return true }
+            let tab = parent.items[index].tab
+            if viewController === tabBarController.selectedViewController {
+                parent.onReselect(tab)
+                return false
+            }
+            return true
+        }
+
+        func tabBarController(_ tabBarController: UITabBarController, didSelect viewController: UIViewController) {
+            guard let index = tabBarController.viewControllers?.firstIndex(of: viewController),
+                  index < parent.items.count else { return }
+            let tab = parent.items[index].tab
+            if parent.selection != tab {
+                parent.selection = tab
+            }
+        }
+    }
+}
+
+// MARK: - iOS < 26 Fallback Tab Bar
+
+private struct LegacyGlassTabBar: View {
+    let items: [GlassTabBar.Item]
+    @Binding var selection: IOSTab
+    var onReselect: (IOSTab) -> Void = { _ in }
+
+    @AppStorage("tabBarShowsLabels") private var showsLabels = false
+    @Environment(\.colorScheme) private var colorScheme
+
     @State private var dragX: CGFloat?
     @State private var isDragging = false
-    /// 切换板块的「最后一步说话」：新点击直接打断上一次的收尾任务，
-    /// 状态立刻改成新目标（SwiftUI 会让同一条动画重定向，不会叠出新轨），
-    /// 上一次挂的清理任务被 cancel，绝不和这一次并行。
-    @State private var switchTask: Task<Void, Never>?
-    /// 机械抖动保护：同一瞬间的重复触摸直接丢掉，避免同一帧里连开两条动画。
-    @State private var lastSwitchAt = Date.distantPast
 
     private let innerInset: CGFloat = 4
     private let contentHeight: CGFloat = 56
@@ -47,147 +406,71 @@ struct GlassTabBar: View {
             let pillX = isDragging
                 ? min(max(dragX ?? restX, cellW / 2), geo.size.width - cellW / 2)
                 : restX
-            // While the pill is in hand the nearest tab lights up, but the
-            // page only follows once the finger lifts — the native feel.
             let litIndex = isDragging
-                ? index(for: pillX, cellW: cellW, count: count)
+                ? min(max(Int(pillX / cellW), 0), count - 1)
                 : selectedIndex
 
             ZStack(alignment: .leading) {
-                // Behind the labels, the way the system tab bar layers its
-                // glass: the lens tints the bar, the labels stay sharp on top.
-                selectionPill
-                    .frame(width: cellW - 8, height: contentHeight)
+                Capsule(style: .continuous)
+                    .fill(Color.primary.opacity(colorScheme == .dark ? 0.16 : 0.085))
+                    .frame(width: max(cellW - 8, 44), height: contentHeight)
                     .position(x: pillX, y: geo.size.height / 2)
                     .allowsHitTesting(false)
 
                 HStack(spacing: 0) {
                     ForEach(Array(items.enumerated()), id: \.element.id) { offset, item in
-                        itemLabel(item, lit: offset == litIndex)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            .accessibilityElement(children: .ignore)
-                            .accessibilityLabel(Text(item.title))
-                            .accessibilityIdentifier("section-tab-\(item.tab.rawValue)")
-                            .accessibilityAddTraits(.isButton)
-                            .accessibilityAddTraits(item.tab == selection ? .isSelected : [])
-                            .accessibilityAction {
-                                if item.tab == selection { onReselect(item.tab) }
-                                else { requestSwitch(to: item.tab) }
+                        VStack(spacing: showsLabels ? 3 : 0) {
+                            Image(systemName: item.icon)
+                                .font(.system(size: 23, weight: .semibold))
+                                .symbolVariant(offset == litIndex ? .fill : .none)
+                            if showsLabels {
+                                Text(item.title)
+                                    .font(.system(size: 10, weight: .semibold))
                             }
+                        }
+                        .foregroundStyle(offset == litIndex ? AnyShapeStyle(Theme.accent) : AnyShapeStyle(Color.primary.opacity(0.8)))
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel(Text(item.title))
+                        .accessibilityIdentifier("section-tab-\(item.tab.rawValue)")
+                        .accessibilityAddTraits(.isButton)
+                        .accessibilityAddTraits(item.tab == selection ? .isSelected : [])
+                        .accessibilityAction {
+                            if item.tab == selection { onReselect(item.tab) }
+                            else { withAnimation(settle) { selection = item.tab } }
+                        }
                     }
                 }
             }
             .contentShape(Rectangle())
-            // High priority: nothing behind the bar may claim the drag and
-            // page the content while the lens is still in hand.
-            .highPriorityGesture(dragGesture(cellW: cellW, count: count))
+            .highPriorityGesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { value in
+                        if !isDragging && abs(value.translation.width) < 8 { return }
+                        isDragging = true
+                        dragX = value.location.x
+                    }
+                    .onEnded { value in
+                        let idx = min(max(Int(value.location.x / cellW), 0), count - 1)
+                        let tab = items[idx].tab
+                        if isDragging {
+                            withAnimation(settle) { selection = tab; dragX = nil }
+                        } else if tab == selection {
+                            onReselect(tab)
+                        } else {
+                            withAnimation(settle) { selection = tab }
+                        }
+                        isDragging = false
+                    }
+            )
         }
         .frame(height: contentHeight)
         .padding(innerInset)
     }
-
-    private func itemLabel(_ item: GlassTabBar.Item, lit: Bool) -> some View {
-        return VStack(spacing: showsLabels ? 3 : 0) {
-            Image(systemName: item.icon)
-                .font(.system(size: 23, weight: .semibold))
-                .symbolVariant(lit ? .fill : .none)
-            if showsLabels {
-                Text(item.title)
-                    .font(.system(size: 10, weight: .semibold))
-            }
-        }
-        .foregroundStyle(lit
-                         ? AnyShapeStyle(Theme.accent)
-                         : AnyShapeStyle(Color.primary.opacity(0.8)))
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .contentShape(Rectangle())
-    }
-
-
-    /// 选中镜片：系统 Liquid Glass，无 tint、无描边、无阴影，靠材质自己的
-    /// 边缘折射和顶部高光读出来。
-    @ViewBuilder
-    private var selectionPill: some View {
-        if #available(iOS 26.0, *) {
-            Capsule(style: .continuous)
-                .fill(.clear)
-                .glassEffect(.regular, in: Capsule(style: .continuous))
-        } else {
-            Capsule(style: .continuous)
-                .fill(.ultraThinMaterial)
-                .overlay {
-                    Capsule(style: .continuous)
-                        .fill(LinearGradient(colors: [.white.opacity(0.34), .white.opacity(0.02)],
-                                             startPoint: .top, endPoint: .bottom))
-                        .blendMode(.plusLighter)
-                }
-                .overlay {
-                    Capsule(style: .continuous)
-                        .strokeBorder(.white.opacity(0.30), lineWidth: 0.6)
-                }
-        }
-    }
-
-    private func index(for x: CGFloat, cellW: CGFloat, count: Int) -> Int {
-        min(max(Int(x / cellW), 0), count - 1)
-    }
-
-    /// 一次胶囊滑动的时间（与上面 `settle` 的弹簧大致对齐）。
-    private let switchDuration: Double = 0.32
-
-    private func requestSwitch(to tab: IOSTab) {
-        guard tab != selection else { return }
-        // 20ms 内的重复触摸视为同一次（触控抖动），直接丢。
-        let now = Date()
-        guard now.timeIntervalSince(lastSwitchAt) > 0.02 else { return }
-        lastSwitchAt = now
-
-        // 打断上一次：把它挂的收尾任务取消，本次动作独立成立。
-        switchTask?.cancel()
-
-        withAnimation(settle) { selection = tab }
-
-        switchTask = Task { @MainActor in
-            let ns = UInt64(switchDuration * 1_000_000_000)
-            try? await Task.sleep(nanoseconds: ns)
-            guard !Task.isCancelled else { return }
-            // 本次动作彻底结束：停掉清理任务，后续不再有任何残留工作。
-            switchTask = nil
-        }
-    }
-
-    private func dragGesture(cellW: CGFloat, count: Int) -> some Gesture {
-        DragGesture(minimumDistance: 0)
-            .onChanged { value in
-                if !isDragging && abs(value.translation.width) < 8 { return }
-                isDragging = true
-                dragX = value.location.x
-                // The page deliberately does not change here: dragging only
-                // moves the lens, exactly as the system tab bar behaves.
-            }
-            .onEnded { value in
-                let tab = items[index(for: value.location.x, cellW: cellW, count: count)].tab
-                if isDragging {
-                    withAnimation(settle) { selection = tab; dragX = nil }
-                } else if tab == selection {
-                    onReselect(tab)
-                } else {
-                    requestSwitch(to: tab)
-                }
-                isDragging = false
-            }
-    }
 }
-#endif
 
-#if os(iOS)
-/// 系统液态玻璃（iOS 26+），旧系统退回 `regularMaterial`。
-/// 注意：玻璃会折射它背后的内容，在浅色底栏上「无色玻璃」几乎等于隐形，
-/// 需要 `Glass.tint` 才看得出是一颗球——这是之前底栏像没有球的原因。
-///
-/// `.interactive()`：按住时由系统给玻璃本身加高光并轻微缩放回弹，和工具栏里
-/// 搜索/设置那两颗液态按钮用的是同一套反馈。底栏这三块是容器、不是 `Button`，
-/// 不加这个就只剩材质、没有按压态——按下去是死的。
+// MARK: - Shared Liquid Glass Modifiers
+
 private struct NativeGlassCapsule: ViewModifier {
     func body(content: Content) -> some View {
         if #available(iOS 26.0, *) {
@@ -208,9 +491,6 @@ private struct NativeGlassCircle: ViewModifier {
     }
 }
 
-/// 同一个 `GlassEffectContainer` 里的两片玻璃靠得够近时会自己连成一片，
-/// 就是原生底栏里「选中胶囊和旁边那颗圆按钮吸在一起」的那道颈。
-/// 只有挂在容器里的形状才认这个 id；旧系统原样返回。
 private struct GlassMorphID: ViewModifier {
     let id: String
     let namespace: Namespace.ID
@@ -231,7 +511,6 @@ extension View {
         modifier(GlassMorphID(id: id, namespace: namespace))
     }
 
-    /// 只有调用方明确给了命名空间才挂 id（迷你播放条在竖屏不参与合并）。
     @ViewBuilder
     func glassMorphID(_ id: String, in namespace: Namespace.ID?) -> some View {
         if let namespace {

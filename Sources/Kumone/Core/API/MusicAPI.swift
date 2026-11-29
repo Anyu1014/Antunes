@@ -569,8 +569,12 @@ enum MusicAPI {
         let list: [ToplistItem]
     }
 
+    nonisolated(unsafe) static var knownToplistIDs: Set<Int> = [19_723_756, 3_779_629, 2_884_035, 3_778_678, 60198]
+
     static func toplists() async throws -> [ToplistItem] {
-        try await eapi(ToplistResponse.self, "/toplist").list
+        let list = try await eapi(ToplistResponse.self, "/toplist").list
+        for item in list { knownToplistIDs.insert(item.id) }
+        return list
     }
 
     struct PlaylistCreateResponse: Decodable {

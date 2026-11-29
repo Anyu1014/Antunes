@@ -512,7 +512,7 @@ final class SettingsManager: ObservableObject {
         "tabOrder", "startTab", "bottomBarLyrics", "lyricBarAlignment",
         "tabBarShowsLabels", "librarySearchButton",
         "libraryOrder", "libraryShowsCreatedPlaylists", "libraryShowsCollectedPlaylists",
-        "libraryShowsLiked", "libraryShowsDaily", "libraryShowsRecents",
+        "libraryShowsLiked", "libraryShowsDaily", "libraryShowsRecents", "libraryShowsRank",
         "libraryShowsCollections", "libraryShowsDownloads", "libraryShowsCloud",
         HomeFeed.hiddenSectionsKey,
     ]
@@ -550,20 +550,48 @@ final class SettingsManager: ObservableObject {
         }
     }
 
+    private func defaultSectionSnapshot() -> [String: Any] {
+        [
+            "showHome": true,
+            "showExplore": true,
+            "showFM": true,
+            "showSearch": false,
+            "showLibrary": true,
+            "showLikedInCreated": false,
+            "tabOrder": "home,explore,library,search",
+            "startTab": "auto",
+            "libraryOrder": "liked,daily,recents,rank,collections,downloads,cloud",
+            "libraryShowsCreatedPlaylists": true,
+            "libraryShowsCollectedPlaylists": true,
+            "libraryShowsLiked": true,
+            "libraryShowsDaily": true,
+            "libraryShowsRecents": true,
+            "libraryShowsRank": true,
+            "libraryShowsCollections": true,
+            "libraryShowsDownloads": true,
+            "libraryShowsCloud": true,
+            HomeFeed.hiddenSectionsKey: "",
+        ]
+    }
+
     func syncSectionSettings(forAccountKey nextKey: String?) {
         let target = nextKey ?? ""
         guard target != activeSectionAccountKey else { return }
         let defaults = UserDefaults.standard
         var all = defaults.dictionary(forKey: Self.accountSectionsKey) as? [String: [String: Any]] ?? [:]
-        if !activeSectionAccountKey.isEmpty {
-            all[activeSectionAccountKey] = currentSectionSnapshot()
+        let previous = activeSectionAccountKey
+        if !previous.isEmpty {
+            all[previous] = currentSectionSnapshot()
         }
         activeSectionAccountKey = target
         if !target.isEmpty {
             if let saved = all[target] {
                 applySectionSnapshot(saved)
             } else {
-                all[target] = currentSectionSnapshot()
+                let crossPlatform = !previous.isEmpty && previous.prefix(3) != target.prefix(3)
+                let initial = crossPlatform ? defaultSectionSnapshot() : currentSectionSnapshot()
+                if crossPlatform { applySectionSnapshot(initial) }
+                all[target] = initial
             }
         }
         defaults.set(all, forKey: Self.accountSectionsKey)
