@@ -40,6 +40,7 @@ struct AlbumRef: Codable, Hashable, Identifiable {
 struct Track: Codable, Hashable, Identifiable {
     let id: Int
     let name: String
+    let platformSong: ProviderSong?
     let artists: [ArtistRef]
     private(set) var album: AlbumRef
     let durationMS: Int
@@ -69,7 +70,7 @@ struct Track: Codable, Hashable, Identifiable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, name
+        case id, name, platformSong
         case ar, artists
         case al, album
         case dt, duration
@@ -77,10 +78,29 @@ struct Track: Codable, Hashable, Identifiable {
         case tns, fee, mv, no, cd, noCopyrightRcmd, pc, privilege
     }
 
+    init(id: Int, song: ProviderSong, artists: [ArtistRef], album: AlbumRef) {
+        self.id = id
+        self.name = song.name
+        self.platformSong = song
+        self.artists = artists
+        self.album = album
+        self.durationMS = Int(song.duration * 1000)
+        self.alias = []
+        self.transNames = []
+        self.fee = song.fee == 0 ? 0 : 1
+        self.mvID = 0
+        self.trackNo = 0
+        self.disc = nil
+        self.noCopyright = false
+        self.isCloud = song.kugouCloud != nil
+        self.embeddedPrivilege = nil
+    }
+
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decode(Int.self, forKey: .id)
         name = (try? c.decode(String.self, forKey: .name)) ?? ""
+        platformSong = try? c.decode(ProviderSong.self, forKey: .platformSong)
         artists = (try? c.decode([ArtistRef].self, forKey: .ar))
             ?? (try? c.decode([ArtistRef].self, forKey: .artists)) ?? []
         album = (try? c.decode(AlbumRef.self, forKey: .al))
@@ -105,6 +125,7 @@ struct Track: Codable, Hashable, Identifiable {
         var c = encoder.container(keyedBy: CodingKeys.self)
         try c.encode(id, forKey: .id)
         try c.encode(name, forKey: .name)
+        try c.encodeIfPresent(platformSong, forKey: .platformSong)
         try c.encode(artists, forKey: .ar)
         try c.encode(album, forKey: .al)
         try c.encode(durationMS, forKey: .dt)

@@ -3,10 +3,23 @@ import SwiftUI
 
 struct LoginSheet: View {
     private enum Platform: String, CaseIterable, Identifiable {
-        case netease = "网易云音乐"
+        case netease = "网易云"
         case qq = "QQ 音乐"
+        case kugou = "酷狗"
+        case qishui = "汽水"
+        case bodian = "波点"
 
         var id: String { rawValue }
+
+        var musicPlatform: MusicPlatform {
+            switch self {
+            case .netease: return .netease
+            case .qq: return .qq
+            case .kugou: return .kugou
+            case .qishui: return .qishui
+            case .bodian: return .bodian
+            }
+        }
     }
 
     private enum Mode: String, CaseIterable, Identifiable {
@@ -66,7 +79,8 @@ struct LoginSheet: View {
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
-                .frame(maxWidth: 280)
+                .padding(.horizontal, 12)
+                .frame(maxWidth: 360)
                 .disabled(smsLoggingIn || syncedLoggingIn)
 
                 if platform == .netease {
@@ -87,6 +101,9 @@ struct LoginSheet: View {
             if platform == .qq {
                 QQLoginEmbeddedView(onSuccess: { dismiss() })
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if platform != .netease {
+                ExtraPlatformLoginView(platform: platform.musicPlatform, onSuccess: { dismiss() })
+                    .frame(maxWidth: .infinity)
             } else {
                 SyncedLoginButtons(onStart: {
                     syncedLoggingIn = true

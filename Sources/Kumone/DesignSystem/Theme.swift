@@ -7,16 +7,40 @@ import AppKit
 
 /// Design tokens: color, radius, spacing, layout metrics.
 enum Theme {
-    /// Set by `QQMusicAuth` whenever QQ Music is the active signed-in platform.
-    nonisolated(unsafe) static var isQQActive = false
+    /// Active signed-in music platform across all five supported services.
+    nonisolated(unsafe) static var activePlatform: MusicPlatform = .netease
 
-    /// Heart / favorite color: pink-red (#FF4D6D) in QQ Music mode, Theme.accent in NetEase mode.
+    /// Compatibility accessor for existing QQ Music checks.
+    static var isQQActive: Bool {
+        get { activePlatform == .qq }
+        set {
+            if newValue {
+                activePlatform = .qq
+            } else if activePlatform == .qq {
+                activePlatform = .netease
+            }
+        }
+    }
+
+    /// Heart / favorite color: pink-red (#FF4D6D) in non-NetEase modes, Theme.accent in NetEase mode.
     static var heartColor: Color {
-        isQQActive ? Color(red: 1.0, green: 77 / 255, blue: 109 / 255) : accent
+        activePlatform == .netease ? accent : Color(red: 1.0, green: 77 / 255, blue: 109 / 255)
     }
 
     private static let neteaseAccent = Color(red: 0.925, green: 0.286, blue: 0.286) // #EC4949
     private static let neteaseAccentDeep = Color(red: 0.788, green: 0.161, blue: 0.161) // #C92929
+
+    private static let kugouAccent = Color(red: 0.0, green: 0.60, blue: 1.0) // #0099FF
+    private static let kugouAccentDeep = Color(red: 0.0, green: 0.44, blue: 0.85) // #0070D9
+    private static let kugouAccentLight = Color(red: 0.20, green: 0.72, blue: 1.0)
+
+    private static let qishuiAccent = Color(red: 0.0, green: 0.78, blue: 0.67) // #00C7AB
+    private static let qishuiAccentDeep = Color(red: 0.0, green: 0.60, blue: 0.52) // #009985
+    private static let qishuiAccentLight = Color(red: 0.16, green: 0.88, blue: 0.76)
+
+    private static let bodianAccent = Color(red: 0.55, green: 0.36, blue: 0.96) // #8B5CF6
+    private static let bodianAccentDeep = Color(red: 0.43, green: 0.23, blue: 0.85) // #6D3AD9
+    private static let bodianAccentLight = Color(red: 0.68, green: 0.52, blue: 0.98)
 
     private static let qqAccent: Color = {
         #if canImport(UIKit)
@@ -58,21 +82,40 @@ enum Theme {
 
     private static let qqAccentLight = Color(red: 52 / 255, green: 211 / 255, blue: 130 / 255) // #34D382
 
-    /// Platform accent: QQ Music green (#27C072 / #1FA862) when signed in with QQ Music, NetEase red (#EC4949) otherwise.
-    static var accent: Color { isQQActive ? qqAccent : neteaseAccent }
-    static var accentDeep: Color { isQQActive ? qqAccentDeep : neteaseAccentDeep }
+    /// Platform accent per active signed-in platform.
+    static var accent: Color {
+        switch activePlatform {
+        case .netease: return neteaseAccent
+        case .qq: return qqAccent
+        case .kugou: return kugouAccent
+        case .qishui: return qishuiAccent
+        case .bodian: return bodianAccent
+        }
+    }
+
+    static var accentDeep: Color {
+        switch activePlatform {
+        case .netease: return neteaseAccentDeep
+        case .qq: return qqAccentDeep
+        case .kugou: return kugouAccentDeep
+        case .qishui: return qishuiAccentDeep
+        case .bodian: return bodianAccentDeep
+        }
+    }
 
     static var accentGradient: LinearGradient {
-        if isQQActive {
-            return LinearGradient(
-                colors: [qqAccentLight, qqAccentDeep],
-                startPoint: .topLeading, endPoint: .bottomTrailing
-            )
+        switch activePlatform {
+        case .qq:
+            return LinearGradient(colors: [qqAccentLight, qqAccentDeep], startPoint: .topLeading, endPoint: .bottomTrailing)
+        case .kugou:
+            return LinearGradient(colors: [kugouAccentLight, kugouAccentDeep], startPoint: .topLeading, endPoint: .bottomTrailing)
+        case .qishui:
+            return LinearGradient(colors: [qishuiAccentLight, qishuiAccentDeep], startPoint: .topLeading, endPoint: .bottomTrailing)
+        case .bodian:
+            return LinearGradient(colors: [bodianAccentLight, bodianAccentDeep], startPoint: .topLeading, endPoint: .bottomTrailing)
+        case .netease:
+            return LinearGradient(colors: [Color(red: 0.973, green: 0.357, blue: 0.357), neteaseAccentDeep], startPoint: .topLeading, endPoint: .bottomTrailing)
         }
-        return LinearGradient(
-            colors: [Color(red: 0.973, green: 0.357, blue: 0.357), neteaseAccentDeep],
-            startPoint: .topLeading, endPoint: .bottomTrailing
-        )
     }
 
     enum Radius {

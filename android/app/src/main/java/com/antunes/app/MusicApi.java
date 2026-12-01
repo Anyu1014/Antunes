@@ -95,7 +95,7 @@ final class MusicApi {
                 return accounts.put(i, record);
             }
         }
-        if (accounts.length() + otherPlatformCount >= 3) throw new IOException("最多保存三个账号，请先移除一个");
+        if (accounts.length() + otherPlatformCount >= 5) throw new IOException("最多保存五个账号，请先移除一个");
         return accounts.put(record);
     }
 

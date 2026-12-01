@@ -55,6 +55,7 @@ public class PlaybackService extends Service {
     final ExecutorService worker = Executors.newSingleThreadExecutor();
     MusicApi api;
     QQMusicAuth qqAuth;
+    ExtraPlatformAuth extraAuth;
     final BroadcastReceiver noisy = new BroadcastReceiver() { public void onReceive(Context c, Intent i) { pause(); } };
 
     static synchronized SimpleCache sharedCache(Context context) {
@@ -162,7 +163,7 @@ public class PlaybackService extends Service {
 
     @Override public void onCreate() {
         super.onCreate(); current = this;
-        try { api = MusicApi.shared(this); qqAuth = QQMusicAuth.shared(this); } catch (Exception e) { stopSelf(); return; }
+        try { api = MusicApi.shared(this); qqAuth = QQMusicAuth.shared(this); extraAuth = ExtraPlatformAuth.shared(this); } catch (Exception e) { stopSelf(); return; }
         audio = (AudioManager)getSystemService(AUDIO_SERVICE);
         PowerManager pm = (PowerManager)getSystemService(POWER_SERVICE);
         if (pm != null) {
@@ -255,21 +256,33 @@ public class PlaybackService extends Service {
         worker.execute(() -> {
             try {
                 String id=""+track.getLong("id");
-                boolean isQQ="qq".equals(track.optString("platform"))||!track.optString("mid").isEmpty();
-                File offline=new File(getFilesDir(), "audio/"+(isQQ?("qq_"+id):id)+".audio");
+                String platform=track.optString("platform","");
+                boolean isQQ="qq".equals(platform)||!track.optString("mid").isEmpty();
+                boolean isExtra="kugou".equals(platform)||"qishui".equals(platform)||"bodian".equals(platform);
+                String localName=isExtra?(platform+"_"+id):(isQQ?("qq_"+id):id);
+                File offline=new File(getFilesDir(), "audio/"+localName+".audio");
                 final String url;
                 final boolean isLocal;
                 final String mimeType;
                 final String referer;
                 final String cacheKey;
                 if (!forceNetwork && offline.exists()) {
-                    evictTrackCache(this, isQQ ? ("qq_" + id) : ("ne_" + id));
+                    evictTrackCache(this, isExtra ? (platform + "_" + id) : (isQQ ? ("qq_" + id) : ("ne_" + id)));
                     url = Uri.fromFile(offline).toString();
                     servedQuality = "local";
                     isLocal = true;
                     mimeType = isFlacFile(offline) ? MimeTypes.AUDIO_FLAC : null;
                     referer = null;
                     cacheKey = null;
+                } else if (isExtra) {
+                    String q = getSharedPreferences("player",MODE_PRIVATE).getString("quality","exhigh");
+                    ExtraPlatformAuth.ResolvedAudio ra = extraAuth.resolveAudio(track, q);
+                    url = ra.url;
+                    servedQuality = ra.quality;
+                    isLocal = false;
+                    mimeType = "flac".equalsIgnoreCase(ra.format) ? MimeTypes.AUDIO_FLAC : null;
+                    referer = null;
+                    cacheKey = platform + "_" + id + "_" + (servedQuality == null || servedQuality.isEmpty() ? "lossless" : servedQuality);
                 } else if (isQQ) {
                     String q = getSharedPreferences("player",MODE_PRIVATE).getString("quality","exhigh");
                     QQMusicAuth.ResolvedAudio ra = qqAuth.resolveAudio(track.optString("mid"), track.optString("mediaMid"), q);

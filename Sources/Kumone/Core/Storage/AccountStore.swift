@@ -21,9 +21,18 @@ final class AccountStore: ObservableObject {
         let avatarUrl: String?
     }
 
-    var isLoggedIn: Bool { MusicClient.shared.isLoggedIn && profile != nil }
+    var isLoggedIn: Bool { (MusicClient.shared.isLoggedIn || ExtraPlatformAuthStore.shared.isLoggedIn) && profile != nil }
     var hasAuthCookie: Bool { MusicClient.shared.isLoggedIn }
+    var activePlatform: MusicPlatform {
+        if hasAuthCookie { return .netease }
+        if QQMusicAuth.shared.isLoggedIn { return .qq }
+        if let extra = ExtraPlatformAuthStore.shared.activePlatform { return extra }
+        return .netease
+    }
     var authenticatedAccountID: Int? {
+        if ExtraPlatformAuthStore.shared.isLoggedIn {
+            return profile?.userId
+        }
         guard isLoggedIn, profileBinding == MusicClient.shared.authenticationFingerprint else { return nil }
         return profile?.userId
     }
@@ -32,6 +41,9 @@ final class AccountStore: ObservableObject {
         if !hasAuthCookie {
             if QQMusicAuth.shared.isLoggedIn, !QQMusicAuth.shared.uin.isEmpty {
                 return "qq:\(QQMusicAuth.shared.uin)"
+            }
+            if let extraScope = ExtraPlatformAuthStore.shared.activeOfflineScope {
+                return extraScope
             }
             return "guest"
         }
@@ -79,8 +91,15 @@ final class AccountStore: ObservableObject {
         bootstrapGeneration += 1
         let generation = bootstrapGeneration
         defer { if generation == bootstrapGeneration { isBootstrapped = true } }
-        if QQMusicAuth.shared.isLoggedIn && hasAuthCookie {
+        if (QQMusicAuth.shared.isLoggedIn || ExtraPlatformAuthStore.shared.isLoggedIn) && hasAuthCookie {
             deactivateForSwitch()
+            if ExtraPlatformAuthStore.shared.isLoggedIn {
+                await activateExtraPlatformProfile(ExtraPlatformAuthStore.shared.syntheticProfile)
+            }
+            return
+        }
+        if ExtraPlatformAuthStore.shared.isLoggedIn {
+            await activateExtraPlatformProfile(ExtraPlatformAuthStore.shared.syntheticProfile)
             return
         }
         guard hasAuthCookie else { applyProfile(nil, binding: nil); return }
@@ -200,6 +219,10 @@ final class AccountStore: ObservableObject {
     /// Revoke by default. A login another device still offers is kept alive
     /// for it; sync still withdraws this device's record after sign-out.
     func logout() async throws {
+        if ExtraPlatformAuthStore.shared.isLoggedIn {
+            ExtraPlatformAuthStore.shared.logout()
+            return
+        }
         let cookies = MusicClient.shared.authenticationCookies()
         let id = authenticatedAccountID
         let revokeSession = SyncService.shared.shouldRevokeLoginSession(accountID: id)
@@ -316,10 +339,10 @@ final class AccountStore: ObservableObject {
         if let current = profile, authenticatedAccountID == current.userId {
             records = try SavedMusicAccounts.updating(records, profile: current,
                                                        cookies: MusicClient.shared.authenticationCookies(),
-                                                       otherPlatformCount: QQMusicAuth.shared.savedAccounts.count)
+                                                       otherPlatformCount: QQMusicAuth.shared.savedAccounts.count + ExtraPlatformAuthStore.shared.savedAccounts.count)
         }
         records = try SavedMusicAccounts.updating(records, profile: verified.profile, cookies: verified.cookies,
-                                                   otherPlatformCount: QQMusicAuth.shared.savedAccounts.count)
+                                                   otherPlatformCount: QQMusicAuth.shared.savedAccounts.count + ExtraPlatformAuthStore.shared.savedAccounts.count)
         try SavedMusicAccounts.save(records)
         #endif
         do { try MusicClient.shared.replaceAuthentication(with: verified.cookies) }
@@ -333,11 +356,23 @@ final class AccountStore: ObservableObject {
         publishSavedAccounts(records)
         #endif
         QQMusicAuth.shared.deactivateForSwitch()
+        ExtraPlatformAuthStore.shared.deactivateForSwitch()
+        Theme.activePlatform = .netease
+        MusicProviderContext.shared.bump()
         bootstrapGeneration += 1
         PlayerService.shared.suspendForAccountChange()
         UserDefaults.standard.removeObject(forKey: "auth.lastCookieRefresh")
         applyProfile(verified.profile, binding: MusicClient.shared.authenticationFingerprint)
         saveSnapshot()
+    }
+
+    /// 酷狗 / 汽水 / 波点账号激活或退出时，同步合成 `UserProfile` 并刷新该账号的独立曲库。
+    func activateExtraPlatformProfile(_ value: UserProfile?, refreshRemoteLibrary: Bool = true) async {
+        bootstrapGeneration += 1
+        applyProfile(value, binding: nil)
+        if value != nil && refreshRemoteLibrary {
+            await refreshLibrary()
+        }
     }
 
     private func applyProfile(_ value: UserProfile?, binding: String?) {
@@ -393,8 +428,8 @@ private enum SavedMusicAccounts {
         if let index = next.firstIndex(where: { $0.id == record.id }) {
             next[index] = record
         } else {
-            guard next.count + otherPlatformCount < 3 else {
-                throw MusicAPIError.business(code: -1, message: String(localized: "最多保存三个账号，请先移除一个"))
+            guard next.count + otherPlatformCount < AccountSlotPolicy.maxAccounts else {
+                throw MusicAPIError.business(code: -1, message: AccountSlotPolicy.limitReachedMessage)
             }
             next.append(record)
         }

@@ -154,8 +154,11 @@ enum MusicAPI {
     }
 
     static func userPlaylists(uid: Int, limit: Int = 2000, offset: Int = 0) async throws -> [PlaylistSummary] {
-        try await eapi(UserPlaylistsResponse.self, "/user/playlist",
-                       ["uid": uid, "limit": limit, "offset": offset, "includeVideo": true]).playlist
+        if await ExtraPlatformRouter.shared.activePlatform != nil {
+            return try await ExtraPlatformRouter.shared.userPlaylists()
+        }
+        return try await eapi(UserPlaylistsResponse.self, "/user/playlist",
+                              ["uid": uid, "limit": limit, "offset": offset, "includeVideo": true]).playlist
     }
 
     struct LikelistResponse: Decodable {
@@ -163,13 +166,20 @@ enum MusicAPI {
     }
 
     static func likedTrackIDs(uid: Int) async throws -> [Int] {
-        try await eapi(LikelistResponse.self, "/song/like/get", ["uid": uid]).ids
+        if await ExtraPlatformRouter.shared.activePlatform != nil {
+            return try await ExtraPlatformRouter.shared.favorites().map(\.id)
+        }
+        return try await eapi(LikelistResponse.self, "/song/like/get", ["uid": uid]).ids
     }
 
     /// Through the eapi as the desktop client likes a
     /// song: the web API answers "当前环境异常，已取消喜欢" to a client its
     /// risk control does not recognize, and the heart goes back.
     static func likeTrack(id: Int, like: Bool) async throws {
+        if await ExtraPlatformRouter.shared.activePlatform != nil {
+            try await ExtraPlatformRouter.shared.like(id: id, liked: like)
+            return
+        }
         _ = try await eapi(CodeOnly.self, "/radio/like",
                            ["alg": "itembased", "trackId": String(id), "like": like ? "true" : "false", "time": "3"])
     }
@@ -181,12 +191,18 @@ enum MusicAPI {
     }
 
     static func likedAlbums(limit: Int = 500, offset: Int = 0) async throws -> [AlbumSummary] {
-        try await eapi(SublistResponse<AlbumSummary>.self, "/album/sublist",
+        if await ExtraPlatformRouter.shared.activePlatform != nil {
+            return try await ExtraPlatformRouter.shared.likedAlbums()
+        }
+        return try await eapi(SublistResponse<AlbumSummary>.self, "/album/sublist",
                        ["limit": limit, "offset": offset, "total": true]).data
     }
 
     static func likedArtists(limit: Int = 500, offset: Int = 0) async throws -> [ArtistSummary] {
-        try await eapi(SublistResponse<ArtistSummary>.self, "/artist/sublist",
+        if await ExtraPlatformRouter.shared.activePlatform != nil {
+            return try await ExtraPlatformRouter.shared.likedArtists()
+        }
+        return try await eapi(SublistResponse<ArtistSummary>.self, "/artist/sublist",
                        ["limit": limit, "offset": offset, "total": true]).data
     }
 
@@ -196,6 +212,9 @@ enum MusicAPI {
     }
 
     static func playRecords(uid: Int, week: Bool) async throws -> [PlayRecordItem] {
+        if await ExtraPlatformRouter.shared.activePlatform != nil {
+            return try await ExtraPlatformRouter.shared.playRecords(week: week)
+        }
         let resp = try await eapi(PlayRecordResponse.self, "/v1/play/record",
                                   ["uid": uid, "type": week ? 1 : 0])
         return (week ? resp.weekData : resp.allData) ?? []
@@ -228,6 +247,9 @@ enum MusicAPI {
     /// on any device of the account. `/v1/play/record` (`playRecords`) is the
     /// listening ranking instead, ordered by play count (#198).
     static func recentSongs(limit: Int = 300, using client: MusicClient = .shared) async throws -> [RecentPlay] {
+        if await ExtraPlatformRouter.shared.activePlatform != nil {
+            return try await ExtraPlatformRouter.shared.recentSongs(limit: limit)
+        }
         let data = try await client.eapi("/play-record/song/list", ["limit": limit])
         let resp = try client.decoded(RecentSongsResponse.self, from: data)
         var seen: Set<Int> = []
@@ -257,7 +279,10 @@ enum MusicAPI {
     }
 
     static func cloudSongs(limit: Int = 1000, offset: Int = 0) async throws -> CloudResponse {
-        try await eapi(CloudResponse.self, "/v1/cloud/get", ["limit": limit, "offset": offset])
+        if await ExtraPlatformRouter.shared.activePlatform != nil {
+            return try await ExtraPlatformRouter.shared.cloudSongs()
+        }
+        return try await eapi(CloudResponse.self, "/v1/cloud/get", ["limit": limit, "offset": offset])
     }
 
     static func cloudDelete(id: Int) async throws {
@@ -308,7 +333,10 @@ enum MusicAPI {
     }
 
     static func personalizedPlaylists(limit: Int = 30) async throws -> [PlaylistSummary] {
-        try await eapi(PersonalizedResponse.self, "/personalized/playlist",
+        if await ExtraPlatformRouter.shared.activePlatform != nil {
+            return try await ExtraPlatformRouter.shared.recommendedPlaylists(limit: limit)
+        }
+        return try await eapi(PersonalizedResponse.self, "/personalized/playlist",
                        ["limit": limit, "total": true, "n": 1000]).result
     }
 
@@ -318,7 +346,10 @@ enum MusicAPI {
 
     /// Logged-in daily recommended playlists.
     static func recommendResource() async throws -> [PlaylistSummary] {
-        try await eapi(RecommendResourceResponse.self, "/v1/discovery/recommend/resource").recommend
+        if await ExtraPlatformRouter.shared.activePlatform != nil {
+            return try await ExtraPlatformRouter.shared.recommendedPlaylists()
+        }
+        return try await eapi(RecommendResourceResponse.self, "/v1/discovery/recommend/resource").recommend
     }
 
     // MARK: - Homepage recommendation blocks
@@ -417,6 +448,9 @@ enum MusicAPI {
     }
 
     static func dailyRecommendSongs() async throws -> [Track] {
+        if await ExtraPlatformRouter.shared.activePlatform != nil {
+            return try await ExtraPlatformRouter.shared.recommendations(fm: false)
+        }
         let resp = try await eapi(RecommendSongsResponse.self, "/v3/discovery/recommend/songs")
         return resp.data?.dailySongs ?? []
     }
@@ -481,6 +515,9 @@ enum MusicAPI {
     /// page its hot comments too.
     static func songComments(songID: Int, limit: Int = 20, offset: Int = 0,
                              using client: MusicClient = .shared) async throws -> SongCommentsPage {
+        if await ExtraPlatformRouter.shared.activePlatform != nil {
+            return try await ExtraPlatformRouter.shared.songComments(songID: songID, limit: limit, offset: offset)
+        }
         guard songID > 0 else {
             throw MusicAPIError.business(code: 400, message: String(localized: "无法识别这首歌曲"))
         }
@@ -507,7 +544,10 @@ enum MusicAPI {
     }
 
     static func playlistDetail(id: Int) async throws -> PlaylistDetailResponse {
-        try await eapi(PlaylistDetailResponse.self, "/v6/playlist/detail",
+        if await ExtraPlatformRouter.shared.activePlatform != nil {
+            return try await ExtraPlatformRouter.shared.playlistDetail(id: id)
+        }
+        return try await eapi(PlaylistDetailResponse.self, "/v6/playlist/detail",
                        ["id": id, "n": 100_000, "s": 8])
     }
 
@@ -549,7 +589,11 @@ enum MusicAPI {
 
     static func topPlaylists(category: String, order: String = "hot",
                              limit: Int = 50, offset: Int = 0) async throws -> TopPlaylistResponse {
-        try await eapi(TopPlaylistResponse.self, "/playlist/list",
+        if await ExtraPlatformRouter.shared.activePlatform != nil {
+            let lists = offset == 0 ? try await ExtraPlatformRouter.shared.recommendedPlaylists(limit: limit) : []
+            return TopPlaylistResponse(playlists: lists, total: lists.count, more: false)
+        }
+        return try await eapi(TopPlaylistResponse.self, "/playlist/list",
                        ["cat": category, "order": order, "limit": limit, "offset": offset, "total": true])
     }
 
@@ -561,7 +605,11 @@ enum MusicAPI {
 
     static func highQualityPlaylists(category: String = "全部", limit: Int = 50,
                                      before: Int = 0) async throws -> HighQualityResponse {
-        try await eapi(HighQualityResponse.self, "/playlist/highquality/list",
+        if await ExtraPlatformRouter.shared.activePlatform != nil {
+            let lists = before == 0 ? try await ExtraPlatformRouter.shared.recommendedPlaylists(limit: limit) : []
+            return HighQualityResponse(playlists: lists, lasttime: nil, more: false)
+        }
+        return try await eapi(HighQualityResponse.self, "/playlist/highquality/list",
                        ["cat": category, "limit": limit, "lasttime": before, "total": true])
     }
 
@@ -572,6 +620,11 @@ enum MusicAPI {
     nonisolated(unsafe) static var knownToplistIDs: Set<Int> = [19_723_756, 3_779_629, 2_884_035, 3_778_678, 60198]
 
     static func toplists() async throws -> [ToplistItem] {
+        if await ExtraPlatformRouter.shared.activePlatform != nil {
+            let list = try await ExtraPlatformRouter.shared.topLists()
+            for item in list { knownToplistIDs.insert(item.id) }
+            return list
+        }
         let list = try await eapi(ToplistResponse.self, "/toplist").list
         for item in list { knownToplistIDs.insert(item.id) }
         return list
@@ -584,7 +637,10 @@ enum MusicAPI {
 
     @discardableResult
     static func createPlaylist(name: String, isPrivate: Bool) async throws -> Int? {
-        try await eapi(PlaylistCreateResponse.self, "/playlist/create",
+        if await ExtraPlatformRouter.shared.activePlatform != nil {
+            return try await ExtraPlatformRouter.shared.createPlaylist(name: name, isPrivate: isPrivate)
+        }
+        return try await eapi(PlaylistCreateResponse.self, "/playlist/create",
                        ["name": name, "privacy": isPrivate ? 10 : 0, "type": "NORMAL"]).id
     }
 
@@ -693,10 +749,18 @@ enum MusicAPI {
     }
 
     static func deletePlaylist(id: Int, binding: String? = nil) async throws {
+        if await ExtraPlatformRouter.shared.activePlatform != nil {
+            try await ExtraPlatformRouter.shared.deletePlaylist(id: id)
+            return
+        }
         _ = try await eapi(CodeOnly.self, "/playlist/remove", ["ids": "[\(id)]"], requiringAuthentication: binding)
     }
 
     static func subscribePlaylist(id: Int, subscribe: Bool) async throws {
+        if await ExtraPlatformRouter.shared.activePlatform != nil {
+            try await ExtraPlatformRouter.shared.subscribePlaylist(id: id, subscribe: subscribe)
+            return
+        }
         _ = try await eapi(CodeOnly.self, "/playlist/\(subscribe ? "subscribe" : "unsubscribe")", ["id": id])
     }
 
@@ -745,6 +809,9 @@ enum MusicAPI {
     }
 
     static func songURL(ids: [Int], level: String, using client: MusicClient = .shared) async throws -> [SongURLData] {
+        if await ExtraPlatformRouter.shared.activePlatform != nil {
+            return try await ExtraPlatformRouter.shared.songURLs(ids: ids, level: level)
+        }
         let idString = "[" + ids.map(String.init).joined(separator: ",") + "]"
         var payload: [String: Any] = ["ids": idString, "level": level, "encodeType": "flac"]
         if level == "sky" { payload["immerseType"] = "c51" }
@@ -773,6 +840,9 @@ enum MusicAPI {
     /// jar without reading or changing the listener's current login.
     static func songDownloadResource(track: Track, level: String, accountScope: String,
                                      client: MusicClient = .shared) async throws -> OfflineAudioResource {
+        if await ExtraPlatformRouter.shared.activePlatform != nil {
+            return try await ExtraPlatformRouter.shared.downloadResource(track: track, level: level, accountScope: accountScope)
+        }
         let data = try await songDownloadURL(id: track.id, level: level, client: client)
         return try downloadResource(data: data, track: track, accountScope: accountScope, requestedQuality: level)
     }
@@ -816,6 +886,9 @@ enum MusicAPI {
     }
 
     static func lyric(id: Int) async throws -> LyricResponse {
+        if await ExtraPlatformRouter.shared.activePlatform != nil {
+            return try await ExtraPlatformRouter.shared.lyric(id: id)
+        }
         // `/song/lyric/v1` also returns verbatim (word-by-word) `yrc`. Fall back
         // to the classic endpoint if it yields nothing usable, so plain lyrics
         // never regress.
@@ -835,7 +908,10 @@ enum MusicAPI {
     }
 
     static func personalFM() async throws -> [Track] {
-        try await eapi(FMResponse.self, "/v1/radio/get").data ?? []
+        if await ExtraPlatformRouter.shared.activePlatform != nil {
+            return try await ExtraPlatformRouter.shared.recommendations(fm: true)
+        }
+        return try await eapi(FMResponse.self, "/v1/radio/get").data ?? []
     }
 
     /// Through the eapi, as the like above: the same radio endpoints, the
@@ -857,7 +933,10 @@ enum MusicAPI {
     // MARK: - Albums
 
     static func album(id: Int) async throws -> AlbumDetailResponse {
-        try await eapi(AlbumDetailResponse.self, "/v1/album/\(id)")
+        if await ExtraPlatformRouter.shared.activePlatform != nil {
+            return try await ExtraPlatformRouter.shared.album(id: id)
+        }
+        return try await eapi(AlbumDetailResponse.self, "/v1/album/\(id)")
     }
 
     struct NewAlbumsResponse: Decodable {
@@ -865,7 +944,10 @@ enum MusicAPI {
     }
 
     static func newAlbums(area: String = "ALL", limit: Int = 30, offset: Int = 0) async throws -> [AlbumSummary] {
-        try await eapi(NewAlbumsResponse.self, "/album/new",
+        if await ExtraPlatformRouter.shared.activePlatform != nil {
+            return try await ExtraPlatformRouter.shared.newAlbums(limit: limit, offset: offset)
+        }
+        return try await eapi(NewAlbumsResponse.self, "/album/new",
                        ["area": area, "limit": limit, "offset": offset, "total": true]).albums
     }
 
@@ -890,7 +972,10 @@ enum MusicAPI {
     }
 
     static func artist(id: Int) async throws -> ArtistResponse {
-        try await eapi(ArtistResponse.self, "/v1/artist/\(id)")
+        if await ExtraPlatformRouter.shared.activePlatform != nil {
+            return try await ExtraPlatformRouter.shared.artist(id: id)
+        }
+        return try await eapi(ArtistResponse.self, "/v1/artist/\(id)")
     }
 
     struct ArtistAlbumsResponse: Decodable {
@@ -899,7 +984,10 @@ enum MusicAPI {
     }
 
     static func artistAlbums(id: Int, limit: Int = 100, offset: Int = 0) async throws -> ArtistAlbumsResponse {
-        try await eapi(ArtistAlbumsResponse.self, "/artist/albums/\(id)",
+        if await ExtraPlatformRouter.shared.activePlatform != nil {
+            return try await ExtraPlatformRouter.shared.artistAlbums(id: id, limit: limit, offset: offset)
+        }
+        return try await eapi(ArtistAlbumsResponse.self, "/artist/albums/\(id)",
                        ["limit": limit, "offset": offset, "total": true])
     }
 
@@ -920,7 +1008,10 @@ enum MusicAPI {
     }
 
     static func topArtists(limit: Int = 100) async throws -> [ArtistSummary] {
-        try await eapi(ToplistArtistResponse.self, "/toplist/artist",
+        if await ExtraPlatformRouter.shared.activePlatform != nil {
+            return try await ExtraPlatformRouter.shared.topArtists(limit: limit)
+        }
+        return try await eapi(ToplistArtistResponse.self, "/toplist/artist",
                        ["type": 1, "limit": limit, "offset": 0, "total": true]).list.artists
     }
 
@@ -958,6 +1049,9 @@ enum MusicAPI {
 
     static func search(_ keywords: String, type: SearchType,
                        limit: Int = 30, offset: Int = 0) async throws -> SearchResult {
+        if await ExtraPlatformRouter.shared.activePlatform != nil {
+            return try await ExtraPlatformRouter.shared.search(keywords, type: type, limit: limit, offset: offset)
+        }
         let resp = try await eapi(SearchResponse.self, "/cloudsearch/pc",
                                   ["s": keywords, "type": type.rawValue,
                                    "limit": limit, "offset": offset, "total": true])

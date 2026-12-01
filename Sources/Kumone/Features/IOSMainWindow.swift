@@ -1319,16 +1319,20 @@ struct IOSLibraryView: View {
                 }
             }
         case "daily":
-            NavigationLink(value: Destination.daily) {
-                Label("每日推荐", systemImage: "calendar")
+            if account.activePlatform != .qishui {
+                NavigationLink(value: Destination.daily) {
+                    Label("每日推荐", systemImage: "calendar")
+                }
             }
         case "recents":
             NavigationLink(value: Destination.recents) {
                 Label("最近播放", systemImage: "clock.fill")
             }
         case "rank":
-            NavigationLink(value: Destination.listeningRank) {
-                Label("听歌排行", systemImage: "chart.bar.xaxis")
+            if account.activePlatform != .qishui && account.activePlatform != .bodian {
+                NavigationLink(value: Destination.listeningRank) {
+                    Label("听歌排行", systemImage: "chart.bar.xaxis")
+                }
             }
         case "collections":
             NavigationLink(value: Destination.collections) {
@@ -1339,8 +1343,10 @@ struct IOSLibraryView: View {
                 Label("我的下载", systemImage: "arrow.down.circle.fill")
             }
         case "cloud":
-            NavigationLink(value: Destination.cloud) {
-                Label("音乐云盘", systemImage: "icloud.fill")
+            if account.activePlatform == .netease || account.activePlatform == .kugou {
+                NavigationLink(value: Destination.cloud) {
+                    Label("音乐云盘", systemImage: "icloud.fill")
+                }
             }
         default:
             EmptyView()
@@ -1512,17 +1518,19 @@ struct IOSLibraryView: View {
                     .popover(isPresented: $showQuickAccountPopover, attachmentAnchor: .rect(.bounds), arrowEdge: .top) {
                         quickAccountPopoverContent
                     }
-                    NavigationLink(value: Destination.messages) {
-                        Image(systemName: "bubble.left.and.bubble.right")
-                            .overlay(alignment: .topTrailing) {
-                                if hasUnreadMessages {
-                                    Circle().fill(.red).frame(width: 8, height: 8)
-                                        .offset(x: 4, y: -3)
-                                        .accessibilityHidden(true)
+                    if account.activePlatform == .netease || account.activePlatform == .qq {
+                        NavigationLink(value: Destination.messages) {
+                            Image(systemName: "bubble.left.and.bubble.right")
+                                .overlay(alignment: .topTrailing) {
+                                    if hasUnreadMessages {
+                                        Circle().fill(.red).frame(width: 8, height: 8)
+                                            .offset(x: 4, y: -3)
+                                            .accessibilityHidden(true)
+                                    }
                                 }
-                            }
+                        }
+                        .accessibilityLabel(hasUnreadMessages ? "私信，有未读消息" : "私信")
                     }
-                    .accessibilityLabel(hasUnreadMessages ? "私信，有未读消息" : "私信")
                     if librarySearchButton {
                         Button {
                             openSearch()

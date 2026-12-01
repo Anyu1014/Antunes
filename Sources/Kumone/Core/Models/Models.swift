@@ -317,7 +317,7 @@ struct LyricResponse: Codable {
     }
 
     let lrc: LyricBody?
-    let tlyric: LyricBody?
+    var tlyric: LyricBody?
     let romalrc: LyricBody?
     /// Verbatim (word-by-word) lyrics for karaoke highlighting; only present
     /// on the `/song/lyric/v1` endpoint and only for songs that have them.

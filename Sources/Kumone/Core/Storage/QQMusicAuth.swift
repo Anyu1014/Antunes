@@ -89,7 +89,7 @@ final class QQMusicAuth: ObservableObject {
                     ? "已读取到账号，但缺少 QQ 音乐登录凭证，请在网页中重新登录后再同步"
                     : "Cookie 格式或登录态无效，请确认已完整复制"
             case .accountLimitReached:
-                return "最多保存三个账号，请先移除一个"
+                return AccountSlotPolicy.limitReachedMessage
             case .accountNotFound:
                 return "未找到已保存的 QQ 音乐账号"
             case .cannotRemoveActive:
@@ -227,6 +227,7 @@ final class QQMusicAuth: ObservableObject {
 
         guard Self.saveRecordsToKeychain(next) else { throw AuthError.saveFailed }
         AccountStore.shared.deactivateForSwitch()
+        ExtraPlatformAuthStore.shared.deactivateForSwitch()
         PlayerService.shared.suspendForAccountChange()
         records = next
         activeUin = targetUin
@@ -333,8 +334,8 @@ final class QQMusicAuth: ObservableObject {
         if let idx = next.firstIndex(where: { $0.uin == resolvedUin }) {
             next[idx] = record
         } else {
-            let otherCount = AccountStore.shared.savedAccounts.count
-            guard next.count + otherCount < 3 else {
+            let otherCount = AccountStore.shared.savedAccounts.count + ExtraPlatformAuthStore.shared.savedAccounts.count
+            guard next.count + otherCount < AccountSlotPolicy.maxAccounts else {
                 throw AuthError.accountLimitReached
             }
             next.append(record)
@@ -344,6 +345,7 @@ final class QQMusicAuth: ObservableObject {
             throw AuthError.saveFailed
         }
         AccountStore.shared.deactivateForSwitch()
+        ExtraPlatformAuthStore.shared.deactivateForSwitch()
         records = next
         activeUin = resolvedUin
         defaults.set(activeUin, forKey: Self.activeUinKey)
@@ -1609,9 +1611,11 @@ final class QQMusicAuth: ObservableObject {
         return (albums, artists)
     }
 
-    func fetchComments(songID: Int) async -> SongCommentsPage {
+    func fetchComments(songID: Int, pagenum: Int = 0, pagesize: Int = 30) async -> SongCommentsPage {
         let header = isLoggedIn ? cookieHeader : "uin=0; qqmusic_fromtag=66"
-        let url = "https://c.y.qq.com/base/fcgi-bin/fcg_global_comment_h5.fcg?format=json&cid=205360772&reqtype=2&biztype=1&topid=\(songID)&cmd=8&needmusiccrit=0&pagenum=0&pagesize=30"
+        let page = max(0, pagenum)
+        let size = max(1, min(50, pagesize))
+        let url = "https://c.y.qq.com/base/fcgi-bin/fcg_global_comment_h5.fcg?format=json&cid=205360772&reqtype=2&biztype=1&topid=\(songID)&cmd=8&needmusiccrit=0&pagenum=\(page)&pagesize=\(size)"
         guard let root = await Self.httpGetJSON(url, cookieHeader: header, referer: "https://y.qq.com/") else {
             return SongCommentsPage()
         }
@@ -1636,11 +1640,12 @@ final class QQMusicAuth: ObservableObject {
                 )
             }
         }
-        let hot = parse((root["hot_comment"] as? [String: Any])?["commentlist"] as? [[String: Any]])
+        let hot = page == 0 ? parse((root["hot_comment"] as? [String: Any])?["commentlist"] as? [[String: Any]]) : []
         let comObj = root["comment"] as? [String: Any]
         let latest = parse(comObj?["commentlist"] as? [[String: Any]])
         let total = comObj?["commenttotal"] as? Int ?? latest.count
-        return SongCommentsPage(hot: hot, latest: latest, total: total, more: false)
+        let more = !latest.isEmpty && (page + 1) * size < total
+        return SongCommentsPage(hot: hot, latest: latest, total: total, more: more)
     }
 
     // MARK: - Cookie Parsing & Helpers

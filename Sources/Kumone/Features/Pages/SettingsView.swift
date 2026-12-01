@@ -72,6 +72,7 @@ struct SettingsView: View {
     @EnvironmentObject private var settings: SettingsManager
     @EnvironmentObject private var account: AccountStore
     @ObservedObject private var qqAuth = QQMusicAuth.shared
+    @ObservedObject private var extraAuth = ExtraPlatformAuthStore.shared
     @Environment(\.openDestination) private var openDestination
     #if os(macOS)
     @AppStorage(SettingsManager.Keys.menuBarPlayer) private var showMenuBarPlayer = false
@@ -133,10 +134,17 @@ struct SettingsView: View {
     }
 
     private var orderedLibraryRows: [String] {
-        let isQQ = !account.hasAuthCookie && qqAuth.isLoggedIn
-        let all = isQQ
-            ? ["liked", "daily", "recents", "collections", "downloads", "rank"]
-            : ["liked", "daily", "recents", "collections", "downloads", "cloud", "rank"]
+        let all: [String]
+        switch account.activePlatform {
+        case .netease, .kugou:
+            all = ["liked", "daily", "recents", "collections", "downloads", "cloud", "rank"]
+        case .qq:
+            all = ["liked", "daily", "recents", "collections", "downloads", "rank"]
+        case .bodian:
+            all = ["liked", "daily", "recents", "collections", "downloads"]
+        case .qishui:
+            all = ["liked", "recents", "collections", "downloads"]
+        }
         return orderedKeys(all, stored: libraryOrder)
     }
 
@@ -439,7 +447,8 @@ struct SettingsView: View {
                 }
 
                 DisclosureGroup("推荐页板块") {
-                    if !account.hasAuthCookie && qqAuth.isLoggedIn {
+                    switch account.activePlatform {
+                    case .qq:
                         ForEach(HomeSupplement.shortcuts, id: \.self) { section in
                             homeSectionToggle(section.title, key: section.rawValue)
                         }
@@ -448,7 +457,25 @@ struct SettingsView: View {
                         homeSectionToggle("排行榜", key: HomeFeedSlot.charts.rawValue)
                         homeSectionToggle("新碟上架", key: HomeSupplement.newAlbums.rawValue)
                         homeSectionToggle("推荐歌手", key: HomeSupplement.topArtists.rawValue)
-                    } else {
+                    case .kugou:
+                        homeSectionToggle(HomeSupplement.daily.title, key: HomeSupplement.daily.rawValue)
+                        homeSectionToggle(HomeSupplement.privateFM.title, key: HomeSupplement.privateFM.rawValue)
+                        homeSectionToggle("酷狗推荐歌单", key: HomeFeedSlot.recommendedPlaylists.rawValue)
+                        homeSectionToggle("酷狗每日推荐", key: HomeFeedSlot.regionalHits.rawValue)
+                        homeSectionToggle("酷狗排行榜", key: HomeFeedSlot.charts.rawValue)
+                        homeSectionToggle("新碟上架", key: HomeSupplement.newAlbums.rawValue)
+                        homeSectionToggle("热门歌手", key: HomeSupplement.topArtists.rawValue)
+                    case .qishui:
+                        homeSectionToggle(HomeSupplement.privateFM.title, key: HomeSupplement.privateFM.rawValue)
+                        homeSectionToggle("汽水推荐歌单", key: HomeFeedSlot.recommendedPlaylists.rawValue)
+                        homeSectionToggle("汽水排行榜", key: HomeFeedSlot.charts.rawValue)
+                    case .bodian:
+                        homeSectionToggle(HomeSupplement.daily.title, key: HomeSupplement.daily.rawValue)
+                        homeSectionToggle(HomeSupplement.privateFM.title, key: HomeSupplement.privateFM.rawValue)
+                        homeSectionToggle("波点推荐歌单", key: HomeFeedSlot.recommendedPlaylists.rawValue)
+                        homeSectionToggle("潮趣日推", key: HomeFeedSlot.regionalHits.rawValue)
+                        homeSectionToggle("波波排行榜", key: HomeFeedSlot.charts.rawValue)
+                    case .netease:
                         ForEach(HomeSupplement.shortcuts, id: \.self) { section in
                             homeSectionToggle(section.title, key: section.rawValue)
                         }
@@ -555,7 +582,36 @@ struct SettingsView: View {
             SyncSettingsSection()
 
             Section("账号") {
-                if let profile = account.profile {
+                if extraAuth.isLoggedIn, let platform = extraAuth.activePlatform {
+                    HStack(spacing: 10) {
+                        accountRowAvatar(URL(string: extraAuth.avatarURL))
+                        Text(extraAuth.nickname.isEmpty ? "\(platform.displayName)用户" : extraAuth.nickname)
+                        Text("当前账号")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Text(platform.shortBadge)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    #if os(iOS)
+                    if !extraAuth.activeAccountID.isEmpty {
+                        let key = extraAuth.activeAccountID
+                        let bio = settings.customProfileBio(forKey: key)
+                        Button {
+                            profileBioDraft = bio
+                            editingProfileBioFor = key
+                        } label: {
+                            Text(bio.isEmpty ? "自定义个人简介" : bio)
+                                .font(.subheadline)
+                                .foregroundStyle(bio.isEmpty ? AnyShapeStyle(Theme.accent) : AnyShapeStyle(.secondary))
+                                .lineLimit(2)
+                                .multilineTextAlignment(.leading)
+                                .padding(.leading, 36)
+                        }
+                    }
+                    #endif
+                } else if let profile = account.profile {
                     HStack(spacing: 10) {
                         accountRowAvatar(profile.avatarUrl?.resizedImageURL(64))
                         Text(profile.nickname)
@@ -621,8 +677,8 @@ struct SettingsView: View {
 
             Section {
                 #if os(iOS)
-                let totalSavedCount = account.savedAccounts.count + qqAuth.savedAccounts.count
-                ForEach(account.savedAccounts.filter { $0.id != account.authenticatedAccountID }) { saved in
+                let totalSavedCount = account.savedAccounts.count + qqAuth.savedAccounts.count + extraAuth.savedAccounts.count
+                ForEach(account.savedAccounts.filter { !account.hasAuthCookie || $0.id != account.authenticatedAccountID }) { saved in
                     let key = "ne:\(saved.id)"
                     HStack {
                         Button {
@@ -694,17 +750,60 @@ struct SettingsView: View {
                         .disabled(switchingAccount != nil)
                     }
                 }
-                if totalSavedCount < 3 {
-                    Button("添加账号（\(totalSavedCount)/3）") { showAddAccount = true }
+                ForEach(extraAuth.savedAccounts.filter { !extraAuth.isLoggedIn || $0.id != extraAuth.activeAccountID }) { saved in
+                    let key = saved.id
+                    HStack {
+                        Button {
+                            switchingAccount = key
+                            Task {
+                                defer { switchingAccount = nil }
+                                do {
+                                    try await extraAuth.switchAccount(saved.id)
+                                    toasts.show("✓ 已切换至 \(saved.platform.displayName)")
+                                } catch {
+                                    toasts.show(String(localized: "切换失败，当前账号未更改：\(error.localizedDescription)"))
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 10) {
+                                accountRowAvatar(URL(string: saved.avatarURL))
+                                Text(saved.nickname.isEmpty ? "\(saved.platform.displayName)用户" : saved.nickname)
+                                Spacer()
+                                Text(saved.platform.shortBadge)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .buttonStyle(.borderless)
+                        .disabled(switchingAccount != nil)
+                        if switchingAccount == key { ProgressView() }
+                        Button(role: .destructive) {
+                            do { try extraAuth.removeSavedAccount(saved.id) }
+                            catch { toasts.show(error.localizedDescription) }
+                        } label: {
+                            Image(systemName: "minus.circle")
+                        }
+                        .buttonStyle(.borderless)
+                        .accessibilityLabel("移除此账号")
+                        .disabled(switchingAccount != nil)
+                    }
+                }
+                if totalSavedCount < AccountSlotPolicy.maxAccounts {
+                    Button("添加账号（\(totalSavedCount)/\(AccountSlotPolicy.maxAccounts)）") { showAddAccount = true }
                         .disabled(switchingAccount != nil)
                 } else {
-                    Button("重新登录已保存账号（3/3）") { showAddAccount = true }
+                    Button("重新登录已保存账号（\(AccountSlotPolicy.maxAccounts)/\(AccountSlotPolicy.maxAccounts)）") { showAddAccount = true }
                         .disabled(switchingAccount != nil)
                 }
                 #endif
-                if account.profile != nil || qqAuth.isLoggedIn {
+                if account.profile != nil || qqAuth.isLoggedIn || extraAuth.isLoggedIn {
                     Button("退出登录", role: .destructive) {
                         Task {
+                            if extraAuth.isLoggedIn {
+                                extraAuth.logout()
+                                ToastCenter.shared.show("已退出登录")
+                                return
+                            }
                             if qqAuth.isLoggedIn {
                                 qqAuth.logout()
                                 ToastCenter.shared.show("已退出登录")
@@ -750,6 +849,9 @@ struct SettingsView: View {
             Button("保存") {
                 if bioKey.hasPrefix("qq:") {
                     guard qqAuth.isLoggedIn, "qq:\(qqAuth.uin)" == bioKey else { return }
+                    settings.setCustomProfileBio(profileBioDraft, forKey: bioKey)
+                } else if bioKey.hasPrefix("kg:") || bioKey.hasPrefix("qs:") || bioKey.hasPrefix("bd:") {
+                    guard extraAuth.isLoggedIn, extraAuth.activeAccountID == bioKey else { return }
                     settings.setCustomProfileBio(profileBioDraft, forKey: bioKey)
                 } else if let userID = Int(bioKey), account.authenticatedAccountID == userID {
                     settings.setCustomProfileBio(profileBioDraft, forKey: bioKey)

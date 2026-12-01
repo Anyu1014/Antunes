@@ -388,6 +388,7 @@ final class PlayerService: ObservableObject {
               context: PlayContext? = nil) {
         beginPlaybackIntent()
         guard !tracks.isEmpty else { return }
+        tracks.forEach { ExtraPlatformRouter.shared.restore($0) }
         if let context { recordRecent(context) }
         isFMMode = false
         fmRequestID = nil
@@ -843,6 +844,7 @@ final class PlayerService: ObservableObject {
 
     private func startPlaying(_ track: Track,
                               localLease: OfflinePlaybackLease? = nil, resumeAt: TimeInterval = 0) {
+        ExtraPlatformRouter.shared.restore(track)
         // 后台切歌时先申请短暂后台执行租约，防止停止上一首音频引擎到新歌网络取链起播之间的空窗被系统挂起。
         beginBackgroundTransitionTask()
         engine.pause()
@@ -1003,7 +1005,14 @@ final class PlayerService: ObservableObject {
 
         // 无损 / Hi-Res / 母带：换帧精确边下边播引擎（见 FLACFilePlayer）。
         if resolvedIsFLAC {
-            let platform = QQMusicAuth.shared.trackMeta(for: track.id) != nil ? "qq" : "ne"
+            let platform: String
+            if QQMusicAuth.shared.trackMeta(for: track.id) != nil {
+                platform = "qq"
+            } else if let extra = ExtraPlatformAuthStore.shared.activePlatform {
+                platform = extra.scopePrefix
+            } else {
+                platform = "ne"
+            }
             let qualityKey = resolvedServedQuality ?? settingsQuality
             installFLACSource(url, for: track, platform: platform, quality: qualityKey,
                               generation: generation, durationMS: data?.time, resumeAt: resumeAt)
@@ -1502,23 +1511,65 @@ final class PlayerService: ObservableObject {
         }
     }
 
-    private func loadLyrics(for track: Track, generation: Int) async {
+    func selectLyricsSource(_ source: LyricsSourcePreference, for track: Track) {
+        FallbackLyricsService.setSource(source, for: track.id)
+        guard currentTrack?.id == track.id else {
+            ToastCenter.shared.show("已设为：\(source.title)")
+            return
+        }
+        let gen = resolveGeneration
+        Task { [weak self] in
+            guard let self else { return }
+            let loaded = await self.loadLyrics(for: track, generation: gen, forceReload: true)
+            guard self.resolveGeneration == gen, self.currentTrack?.id == track.id else { return }
+            if loaded {
+                ToastCenter.shared.show("歌词来源已切换为：\(source.title)")
+            } else {
+                ToastCenter.shared.show("\(source.title) 未找到该歌曲歌词")
+            }
+        }
+    }
+
+    @discardableResult
+    private func loadLyrics(for track: Track, generation: Int, forceReload: Bool = false) async -> Bool {
         let scope = offlineAccountScope
-        if let scope, let saved = await OfflineMetadataStore.shared.lyrics(trackID: track.id, scope: scope) {
-            guard generation == resolveGeneration else { return }
+        let manualSource = FallbackLyricsService.source(for: track.id)
+        if !forceReload && manualSource == .auto, let scope,
+           let saved = await OfflineMetadataStore.shared.lyrics(trackID: track.id, scope: scope),
+           FallbackLyricsService.hasUsableLyrics(saved) {
+            guard generation == resolveGeneration else { return false }
             lyrics = LyricsParser.parse(saved)
             updateLyricsCursor(at: progress)
         }
-        guard !usesOfflineQueue else { return }
-        let response: LyricResponse?
-        if let qqMeta = QQMusicAuth.shared.trackMeta(for: track.id) {
-            response = await QQMusicAuth.shared.fetchLyrics(songmid: qqMeta.mid)
-        } else if QQMusicAuth.shared.isActivePlatform {
-            response = nil
+        guard !usesOfflineQueue else { return lyrics != nil }
+        var response: LyricResponse?
+        if manualSource != .auto {
+            response = await FallbackLyricsService.resolve(for: track, source: manualSource)
         } else {
-            response = try? await MusicAPI.lyric(id: track.id)
+            if let qqMeta = QQMusicAuth.shared.trackMeta(for: track.id) {
+                response = await QQMusicAuth.shared.fetchLyrics(songmid: qqMeta.mid)
+            } else if QQMusicAuth.shared.isActivePlatform {
+                response = nil
+            } else {
+                response = try? await MusicAPI.lyric(id: track.id)
+            }
+            // 五平台统一自动配对规则：标记为没有歌词（暂无歌词）时，在五个可选歌词来源中分别配对；
+            // 找到歌词则自动将当前单曲的歌词来源改为命中的来源并记忆；五个来源均没有则保持默认（auto）不动。
+            if !FallbackLyricsService.hasUsableLyrics(response) {
+                if let matched = await FallbackLyricsService.resolveWithSource(for: track) {
+                    response = matched.response
+                    FallbackLyricsService.setSource(matched.source, for: track.id)
+                }
+            }
         }
-        guard generation == resolveGeneration, let response else { return }
+        guard generation == resolveGeneration else { return false }
+        guard let response, FallbackLyricsService.hasUsableLyrics(response) else {
+            if forceReload {
+                lyrics = nil
+                updateLyricsCursor(at: progress)
+            }
+            return false
+        }
         lyrics = LyricsParser.parse(response)
         updateLyricsCursor(at: progress)
         saveLastLyricsSnapshot(trackID: track.id, scope: scope, response: response)
@@ -1526,6 +1577,7 @@ final class PlayerService: ObservableObject {
         if let scope {
             await OfflineMetadataStore.shared.keepPlaybackData(track: track, lyrics: response, scope: scope)
         }
+        return true
     }
 
     // MARK: - Offline playback

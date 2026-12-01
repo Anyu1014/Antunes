@@ -46,7 +46,7 @@ final class SongCommentsContent: ObservableObject {
         do {
             let page: SongCommentsPage
             if QQMusicAuth.shared.isActivePlatform || QQMusicAuth.shared.trackMeta(for: songID) != nil {
-                page = await QQMusicAuth.shared.fetchComments(songID: songID)
+                page = await QQMusicAuth.shared.fetchComments(songID: songID, pagenum: 0, pagesize: pageSize)
             } else {
                 page = try await MusicAPI.songComments(songID: songID, limit: pageSize, offset: 0, using: client)
             }
@@ -72,8 +72,13 @@ final class SongCommentsContent: ObservableObject {
         loadMoreError = nil
         defer { isLoadingMore = false }
         do {
-            let page = try await MusicAPI.songComments(songID: songID, limit: pageSize, offset: nextOffset,
+            let page: SongCommentsPage
+            if QQMusicAuth.shared.isActivePlatform || QQMusicAuth.shared.trackMeta(for: songID) != nil {
+                page = await QQMusicAuth.shared.fetchComments(songID: songID, pagenum: nextOffset / pageSize, pagesize: pageSize)
+            } else {
+                page = try await MusicAPI.songComments(songID: songID, limit: pageSize, offset: nextOffset,
                                                        using: client)
+            }
             let fresh = page.latest.filter { latestIDs.insert($0.id).inserted }
             latest.append(contentsOf: fresh)
             if page.total > 0 { total = page.total }

@@ -1093,6 +1093,13 @@ body.chrome-hidden #chrome{display:none}
 .qq-web-login .qq-web-sync-btn{margin:10px 0 0;flex-shrink:0}
 :root[data-platform=qq]{--accent:#27C072;--accent-deep:#1FA862;--accent-light:#34D382}
 :root[data-platform=qq][data-theme=dark]{--accent:#1FA862;--accent-deep:#17884E;--accent-light:#27C072}
+:root[data-platform=kugou]{--accent:#0099FF;--accent-deep:#0070D9;--accent-light:#33B5FF}
+:root[data-platform=kugou][data-theme=dark]{--accent:#1AA3FF;--accent-deep:#0066CC;--accent-light:#4DBBFF}
+:root[data-platform=qishui]{--accent:#00C7AB;--accent-deep:#009985;--accent-light:#2AE0C4}
+:root[data-platform=qishui][data-theme=dark]{--accent:#00B89E;--accent-deep:#008573;--accent-light:#26D4BA}
+:root[data-platform=bodian]{--accent:#8B5CF6;--accent-deep:#6D3AD9;--accent-light:#A78BFA}
+:root[data-platform=bodian][data-theme=dark]{--accent:#966BF8;--accent-deep:#6D3AD9;--accent-light:#B49BFC}
+:root[data-platform=kugou] svg[data-icon=heartFill],:root[data-platform=qishui] svg[data-icon=heartFill],:root[data-platform=bodian] svg[data-icon=heartFill]{color:#ff4d6d!important}
 :root[data-platform=qq] .feature:first-child{background:linear-gradient(120deg,var(--accent-light),var(--accent-deep))}
 :root[data-platform=qq] .playlist-play{background:linear-gradient(100deg,var(--accent-light),var(--accent-deep));box-shadow:0 5px 14px rgba(39,192,114,.25)}
 :root[data-platform=qq] .playlist-picker-create button{background:var(--accent)}

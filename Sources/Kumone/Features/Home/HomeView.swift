@@ -464,7 +464,7 @@ struct HomeView: View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: gap) {
                 Color.clear.frame(width: max(0, Theme.Layout.contentInset - 16), height: 1)
-                if showsHomeSection(HomeSupplement.daily.rawValue) {
+                if account.activePlatform != .qishui, showsHomeSection(HomeSupplement.daily.rawValue) {
                     NavigationLink(value: Destination.daily) {
                         FeatureCard(
                             title: "每日推荐",
@@ -494,7 +494,7 @@ struct HomeView: View {
                     .buttonStyle(.interactiveCard)
                 }
 
-                if showsHomeSection(HomeSupplement.heartbeat.rawValue) {
+                if (account.activePlatform == .netease || account.activePlatform == .qq), showsHomeSection(HomeSupplement.heartbeat.rawValue) {
                     Button {
                         startHeartbeatMode()
                     } label: {

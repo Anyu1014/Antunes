@@ -146,6 +146,11 @@ private struct CommentsSheetInteraction: ViewModifier {
 /// then the latest a page at a time. Shared by the comments sheet and the
 /// iPhone now-playing page.
 struct SongCommentsList: View {
+    private enum CommentTab: Hashable {
+        case hot
+        case latest
+    }
+
     let track: Track
     @ObservedObject var content: SongCommentsContent
     /// Presents the share sheet for a comment. Without one the list presents
@@ -154,13 +159,25 @@ struct SongCommentsList: View {
     var onShare: ((SongComment) -> Void)? = nil
     @EnvironmentObject private var account: AccountStore
     @State private var sharedComment: SongComment?
+    @State private var selectedTab: CommentTab = .hot
 
     private var canLike: Bool { account.authenticatedAccountID != nil }
+    private var showsTabs: Bool { !content.latest.isEmpty }
 
     var body: some View {
         phaseContent
             .sheet(item: $sharedComment) { comment in
                 CommentShareSheet(track: track, comment: comment)
+            }
+            .onChange(of: content.phase) { phase in
+                if phase == .loaded, content.hot.isEmpty, !content.latest.isEmpty {
+                    selectedTab = .latest
+                }
+            }
+            .onAppear {
+                if content.phase == .loaded, content.hot.isEmpty, !content.latest.isEmpty {
+                    selectedTab = .latest
+                }
             }
     }
 
@@ -185,29 +202,51 @@ struct SongCommentsList: View {
     }
 
     private var commentList: some View {
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: 0) {
-                if !content.hot.isEmpty {
-                    sectionTitle("热门评论")
-                    ForEach(content.hot) { comment in
-                        row(comment)
-                    }
+        VStack(spacing: 0) {
+            if showsTabs {
+                Picker("评论排序", selection: $selectedTab) {
+                    Text("热门评论").tag(CommentTab.hot)
+                    Text("最新评论").tag(CommentTab.latest)
                 }
-                if !content.latest.isEmpty {
-                    sectionTitle("最新评论")
-                    ForEach(content.latest) { comment in
-                        row(comment)
-                            .onAppear {
-                                if comment.id == content.latest.last?.id {
-                                    Task { await content.loadMore() }
-                                }
-                            }
-                    }
-                }
-                footer
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .padding(.horizontal, 16)
+                .padding(.top, 10)
+                .padding(.bottom, 6)
             }
-            .padding(.horizontal, 16)
-            .padding(.bottom, 12)
+
+            if showsTabs, selectedTab == .hot, content.hot.isEmpty {
+                EmptyStateView(icon: "text.bubble", title: "暂无热门评论")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 0) {
+                        if !showsTabs {
+                            sectionTitle("热门评论")
+                            ForEach(content.hot) { comment in
+                                row(comment)
+                            }
+                        } else if selectedTab == .hot {
+                            ForEach(content.hot) { comment in
+                                row(comment)
+                            }
+                        } else {
+                            ForEach(content.latest) { comment in
+                                row(comment)
+                                    .onAppear {
+                                        if comment.id == content.latest.last?.id {
+                                            Task { await content.loadMore() }
+                                        }
+                                    }
+                            }
+                            footer
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 12)
+                }
+                .id(selectedTab)
+            }
         }
     }
 

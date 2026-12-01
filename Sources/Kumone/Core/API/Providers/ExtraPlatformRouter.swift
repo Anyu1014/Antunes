@@ -1,0 +1,1027 @@
+import Foundation
+
+/// 酷狗音乐 / 汽水音乐 / 波点音乐 的统一数据与播放路由层。
+/// 将 Coda 的 `KugouMusicAPI` / `QishuiMusicAPI` / `BodianMusicAPI` 输出转换为 Antunes 原生 `MusicAPI` 模型，
+/// 使所有页面（首页、精选、漫游、搜索、我的、歌单/专辑/歌手详情、播放器、离线下载、评论）无缝复用原生 UI。
+@MainActor
+final class ExtraPlatformRouter {
+    static let shared = ExtraPlatformRouter()
+
+    private struct Catalog: Codable {
+        var songs: [Int: ProviderSong] = [:]
+        var playlists: [Int: ProviderPlaylist] = [:]
+        var albums: [Int: ProviderAlbum] = [:]
+        var artists: [Int: ProviderArtist] = [:]
+        var kugouCharts: [Int: Int] = [:]
+        var bodianCharts: [Int: String] = [:]
+        var qishuiCharts: [Int: Int] = [:]
+    }
+
+    private let storeURL: URL
+    private var catalog = Catalog()
+    private var loaded = false
+    private var saveTask: Task<Void, Never>?
+
+    var activePlatform: MusicPlatform? {
+        ExtraPlatformAuthStore.shared.activePlatform
+    }
+
+    private init() {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        let dir = base.appendingPathComponent("Antunes", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        storeURL = dir.appendingPathComponent("extra-platform-catalog.json")
+    }
+
+    private func ensureLoaded() {
+        guard !loaded else { return }
+        loaded = true
+        if let data = try? Data(contentsOf: storeURL),
+           let decoded = try? JSONDecoder().decode(Catalog.self, from: data) {
+            catalog = decoded
+        }
+    }
+
+    private func scheduleSave() {
+        saveTask?.cancel()
+        let snapshot = catalog
+        let url = storeURL
+        saveTask = Task.detached(priority: .utility) {
+            try? await Task.sleep(for: .milliseconds(500))
+            guard !Task.isCancelled, let data = try? JSONEncoder().encode(snapshot) else { return }
+            try? data.write(to: url, options: .atomic)
+        }
+    }
+
+    func restore(_ track: Track) {
+        guard let song = track.platformSong else { return }
+        ensureLoaded()
+        catalog.songs[track.id] = song
+    }
+
+    func song(_ id: Int) throws -> ProviderSong {
+        ensureLoaded()
+        guard let item = catalog.songs[id] else { throw MusicProviderError.missingTrack }
+        return item
+    }
+
+    func register(_ song: ProviderSong) -> Track {
+        ensureLoaded()
+        let provider: MusicPlatform = MusicPlatform(rawValue: song.source.rawValue) ?? (activePlatform ?? .kugou)
+        let id: Int
+        if song.id > 0 {
+            id = song.id
+        } else {
+            id = PlatformMusicAPI.identifier(provider: provider, kind: "song", value: song.identityKey)
+        }
+        catalog.songs[id] = song
+
+        let artists: [ArtistRef]
+        if let refs = song.qishui?.artists, !refs.isEmpty {
+            artists = refs.map { ref in
+                let aid = PlatformMusicAPI.identifier(provider: .qishui, kind: "artist", value: ref.id)
+                catalog.artists[aid] = ref
+                return ArtistRef(id: aid, name: ref.name)
+            }
+        } else if let refs = song.bodian?.artists, !refs.isEmpty {
+            artists = refs.map { ref in
+                let aid = PlatformMusicAPI.identifier(provider: .bodian, kind: "artist", value: ref.id.isEmpty ? ref.name : ref.id)
+                catalog.artists[aid] = ref
+                return ArtistRef(id: aid, name: ref.name)
+            }
+        } else {
+            let names = song.artists.split(separator: "/").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+            artists = (names.isEmpty ? [song.artists] : names).map { name in
+                let aid = PlatformMusicAPI.identifier(provider: provider, kind: "artist", value: name)
+                if catalog.artists[aid] == nil {
+                    catalog.artists[aid] = ProviderArtist(id: name, name: name, coverURL: nil, source: song.source)
+                }
+                return ArtistRef(id: aid, name: name)
+            }
+        }
+
+        let albumID: Int
+        if let qAlbumID = song.qishui?.albumID, !qAlbumID.isEmpty {
+            albumID = PlatformMusicAPI.identifier(provider: .qishui, kind: "album", value: qAlbumID)
+            if catalog.albums[albumID] == nil {
+                catalog.albums[albumID] = ProviderAlbum(id: qAlbumID, name: song.album, artistName: song.artists, coverURL: song.coverURL, source: .qishui)
+            }
+        } else if let bAlbumID = song.bodian?.albumID, !bAlbumID.isEmpty {
+            albumID = PlatformMusicAPI.identifier(provider: .bodian, kind: "album", value: bAlbumID)
+            if catalog.albums[albumID] == nil {
+                catalog.albums[albumID] = ProviderAlbum(id: bAlbumID, name: song.album, artistName: song.artists, coverURL: song.coverURL, source: .bodian)
+            }
+        } else if let kgAlbumID = song.kugouAlbumId, !kgAlbumID.isEmpty {
+            albumID = PlatformMusicAPI.identifier(provider: .kugou, kind: "album", value: kgAlbumID)
+            if catalog.albums[albumID] == nil {
+                catalog.albums[albumID] = ProviderAlbum(id: kgAlbumID, name: song.album, artistName: song.artists, coverURL: song.coverURL, source: .kugou)
+            }
+        } else {
+            albumID = 0
+        }
+
+        scheduleSave()
+        return Track(
+            id: id,
+            song: song,
+            artists: artists,
+            album: AlbumRef(id: albumID, name: song.album, picUrl: song.coverURL?.absoluteString)
+        )
+    }
+
+    func tracks(_ songs: [ProviderSong]) -> [Track] {
+        songs.map(register)
+    }
+
+    private func playlistNumericID(_ item: ProviderPlaylist) -> Int {
+        let provider: MusicPlatform = MusicPlatform(rawValue: item.source.rawValue) ?? (activePlatform ?? .kugou)
+        if let qid = item.qishui?.playlistID, !qid.isEmpty {
+            return PlatformMusicAPI.identifier(provider: .qishui, kind: "playlist", value: qid)
+        }
+        if let bid = item.bodian?.playlistID, !bid.isEmpty {
+            return PlatformMusicAPI.identifier(provider: .bodian, kind: "playlist", value: bid)
+        }
+        let kgKey = item.kugouGlobalCollectionID ?? item.kugouCreateListID ?? String(item.id)
+        return item.id > 0 ? item.id : PlatformMusicAPI.identifier(provider: provider, kind: "playlist", value: kgKey)
+    }
+
+    private func registerPlaylist(_ item: ProviderPlaylist, owned: Bool? = nil, liked: Bool = false) throws -> PlaylistSummary {
+        ensureLoaded()
+        let pid = playlistNumericID(item)
+        catalog.playlists[pid] = item
+        scheduleSave()
+
+        let isOwned = owned ?? (item.isOwned == true)
+        let ownerUID = isOwned || liked ? (AccountStore.shared.profile?.userId ?? 0) : 0
+        let json: [String: Any] = [
+            "id": pid,
+            "name": liked ? "我喜欢的音乐" : item.name,
+            "coverImgUrl": item.coverURL?.absoluteString ?? "",
+            "picUrl": item.coverURL?.absoluteString ?? "",
+            "trackCount": item.trackCount,
+            "playCount": 0,
+            "subscribed": !isOwned && !liked,
+            "specialType": liked ? 5 : item.specialType,
+            "creator": [
+                "userId": ownerUID,
+                "nickname": item.creatorName.isEmpty ? (activePlatform?.displayName ?? "") : item.creatorName,
+            ],
+            "description": item.kugouIntro ?? "",
+        ]
+        return try PlatformMusicAPI.decode(PlaylistSummary.self, json)
+    }
+
+    private func albumJSON(_ item: ProviderAlbum) -> [String: Any] {
+        ensureLoaded()
+        let provider: MusicPlatform = MusicPlatform(rawValue: item.source.rawValue) ?? (activePlatform ?? .kugou)
+        let aid = PlatformMusicAPI.identifier(provider: provider, kind: "album", value: item.id)
+        catalog.albums[aid] = item
+        scheduleSave()
+        return [
+            "id": aid,
+            "name": item.name,
+            "picUrl": item.coverURL?.absoluteString ?? "",
+            "size": item.trackCount ?? 0,
+            "artist": ["id": 0, "name": item.artistName],
+        ]
+    }
+
+    private func registerAlbum(_ item: ProviderAlbum) throws -> AlbumSummary {
+        try PlatformMusicAPI.decode(AlbumSummary.self, albumJSON(item))
+    }
+
+    private func artistJSON(_ item: ProviderArtist) -> [String: Any] {
+        ensureLoaded()
+        let provider: MusicPlatform = MusicPlatform(rawValue: item.source.rawValue) ?? (activePlatform ?? .kugou)
+        let aid = PlatformMusicAPI.identifier(provider: provider, kind: "artist", value: item.id.isEmpty ? item.name : item.id)
+        catalog.artists[aid] = item
+        scheduleSave()
+        return [
+            "id": aid,
+            "name": item.name,
+            "picUrl": item.coverURL?.absoluteString ?? "",
+            "img1v1Url": item.coverURL?.absoluteString ?? "",
+        ]
+    }
+
+    private func registerArtist(_ item: ProviderArtist) throws -> ArtistSummary {
+        try PlatformMusicAPI.decode(ArtistSummary.self, artistJSON(item))
+    }
+
+    // MARK: - User Library & Favorites
+
+    func userPlaylists() async throws -> [PlaylistSummary] {
+        guard let provider = activePlatform else { throw MusicProviderError.unsupported }
+        let ticket = MusicProviderContext.shared.ticket
+        var result: [PlaylistSummary] = []
+
+        switch provider {
+        case .kugou:
+            let lists = try await KugouMusicAPI.shared.userPlaylists()
+            try MusicProviderContext.shared.check(ticket)
+            let uid = KugouMusicAuth.shared.userId
+            for item in lists {
+                let isLiked = item.name == "我喜欢" || item.specialType == 5
+                let isOwned = isLiked || item.isOwned == true || (item.ownerID != nil && item.ownerID == uid) || item.isSubscribed != true
+                result.append(try registerPlaylist(item, owned: isOwned, liked: isLiked))
+            }
+        case .qishui:
+            async let createdTask = QishuiMusicAPI.shared.userPlaylists()
+            async let collectedTask = try? QishuiMusicAPI.shared.collectionItems(.playlist)
+            let lists = try await createdTask
+            let collectedRaw = await collectedTask ?? []
+            try MusicProviderContext.shared.check(ticket)
+            var seenQishui = Set<String>()
+            for item in lists {
+                if let pid = item.qishui?.playlistID { seenQishui.insert(pid) }
+                let isLiked = item.qishui?.type == 1 || item.name == "我喜欢的音乐"
+                let isOwned = isLiked || item.isSubscribed != true
+                result.append(try registerPlaylist(item, owned: isOwned, liked: isLiked))
+            }
+            for raw in collectedRaw {
+                guard let item = QishuiMusicAPI.playlist(raw),
+                      let pid = item.qishui?.playlistID,
+                      seenQishui.insert(pid).inserted else { continue }
+                result.append(try registerPlaylist(item, owned: false, liked: false))
+            }
+        case .bodian:
+            let lists = try await BodianMusicAPI.shared.userPlaylists()
+            try MusicProviderContext.shared.check(ticket)
+            for item in lists {
+                let isLiked = item.name == "我喜欢" || item.specialType == 5
+                let isOwned = isLiked || item.isOwned == true || item.isSubscribed != true
+                result.append(try registerPlaylist(item, owned: isOwned, liked: isLiked))
+            }
+        case .netease, .qq:
+            throw MusicProviderError.unsupported
+        }
+        return result
+    }
+
+    func favorites() async throws -> [Track] {
+        guard let provider = activePlatform else { throw MusicProviderError.unsupported }
+        let ticket = MusicProviderContext.shared.ticket
+        let songs: [ProviderSong]
+        switch provider {
+        case .kugou:
+            let lists = try await KugouMusicAPI.shared.userPlaylists()
+            guard let liked = lists.first(where: { $0.name == "我喜欢" || $0.specialType == 5 }) else { return [] }
+            songs = try await KugouMusicAPI.shared.playlistSongs(playlist: liked)
+        case .qishui:
+            let lists = try await QishuiMusicAPI.shared.userPlaylists()
+            guard let liked = lists.first(where: { $0.qishui?.type == 1 || $0.name == "我喜欢的音乐" }),
+                  let ref = liked.qishui else { return [] }
+            songs = try await QishuiMusicAPI.shared.playlistSongs(ref)
+        case .bodian:
+            guard let liked = try await BodianMusicAPI.shared.favoritesPlaylist(),
+                  let ref = liked.bodian else { return [] }
+            songs = try await BodianMusicAPI.shared.playlistDetail(ref).songs
+        case .netease, .qq:
+            return []
+        }
+        try MusicProviderContext.shared.check(ticket)
+        return tracks(songs)
+    }
+
+    func likedTrackIDs() async throws -> Set<Int> {
+        Set(try await favorites().map(\.id))
+    }
+
+    func like(id: Int, liked: Bool) async throws {
+        try await likeTrack(id: id, like: liked)
+    }
+
+    func likedAlbums() async throws -> [AlbumSummary] {
+        guard let provider = activePlatform else { return [] }
+        let ticket = MusicProviderContext.shared.ticket
+        switch provider {
+        case .bodian:
+            let items = try await BodianMusicAPI.shared.collectedAlbums()
+            try MusicProviderContext.shared.check(ticket)
+            return try items.map(registerAlbum)
+        case .qishui:
+            let raw = try await QishuiMusicAPI.shared.collectionItems(.album)
+            try MusicProviderContext.shared.check(ticket)
+            let items = raw.compactMap { QishuiMusicAPI.albumMetadata($0) }
+            return try items.map(registerAlbum)
+        default:
+            return []
+        }
+    }
+
+    func likedArtists() async throws -> [ArtistSummary] {
+        guard let provider = activePlatform else { return [] }
+        let ticket = MusicProviderContext.shared.ticket
+        switch provider {
+        case .bodian:
+            let items = try await BodianMusicAPI.shared.followedArtists()
+            try MusicProviderContext.shared.check(ticket)
+            return try items.map(registerArtist)
+        case .qishui:
+            let raw = try await QishuiMusicAPI.shared.collectionItems(.artist)
+            try MusicProviderContext.shared.check(ticket)
+            let items = raw.compactMap { QishuiMusicAPI.artistMetadata($0) }
+            return try items.map(registerArtist)
+        default:
+            return []
+        }
+    }
+
+    func topLists() async throws -> [ToplistItem] {
+        try await toplists()
+    }
+
+    func likeTrack(id: Int, like: Bool) async throws {
+        guard let provider = activePlatform else { throw MusicProviderError.unsupported }
+        let item = try song(id)
+        switch provider {
+        case .kugou:
+            let lists = try await KugouMusicAPI.shared.userPlaylists()
+            guard let liked = lists.first(where: { $0.name == "我喜欢" || $0.specialType == 5 }) else { return }
+            let listID = Int(liked.kugouCreateListID ?? "") ?? liked.id
+            if like {
+                try await KugouMusicAPI.shared.addSongs(listID: listID, songs: [item])
+            } else {
+                try await KugouMusicAPI.shared.deleteSongs(listID: listID, songs: [item])
+            }
+        case .qishui:
+            guard let trackID = item.qishui?.trackID else { throw MusicProviderError.missingTrack }
+            try await QishuiMusicAPI.shared.setLiked(trackID: trackID, liked: like)
+        case .bodian:
+            guard let musicID = item.bodian?.musicID else { throw MusicProviderError.missingTrack }
+            try await BodianMusicAPI.shared.setLiked(musicID: musicID, liked: like)
+        case .netease, .qq:
+            throw MusicProviderError.unsupported
+        }
+    }
+
+    // MARK: - Discovery & Recommendations
+
+    func recommendedPlaylists(limit: Int = 30) async throws -> [PlaylistSummary] {
+        guard let provider = activePlatform else { throw MusicProviderError.unsupported }
+        let ticket = MusicProviderContext.shared.ticket
+        let lists: [ProviderPlaylist]
+        switch provider {
+        case .kugou:
+            lists = try await KugouMusicAPI.shared.recommendPlaylists(limit: limit)
+        case .qishui:
+            lists = try await QishuiMusicAPI.shared.discoveryPlaylists(excluding: []).items
+        case .bodian:
+            lists = try await BodianMusicAPI.shared.homePlaylists()
+        case .netease, .qq:
+            throw MusicProviderError.unsupported
+        }
+        try MusicProviderContext.shared.check(ticket)
+        return try lists.prefix(limit).map { try registerPlaylist($0) }
+    }
+
+    func toplists() async throws -> [ToplistItem] {
+        guard let provider = activePlatform else { throw MusicProviderError.unsupported }
+        let ticket = MusicProviderContext.shared.ticket
+        ensureLoaded()
+
+        switch provider {
+        case .kugou:
+            let lists = try await KugouMusicAPI.shared.topLists(limit: 30)
+            try MusicProviderContext.shared.check(ticket)
+            return try lists.map { item in
+                let pid = PlatformMusicAPI.identifier(provider: .kugou, kind: "rank", value: String(item.id))
+                catalog.kugouCharts[pid] = item.id
+                let pl = ProviderPlaylist(id: pid, name: item.name, coverURL: item.coverURL, trackCount: 0, source: .kugou)
+                catalog.playlists[pid] = pl
+                scheduleSave()
+                return try PlatformMusicAPI.decode(ToplistItem.self, [
+                    "id": pid,
+                    "name": item.name,
+                    "coverImgUrl": item.coverURL?.absoluteString ?? "",
+                    "updateFrequency": item.updateFrequency,
+                    "trackCount": 0,
+                ])
+            }
+        case .qishui:
+            let lists = try await QishuiMusicAPI.shared.charts()
+            try MusicProviderContext.shared.check(ticket)
+            return try lists.map { item in
+                let summary = try registerPlaylist(item)
+                if let chartID = Int(item.qishui?.playlistID ?? "") {
+                    catalog.qishuiCharts[summary.id] = chartID
+                }
+                return try PlatformMusicAPI.decode(ToplistItem.self, [
+                    "id": summary.id,
+                    "name": summary.name,
+                    "coverImgUrl": summary.coverURL ?? "",
+                    "updateFrequency": "",
+                    "trackCount": summary.trackCount,
+                ])
+            }
+        case .bodian:
+            let lists = try await BodianMusicAPI.shared.charts()
+            try MusicProviderContext.shared.check(ticket)
+            return try lists.map { chart in
+                let pl = chart.playlist
+                let bid = pl.bodian?.playlistID ?? String(pl.id)
+                let pid = PlatformMusicAPI.identifier(provider: .bodian, kind: "rank", value: bid)
+                catalog.bodianCharts[pid] = bid
+                catalog.playlists[pid] = pl
+                scheduleSave()
+                return try PlatformMusicAPI.decode(ToplistItem.self, [
+                    "id": pid,
+                    "name": pl.name,
+                    "coverImgUrl": pl.coverURL?.absoluteString ?? "",
+                    "updateFrequency": "",
+                    "trackCount": pl.trackCount,
+                ])
+            }
+        case .netease, .qq:
+            throw MusicProviderError.unsupported
+        }
+    }
+
+    func recommendations(fm: Bool = false) async throws -> [Track] {
+        guard let provider = activePlatform else { throw MusicProviderError.unsupported }
+        let ticket = MusicProviderContext.shared.ticket
+        let songs: [ProviderSong]
+        switch provider {
+        case .kugou:
+            songs = fm ? try await KugouMusicAPI.shared.personalFM() : try await KugouMusicAPI.shared.everydayRecommend()
+        case .qishui:
+            if fm {
+                let state = QishuiMusicAPI.shared.feedState(.scene(.defaultRecommendation))
+                songs = try await QishuiMusicAPI.shared.feedPage(state).songs
+            } else {
+                songs = []
+            }
+        case .bodian:
+            songs = fm ? try await BodianMusicAPI.shared.personalFM() : try await BodianMusicAPI.shared.homeSongs()
+        case .netease, .qq:
+            throw MusicProviderError.unsupported
+        }
+        try MusicProviderContext.shared.check(ticket)
+        return tracks(songs)
+    }
+
+    func newAlbums(limit: Int = 30, offset: Int = 0) async throws -> [AlbumSummary] {
+        guard activePlatform == .kugou else { return [] }
+        return try await KugouMusicAPI.shared.newAlbums(limit: limit).map(registerAlbum)
+    }
+
+    func topArtists(limit: Int = 50) async throws -> [ArtistSummary] {
+        guard activePlatform == .kugou else { return [] }
+        return try await KugouMusicAPI.shared.hotSingers(limit: limit).map(registerArtist)
+    }
+
+    // MARK: - Detail Pages
+
+    func playlistDetail(id: Int) async throws -> MusicAPI.PlaylistDetailResponse {
+        ensureLoaded()
+        guard let provider = activePlatform else { throw MusicProviderError.unsupported }
+        let ticket = MusicProviderContext.shared.ticket
+        let item = catalog.playlists[id]
+        let songs: [ProviderSong]
+
+        switch provider {
+        case .kugou:
+            if let rankID = catalog.kugouCharts[id] {
+                songs = try await KugouMusicAPI.shared.rankSongs(rankID: rankID, limit: 100)
+            } else if let item {
+                songs = try await KugouMusicAPI.shared.playlistSongs(playlist: item)
+            } else {
+                throw MusicProviderError.missingTrack
+            }
+        case .qishui:
+            if let chartID = catalog.qishuiCharts[id] {
+                songs = try await QishuiMusicAPI.shared.chartEntries(id: chartID).map(\.song)
+            } else if let ref = item?.qishui {
+                songs = try await QishuiMusicAPI.shared.playlistSongs(ref)
+            } else {
+                throw MusicProviderError.missingTrack
+            }
+        case .bodian:
+            if let chartID = catalog.bodianCharts[id] {
+                songs = try await BodianMusicAPI.shared.chartSongs(chartID)
+            } else if let ref = item?.bodian {
+                songs = try await BodianMusicAPI.shared.playlistDetail(ref).songs
+            } else {
+                throw MusicProviderError.missingTrack
+            }
+        case .netease, .qq:
+            throw MusicProviderError.unsupported
+        }
+        try MusicProviderContext.shared.check(ticket)
+        let mapped = tracks(songs)
+        let trackJSONs: [[String: Any]] = mapped.compactMap { track in
+            guard let data = try? JSONEncoder().encode(track),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+            return obj
+        }
+        let name = item?.name ?? provider.displayName
+        let isLiked = name == "我喜欢" || name == "我喜欢的音乐" || item?.qishui?.type == 1
+        let isOwned = (item?.isOwned == true) || isLiked
+        let ownerUID = isOwned ? (AccountStore.shared.profile?.userId ?? 0) : 0
+        let playlistObj: [String: Any] = [
+            "id": id,
+            "name": isLiked ? "我喜欢的音乐" : name,
+            "coverImgUrl": item?.coverURL?.absoluteString ?? mapped.first?.album.picUrl ?? "",
+            "description": item?.kugouIntro ?? "",
+            "trackCount": mapped.count,
+            "playCount": 0,
+            "subscribed": !isOwned,
+            "specialType": isLiked ? 5 : 0,
+            "creator": [
+                "userId": ownerUID,
+                "nickname": (item?.creatorName.isEmpty == false ? item!.creatorName : provider.displayName),
+            ],
+            "tracks": trackJSONs,
+        ]
+        return try PlatformMusicAPI.decode(MusicAPI.PlaylistDetailResponse.self, ["playlist": playlistObj])
+    }
+
+    func album(id: Int) async throws -> AlbumDetailResponse {
+        ensureLoaded()
+        guard let provider = activePlatform, let item = catalog.albums[id] else { throw MusicProviderError.missingTrack }
+        let ticket = MusicProviderContext.shared.ticket
+        let songs: [ProviderSong]
+        switch provider {
+        case .kugou:
+            songs = try await KugouMusicAPI.shared.albumSongs(album: item)
+        case .qishui:
+            songs = try await QishuiMusicAPI.shared.albumDetail(item.id).2
+        case .bodian:
+            songs = try await BodianMusicAPI.shared.albumDetail(item.id).songs
+        case .netease, .qq:
+            throw MusicProviderError.unsupported
+        }
+        try MusicProviderContext.shared.check(ticket)
+        let mapped = tracks(songs)
+        let songJSONs: [[String: Any]] = mapped.compactMap { track in
+            guard let data = try? JSONEncoder().encode(track),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+            return obj
+        }
+        let albumObj: [String: Any] = [
+            "id": id,
+            "name": item.name,
+            "picUrl": item.coverURL?.absoluteString ?? mapped.first?.album.picUrl ?? "",
+            "description": "",
+            "size": mapped.count,
+            "artist": ["id": 0, "name": item.artistName],
+        ]
+        return try PlatformMusicAPI.decode(AlbumDetailResponse.self, ["album": albumObj, "songs": songJSONs])
+    }
+
+    func artist(id: Int) async throws -> MusicAPI.ArtistResponse {
+        ensureLoaded()
+        guard let provider = activePlatform, let item = catalog.artists[id] else { throw MusicProviderError.missingTrack }
+        let ticket = MusicProviderContext.shared.ticket
+        let songs: [ProviderSong]
+        switch provider {
+        case .kugou:
+            songs = try await KugouMusicAPI.shared.artistSongs(authorID: item.id, limit: 100)
+        case .qishui:
+            songs = try await QishuiMusicAPI.shared.artistDetail(item.id).1
+        case .bodian:
+            songs = try await BodianMusicAPI.shared.artistDetail(item.id).songs
+        case .netease, .qq:
+            throw MusicProviderError.unsupported
+        }
+        try MusicProviderContext.shared.check(ticket)
+        let mapped = tracks(songs)
+        let songJSONs: [[String: Any]] = mapped.compactMap { track in
+            guard let data = try? JSONEncoder().encode(track),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+            return obj
+        }
+        let artistObj: [String: Any] = [
+            "id": id,
+            "name": item.name,
+            "picUrl": item.coverURL?.absoluteString ?? mapped.first?.album.picUrl ?? "",
+            "img1v1Url": item.coverURL?.absoluteString ?? "",
+            "briefDesc": "",
+        ]
+        return try PlatformMusicAPI.decode(MusicAPI.ArtistResponse.self, ["artist": artistObj, "hotSongs": songJSONs])
+    }
+
+    func artistAlbums(id: Int, limit: Int = 30, offset: Int = 0) async throws -> MusicAPI.ArtistAlbumsResponse {
+        ensureLoaded()
+        guard let provider = activePlatform, let item = catalog.artists[id] else {
+            return try PlatformMusicAPI.decode(MusicAPI.ArtistAlbumsResponse.self, ["hotAlbums": [], "more": false])
+        }
+        let ticket = MusicProviderContext.shared.ticket
+        let albums: [ProviderAlbum]
+        switch provider {
+        case .kugou:
+            albums = try await KugouMusicAPI.shared.searchAlbums(keyword: item.name, limit: limit)
+        case .qishui:
+            let content = try await QishuiMusicAPI.shared.artistContent(item.id, kind: .albums, limit: limit, offset: offset)
+            albums = content.items.compactMap { QishuiMusicAPI.albumMetadata($0) }
+        case .bodian:
+            albums = try await BodianMusicAPI.shared.artistAlbums(item.id, limit: limit, offset: offset).albums
+        case .netease, .qq:
+            albums = []
+        }
+        try MusicProviderContext.shared.check(ticket)
+        return try PlatformMusicAPI.decode(MusicAPI.ArtistAlbumsResponse.self, [
+            "hotAlbums": albums.map(albumJSON),
+            "more": false,
+        ])
+    }
+
+    // MARK: - Search
+
+    func search(_ keyword: String, type: MusicAPI.SearchType, limit: Int, offset: Int) async throws -> MusicAPI.SearchResult {
+        guard let provider = activePlatform else { throw MusicProviderError.unsupported }
+        let ticket = MusicProviderContext.shared.ticket
+        let page = max(1, offset / max(1, limit) + 1)
+        var payload: [String: Any] = [:]
+
+        switch type {
+        case .songs:
+            let songs: [ProviderSong]
+            switch provider {
+            case .kugou: songs = try await KugouMusicAPI.shared.searchSongs(keyword: keyword, limit: limit)
+            case .qishui: songs = try await QishuiMusicAPI.shared.search(keyword: keyword, type: .songs, limit: limit, offset: offset).songs
+            case .bodian: songs = try await BodianMusicAPI.shared.searchSongs(keyword: keyword, limit: limit, offset: offset).songs
+            default: songs = []
+            }
+            try MusicProviderContext.shared.check(ticket)
+            let mapped = tracks(songs)
+            payload["songs"] = mapped.compactMap { try? JSONSerialization.jsonObject(with: JSONEncoder().encode($0)) }
+            payload["songCount"] = mapped.count
+        case .playlists:
+            let lists: [ProviderPlaylist]
+            switch provider {
+            case .kugou: lists = try await KugouMusicAPI.shared.searchPlaylists(keyword: keyword, page: page, limit: limit)
+            case .qishui: lists = try await QishuiMusicAPI.shared.search(keyword: keyword, type: .playlists, limit: limit, offset: offset).playlists
+            case .bodian: lists = try await BodianMusicAPI.shared.searchPlaylists(keyword: keyword, limit: limit, offset: offset).playlists
+            default: lists = []
+            }
+            try MusicProviderContext.shared.check(ticket)
+            let mapped = try lists.map { try registerPlaylist($0) }
+            payload["playlists"] = mapped.compactMap { try? JSONSerialization.jsonObject(with: JSONEncoder().encode($0)) }
+            payload["playlistCount"] = mapped.count
+        case .albums:
+            let albums: [ProviderAlbum]
+            switch provider {
+            case .kugou: albums = try await KugouMusicAPI.shared.searchAlbums(keyword: keyword, limit: limit)
+            case .qishui: albums = try await QishuiMusicAPI.shared.search(keyword: keyword, type: .albums, limit: limit, offset: offset).albums
+            case .bodian: albums = try await BodianMusicAPI.shared.searchAlbums(keyword: keyword, limit: limit, offset: offset).albums
+            default: albums = []
+            }
+            try MusicProviderContext.shared.check(ticket)
+            payload["albums"] = albums.map(albumJSON)
+            payload["albumCount"] = albums.count
+        case .artists:
+            let artists: [ProviderArtist]
+            switch provider {
+            case .kugou: artists = try await KugouMusicAPI.shared.searchArtists(keyword: keyword, limit: limit)
+            case .qishui: artists = try await QishuiMusicAPI.shared.search(keyword: keyword, type: .artists, limit: limit, offset: offset).artists
+            case .bodian: artists = try await BodianMusicAPI.shared.searchArtists(keyword: keyword, limit: limit, offset: offset).artists
+            default: artists = []
+            }
+            try MusicProviderContext.shared.check(ticket)
+            payload["artists"] = artists.map(artistJSON)
+            payload["artistCount"] = artists.count
+        }
+        return try PlatformMusicAPI.decode(MusicAPI.SearchResult.self, payload)
+    }
+
+    // MARK: - Playback & Lyrics & Comments
+
+    func songURLs(ids: [Int], level: String) async throws -> [SongURLData] {
+        guard let provider = activePlatform else { throw MusicProviderError.unsupported }
+        let ticket = MusicProviderContext.shared.ticket
+        let requestedQuality = AudioQuality(rawValue: level)
+        let providerQuality: ProviderAudioQuality = {
+            switch requestedQuality {
+            case .standard: return .standard
+            case .higher: return .higher
+            case .exhigh: return .exhigh
+            case .lossless: return .lossless
+            case .hires, .jyeffect, .sky, .jymaster: return .hires
+            case nil: return .exhigh
+            }
+        }()
+
+        var result: [SongURLData] = []
+        for id in ids {
+            let item = try song(id)
+            switch provider {
+            case .qishui:
+                guard let trackID = item.qishui?.trackID else { throw MusicProviderError.missingTrack }
+                let resource = try? await QishuiMusicAPI.shared.playback(trackID: trackID, quality: requestedQuality)
+                try MusicProviderContext.shared.check(ticket)
+                var obj: [String: Any] = [
+                    "id": id,
+                    "time": Int(item.duration * 1000),
+                    "code": resource == nil ? 404 : 200,
+                ]
+                obj["url"] = resource?.url
+                obj["type"] = resource?.format
+                obj["level"] = resource?.quality
+                result.append(try PlatformMusicAPI.decode(SongURLData.self, obj))
+            case .bodian:
+                guard let ref = item.bodian else { throw MusicProviderError.missingTrack }
+                let resource = try? await BodianMusicAPI.shared.playback(ref, quality: requestedQuality)
+                try MusicProviderContext.shared.check(ticket)
+                var obj: [String: Any] = [
+                    "id": id,
+                    "time": Int(item.duration * 1000),
+                    "code": resource == nil ? 404 : 200,
+                ]
+                obj["url"] = resource?.url
+                obj["type"] = resource?.format
+                obj["level"] = resource?.quality.rawValue
+                result.append(try PlatformMusicAPI.decode(SongURLData.self, obj))
+            case .kugou:
+                let url: String?
+                var actualLevel: String?
+                var refusal: Error?
+                if item.kugouCloud != nil {
+                    url = try await KugouMusicAPI.shared.userCloudURL(song: item)
+                } else {
+                    let resolved = try await KugouMusicAPI.shared.playback(song: item, quality: providerQuality)
+                    url = resolved.result?.url
+                    actualLevel = resolved.result?.quality?.rawValue
+                    refusal = resolved.refusal
+                }
+                try MusicProviderContext.shared.check(ticket)
+                if url == nil, ids.count == 1, let refusal { throw refusal }
+                var obj: [String: Any] = [
+                    "id": id,
+                    "time": Int(item.duration * 1000),
+                    "code": url == nil ? 404 : 200,
+                ]
+                obj["url"] = url
+                obj["level"] = actualLevel
+                result.append(try PlatformMusicAPI.decode(SongURLData.self, obj))
+            case .netease, .qq:
+                throw MusicProviderError.unsupported
+            }
+        }
+        return result
+    }
+
+    func lyric(id: Int) async throws -> LyricResponse {
+        guard let provider = activePlatform else { throw MusicProviderError.unsupported }
+        let ticket = MusicProviderContext.shared.ticket
+        let item = try song(id)
+        switch provider {
+        case .qishui:
+            guard let trackID = item.qishui?.trackID else { throw MusicProviderError.missingTrack }
+            let resp = try await QishuiMusicAPI.shared.lyric(trackID: trackID)
+            try MusicProviderContext.shared.check(ticket)
+            return resp
+        case .bodian:
+            guard let musicID = item.bodian?.musicID else { throw MusicProviderError.missingTrack }
+            let resp = try await BodianMusicAPI.shared.lyric(musicID: musicID)
+            try MusicProviderContext.shared.check(ticket)
+            return resp
+        case .kugou:
+            let raw = await KugouMusicAPI.shared.lyric(song: item)
+            try MusicProviderContext.shared.check(ticket)
+            return try PlatformMusicAPI.decode(LyricResponse.self, ["lrc": ["lyric": raw], "nolyric": raw.isEmpty])
+        case .netease, .qq:
+            throw MusicProviderError.unsupported
+        }
+    }
+
+    func songComments(songID: Int, limit: Int, offset: Int) async throws -> SongCommentsPage {
+        ensureLoaded()
+        guard let provider = activePlatform else { throw MusicProviderError.unsupported }
+        let ticket = MusicProviderContext.shared.ticket
+        let item = try song(songID)
+        let encodeSongComment: (SongComment) -> [String: Any] = { c in
+            [
+                "commentId": c.id,
+                "content": c.content,
+                "time": Int64((c.time?.timeIntervalSince1970 ?? 0) * 1000),
+                "likedCount": c.likedCount,
+                "liked": c.liked,
+                "user": ["userId": 0, "nickname": c.nickname, "avatarUrl": c.avatarURL ?? ""],
+            ]
+        }
+        switch provider {
+        case .qishui:
+            guard let trackID = item.qishui?.trackID else { throw MusicProviderError.missingTrack }
+            if offset == 0 {
+                async let hotTask = try? QishuiMusicAPI.shared.comments(trackID: trackID, sort: .hot, offset: 0, limit: limit)
+                async let latestTask = try? QishuiMusicAPI.shared.comments(trackID: trackID, sort: .latest, offset: 0, limit: limit)
+                let (hotPage, latestPage) = await (hotTask, latestTask)
+                try MusicProviderContext.shared.check(ticket)
+                let hotList = (hotPage?.hot.isEmpty == false ? hotPage!.hot : (hotPage?.latest ?? []))
+                let latestList = (latestPage?.latest.isEmpty == false ? latestPage!.latest : (latestPage?.hot ?? []))
+                let total = max(hotPage?.total ?? 0, latestPage?.total ?? 0)
+                return try PlatformMusicAPI.decode(SongCommentsPage.self, [
+                    "hotComments": hotList.map(encodeSongComment),
+                    "comments": latestList.map(encodeSongComment),
+                    "total": total,
+                    "more": latestPage?.more ?? false,
+                ])
+            } else {
+                let page = try await QishuiMusicAPI.shared.comments(trackID: trackID, sort: .latest, offset: offset, limit: limit)
+                try MusicProviderContext.shared.check(ticket)
+                return page
+            }
+        case .bodian:
+            guard let musicID = item.bodian?.musicID else { throw MusicProviderError.missingTrack }
+            let encodeBodian: ([BodianMusicAPI.Comment]) -> [[String: Any]] = { list in
+                list.map { c in
+                    [
+                        "commentId": c.id,
+                        "content": c.content,
+                        "time": Int64(c.time.timeIntervalSince1970 * 1000),
+                        "likedCount": c.likedCount,
+                        "user": ["userId": 0, "nickname": c.nickname, "avatarUrl": c.avatarURL?.absoluteString ?? ""],
+                    ]
+                }
+            }
+            if offset == 0 {
+                async let hotTask = try? BodianMusicAPI.shared.comments(musicID: musicID, sort: .hot, page: 1)
+                async let latestTask = try? BodianMusicAPI.shared.comments(musicID: musicID, sort: .latest, page: 1)
+                let (hotPage, latestPage) = await (hotTask, latestTask)
+                try MusicProviderContext.shared.check(ticket)
+                let total = max(hotPage?.total ?? 0, latestPage?.total ?? 0)
+                return try PlatformMusicAPI.decode(SongCommentsPage.self, [
+                    "hotComments": encodeBodian(hotPage?.comments ?? []),
+                    "comments": encodeBodian(latestPage?.comments ?? []),
+                    "total": total,
+                    "more": latestPage?.more ?? false,
+                ])
+            } else {
+                let pageNum = offset / BodianMusicAPI.commentPageSize + 1
+                let page = try await BodianMusicAPI.shared.comments(musicID: musicID, sort: .latest, page: pageNum)
+                try MusicProviderContext.shared.check(ticket)
+                return try PlatformMusicAPI.decode(SongCommentsPage.self, [
+                    "hotComments": [],
+                    "comments": encodeBodian(page.comments),
+                    "total": page.total,
+                    "more": page.more,
+                ])
+            }
+        case .kugou:
+            let pageNum = offset / max(1, limit) + 1
+            let page = try await KugouMusicAPI.shared.comments(mixSongID: item.kugouAlbumAudioId ?? "", hash: item.kugouHash, page: pageNum, limit: limit)
+            try MusicProviderContext.shared.check(ticket)
+            let mapped: [[String: Any]] = page.comments.map { c in
+                [
+                    "commentId": c.id,
+                    "content": c.content,
+                    "time": Int64(c.time.timeIntervalSince1970 * 1000),
+                    "likedCount": c.likedCount,
+                    "user": ["userId": 0, "nickname": c.nickname, "avatarUrl": c.avatarURL?.absoluteString ?? ""],
+                ]
+            }
+            return try PlatformMusicAPI.decode(SongCommentsPage.self, [
+                "hotComments": offset == 0 ? mapped : [],
+                "comments": [],
+                "total": page.total,
+                "more": false,
+            ])
+        case .netease, .qq:
+            throw MusicProviderError.unsupported
+        }
+    }
+
+    // MARK: - Recents, Ranking, Cloud & Download
+
+    func recentSongs(limit: Int = 100) async throws -> [RecentPlay] {
+        guard let provider = activePlatform else { throw MusicProviderError.unsupported }
+        let ticket = MusicProviderContext.shared.ticket
+        switch provider {
+        case .kugou:
+            let entries = try await KugouMusicAPI.shared.recentSongPlays(limit: limit)
+            try MusicProviderContext.shared.check(ticket)
+            return entries.map { RecentPlay(song: register($0.song), playedAt: $0.playedAt) }
+        case .qishui:
+            let entries = try await QishuiMusicAPI.shared.recentSongPlays(limit: limit)
+            try MusicProviderContext.shared.check(ticket)
+            return entries.map { RecentPlay(song: register($0.song), playedAt: $0.playedAt) }
+        case .bodian:
+            let songs = try await BodianMusicAPI.shared.recentPlays(limit: limit)
+            try MusicProviderContext.shared.check(ticket)
+            let now = Date()
+            return songs.enumerated().map { RecentPlay(song: register($0.element), playedAt: now.addingTimeInterval(-Double($0.offset))) }
+        case .netease, .qq:
+            throw MusicProviderError.unsupported
+        }
+    }
+
+    func playRecords(week: Bool) async throws -> [PlayRecordItem] {
+        guard activePlatform == .kugou else { return [] }
+        let ticket = MusicProviderContext.shared.ticket
+        let entries = try await KugouMusicAPI.shared.listeningRanking(week: week)
+        try MusicProviderContext.shared.check(ticket)
+        return entries.compactMap { entry in
+            let track = register(entry.song)
+            guard let data = try? JSONEncoder().encode(track),
+                  let obj = try? JSONSerialization.jsonObject(with: data) else { return nil }
+            return try? PlatformMusicAPI.decode(PlayRecordItem.self, ["playCount": entry.count, "score": entry.count, "song": obj])
+        }
+    }
+
+    func cloudSongs() async throws -> MusicAPI.CloudResponse {
+        guard activePlatform == .kugou else {
+            return try PlatformMusicAPI.decode(MusicAPI.CloudResponse.self, ["data": [], "hasMore": false])
+        }
+        let ticket = MusicProviderContext.shared.ticket
+        let library = try await KugouMusicAPI.shared.cloudLibrary()
+        try MusicProviderContext.shared.check(ticket)
+        let rows: [[String: Any]] = library.songs.compactMap { song in
+            let track = register(song)
+            guard let data = try? JSONEncoder().encode(track),
+                  let obj = try? JSONSerialization.jsonObject(with: data) else { return nil }
+            return [
+                "songId": track.id,
+                "songName": track.name,
+                "artist": track.artistNames,
+                "album": track.album.name,
+                "fileSize": Int(song.kugouCloud?.byteCount ?? 0),
+                "simpleSong": obj,
+            ]
+        }
+        var payload: [String: Any] = ["data": rows, "hasMore": false]
+        if let used = library.usedBytes { payload["size"] = used }
+        if let maxBytes = library.maxBytes { payload["maxSize"] = maxBytes }
+        return try PlatformMusicAPI.decode(MusicAPI.CloudResponse.self, payload)
+    }
+
+    func downloadResource(track: Track, level: String, accountScope: String) async throws -> OfflineAudioResource {
+        restore(track)
+        if track.platformSong?.kugouCloud != nil {
+            throw OfflineAudioError.unavailable
+        }
+        guard let provider = activePlatform,
+              let resolved = try await songURLs(ids: [track.id], level: level).first,
+              let rawURL = resolved.url,
+              let url = URL(string: rawURL) else {
+            throw OfflineAudioError.unavailable
+        }
+        let ext = (resolved.type ?? url.pathExtension).lowercased()
+        let format = OfflineAudioFormat(rawValue: ext) ?? (ext == "flac" ? .flac : (ext == "m4a" || ext == "aac" ? .m4a : .mp3))
+        let md5 = (resolved.md5?.isEmpty == false ? resolved.md5! : Data("\(provider.rawValue):\(track.id):\(level)".utf8).md5Hex()).lowercased()
+        let duration = track.duration > 0 ? track.duration : Double(max(1, resolved.time)) / 1000
+        let identity = OfflineAudioIdentity(
+            accountScope: accountScope,
+            trackID: track.id,
+            source: provider.scopePrefix,
+            quality: level,
+            format: format,
+            contentMD5: md5
+        )
+        let byteCount = Int64(max(resolved.size, 1))
+        let descriptor = OfflineAudioDescriptor(identity: identity, byteCount: byteCount, duration: duration)
+        return OfflineAudioResource(descriptor: descriptor, url: url)
+    }
+
+    // MARK: - Playlist & Collection Mutations
+
+    func createPlaylist(name: String, isPrivate: Bool) async throws -> Int? {
+        guard let provider = activePlatform else { throw MusicProviderError.unsupported }
+        switch provider {
+        case .kugou:
+            let created = try await KugouMusicAPI.shared.createPlaylist(name: name, isPrivate: isPrivate)
+            return try registerPlaylist(created, owned: true).id
+        case .qishui:
+            let created = try await QishuiMusicAPI.shared.createPlaylist(name: name, isPrivate: isPrivate)
+            return try registerPlaylist(created, owned: true).id
+        case .bodian:
+            let created = try await BodianMusicAPI.shared.createPlaylist(name: name, isPrivate: isPrivate)
+            return try registerPlaylist(created, owned: true).id
+        default:
+            throw MusicProviderError.unsupported
+        }
+    }
+
+    func deletePlaylist(id: Int) async throws {
+        ensureLoaded()
+        guard let provider = activePlatform, let item = catalog.playlists[id] else { throw MusicProviderError.unsupported }
+        switch provider {
+        case .kugou:
+            throw MusicProviderError.unsupported
+        case .qishui:
+            guard let pid = item.qishui?.playlistID else { throw MusicProviderError.missingTrack }
+            try await QishuiMusicAPI.shared.deletePlaylist(id: pid)
+        case .bodian:
+            guard let pid = item.bodian?.playlistID else { throw MusicProviderError.missingTrack }
+            try await BodianMusicAPI.shared.deletePlaylist(pid)
+        default:
+            throw MusicProviderError.unsupported
+        }
+    }
+
+    func subscribePlaylist(id: Int, subscribe: Bool) async throws {
+        ensureLoaded()
+        guard let provider = activePlatform, let item = catalog.playlists[id] else { throw MusicProviderError.unsupported }
+        switch provider {
+        case .qishui:
+            guard let pid = item.qishui?.playlistID else { throw MusicProviderError.missingTrack }
+            try await QishuiMusicAPI.shared.setCollection(.playlist, id: pid, saved: subscribe)
+        case .bodian:
+            guard let ref = item.bodian else { throw MusicProviderError.missingTrack }
+            try await BodianMusicAPI.shared.setCollected(.playlist, id: ref.playlistID, source: ref.source, saved: subscribe)
+        default:
+            throw MusicProviderError.unsupported
+        }
+    }
+}

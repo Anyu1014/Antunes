@@ -1555,6 +1555,21 @@ private struct CompactTrackHeader: View {
                         SongCommentsMenuButton(track: track, showsIcons: true) {
                             commentsTrack = track
                         }
+                        Menu {
+                            ForEach(LyricsSourcePreference.allCases) { source in
+                                Button {
+                                    player.selectLyricsSource(source, for: track)
+                                } label: {
+                                    if FallbackLyricsService.source(for: track.id) == source {
+                                        Label(source.title, systemImage: "checkmark")
+                                    } else {
+                                        Text(source.title)
+                                    }
+                                }
+                            }
+                        } label: {
+                            Label("歌词来源", systemImage: "text.quote")
+                        }
                         Divider()
                         Button {
                             player.addToPlayNext(track)
@@ -2268,6 +2283,21 @@ private struct MinimalTrackInfoRow: View {
             TrackBlacklistMenu(track: track, showsIcons: true)
             SongCommentsMenuButton(track: track, showsIcons: true) {
                 commentsTrack = track
+            }
+            Menu {
+                ForEach(LyricsSourcePreference.allCases) { source in
+                    Button {
+                        player.selectLyricsSource(source, for: track)
+                    } label: {
+                        if FallbackLyricsService.source(for: track.id) == source {
+                            Label(source.title, systemImage: "checkmark")
+                        } else {
+                            Text(source.title)
+                        }
+                    }
+                }
+            } label: {
+                Label("歌词来源", systemImage: "text.quote")
             }
             Divider()
             Button {

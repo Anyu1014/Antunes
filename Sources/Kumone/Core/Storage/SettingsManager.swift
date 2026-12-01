@@ -15,19 +15,38 @@ enum AudioQuality: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 
     /// 设置里可选的档位。`higher` 只作为旧存储值存在，不再出现在列表里。
-    /// QQ 音乐模式按官方实际可用六档展示（不含网易云专属「高清环绕声」）。
+    /// 各平台按官方实际可用音质展示：
+    /// - 网易云：7 档（标准 ~ 超清母带）
+    /// - QQ 音乐：6 档（标准 ~ 臻品母带 2.0）
+    /// - 酷狗音乐：4 档（标准 / 极高 / 无损 / Hi-Res）
+    /// - 汽水音乐：4 档（标准 / 极高 / 无损 / Hi-Res）
+    /// - 波点音乐：3 档（标准 128k / 极高 320k / 无损 FLAC）
     static var selectable: [AudioQuality] {
-        if Theme.isQQActive {
+        switch Theme.activePlatform {
+        case .netease:
+            return [.standard, .exhigh, .lossless, .hires, .jyeffect, .sky, .jymaster]
+        case .qq:
             return [.standard, .exhigh, .lossless, .hires, .sky, .jymaster]
+        case .kugou, .qishui:
+            return [.standard, .exhigh, .lossless, .hires]
+        case .bodian:
+            return [.standard, .exhigh, .lossless]
         }
-        return [.standard, .exhigh, .lossless, .hires, .jyeffect, .sky, .jymaster]
     }
 
-    /// 旧值收敛到当前档位。
+    /// 旧值与跨平台档位收敛到当前平台实际支持的档位。
     var normalized: AudioQuality {
-        if self == .higher { return .exhigh }
-        if Theme.isQQActive && self == .jyeffect { return .sky }
-        return self
+        let base = self == .higher ? .exhigh : self
+        switch Theme.activePlatform {
+        case .netease:
+            return base
+        case .qq:
+            return base == .jyeffect ? .sky : base
+        case .kugou, .qishui:
+            return [.jyeffect, .sky, .jymaster].contains(base) ? .hires : base
+        case .bodian:
+            return [.hires, .jyeffect, .sky, .jymaster].contains(base) ? .lossless : base
+        }
     }
 
     /// 请求接口时填的 `level`，与网易云 `/song/enhance/player/url/v1` 的取值一致。
@@ -534,6 +553,7 @@ final class SettingsManager: ObservableObject {
         "libraryOrder", "libraryShowsCreatedPlaylists", "libraryShowsCollectedPlaylists",
         "libraryShowsLiked", "libraryShowsDaily", "libraryShowsRecents", "libraryShowsRank",
         "libraryShowsCollections", "libraryShowsDownloads", "libraryShowsCloud",
+        "collectionCoverStyle", "collectionCoverStyleLandscape",
         HomeFeed.hiddenSectionsKey,
     ]
 
@@ -576,6 +596,16 @@ final class SettingsManager: ObservableObject {
             "showSearch": showSearch,
             "showLibrary": showLibrary,
             "showLikedInCreated": showLikedInCreated,
+            "audioQuality": audioQuality.rawValue,
+            "downloadQuality": downloadQuality.rawValue,
+            "appearance": appearance.rawValue,
+            "openAlbumOnArtworkClick": openAlbumOnArtworkClick,
+            "showLyricsTranslation": showLyricsTranslation,
+            "lyricsAnnotation": lyricsAnnotation.rawValue,
+            "verbatimLyrics": verbatimLyrics,
+            "showMainWindowAmbientBackground": showMainWindowAmbientBackground,
+            "mainWindowAmbientBackgroundIntensity": mainWindowAmbientBackgroundIntensity,
+            "soundEffectPreset": soundEffectPreset.rawValue,
         ]
         for key in Self.sectionUserDefaultsKeys {
             if let value = defaults.object(forKey: key) {
@@ -595,6 +625,16 @@ final class SettingsManager: ObservableObject {
         if let v = snap["showSearch"] as? Bool { showSearch = v }
         if let v = snap["showLibrary"] as? Bool { showLibrary = v }
         if let v = snap["showLikedInCreated"] as? Bool { showLikedInCreated = v }
+        if let raw = snap["audioQuality"] as? String, let v = AudioQuality(rawValue: raw) { audioQuality = v.normalized }
+        if let raw = snap["downloadQuality"] as? String, let v = AudioQuality(rawValue: raw) { downloadQuality = v.normalized }
+        if let raw = snap["appearance"] as? String, let v = AppAppearance(rawValue: raw) { appearance = v }
+        if let v = snap["openAlbumOnArtworkClick"] as? Bool { openAlbumOnArtworkClick = v }
+        if let v = snap["showLyricsTranslation"] as? Bool { showLyricsTranslation = v }
+        if let raw = snap["lyricsAnnotation"] as? String, let v = LyricsAnnotation(rawValue: raw) { lyricsAnnotation = v }
+        if let v = snap["verbatimLyrics"] as? Bool { verbatimLyrics = v }
+        if let v = snap["showMainWindowAmbientBackground"] as? Bool { showMainWindowAmbientBackground = v }
+        if let v = snap["mainWindowAmbientBackgroundIntensity"] as? Double { mainWindowAmbientBackgroundIntensity = v }
+        if let raw = snap["soundEffectPreset"] as? String, let v = SoundEffectPreset(rawValue: raw) { soundEffectPreset = v }
         for key in Self.sectionUserDefaultsKeys {
             if let value = snap[key] {
                 defaults.set(value, forKey: key)

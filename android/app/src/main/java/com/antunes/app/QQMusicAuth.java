@@ -251,8 +251,8 @@ final class QQMusicAuth {
                 }
             }
             if (!replaced) {
-                if (savedAccounts.length() + otherPlatformCount >= 3) {
-                    throw new IOException("最多保存三个账号，请先移除一个");
+                if (savedAccounts.length() + otherPlatformCount >= 5) {
+                    throw new IOException("最多保存五个账号，请先移除一个");
                 }
                 next.put(record);
             }
@@ -1614,18 +1614,26 @@ final class QQMusicAuth {
     }
 
     JSONObject fetchComments(long songId) throws Exception {
+        return fetchComments(songId, 0);
+    }
+
+    JSONObject fetchComments(long songId, int pageNum) throws Exception {
         String cookieHeader = isLoggedIn() ? cookieHeader() : "uin=0; qqmusic_fromtag=66";
+        int page = Math.max(0, pageNum);
+        int pageSize = 30;
         String url = "https://c.y.qq.com/base/fcgi-bin/fcg_global_comment_h5.fcg?format=json&cid=205360772&reqtype=2&biztype=1&topid="
-            + songId + "&cmd=8&needmusiccrit=0&pagenum=0&pagesize=50";
+            + songId + "&cmd=8&needmusiccrit=0&pagenum=" + page + "&pagesize=" + pageSize;
         JSONObject res = httpGetJson(url, cookieHeader, "https://y.qq.com/");
         if (res == null) throw new IOException("QQ 音乐评论加载失败");
         JSONObject hotObj = res.optJSONObject("hot_comment");
         JSONObject comObj = res.optJSONObject("comment");
-        JSONArray hot = normalizeCommentList(hotObj != null ? hotObj.optJSONArray("commentlist") : null);
+        JSONArray hot = page == 0 ? normalizeCommentList(hotObj != null ? hotObj.optJSONArray("commentlist") : null) : new JSONArray();
         JSONArray comments = normalizeCommentList(comObj != null ? comObj.optJSONArray("commentlist") : null);
         long total = comObj != null ? comObj.optLong("commenttotal", comments.length()) : comments.length();
+        boolean more = comments.length() > 0 && (long) (page + 1) * pageSize < total;
         return new JSONObject()
             .put("total", total)
+            .put("more", more)
             .put("hotComments", hot)
             .put("comments", comments);
     }
