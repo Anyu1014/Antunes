@@ -36,6 +36,19 @@ enum AudioQuality: String, CaseIterable, Identifiable {
     /// 只有沉浸环绕声需要额外的 `immerseType`。
     var requiresImmersiveType: Bool { normalized == .sky }
 
+    /// 音质高低序（用于判断实际返回档位是否发生降档，以及收敛服务端码率推断上限）。
+    var tierRank: Int {
+        switch normalized {
+        case .standard: return 0
+        case .higher: return 1
+        case .exhigh: return 2
+        case .lossless: return 3
+        case .hires: return 4
+        case .jyeffect, .sky: return 5
+        case .jymaster: return 6
+        }
+    }
+
     var displayName: String {
         if Theme.isQQActive {
             switch self {
@@ -179,6 +192,10 @@ final class SettingsManager: ObservableObject {
         static let showLibrary = "settings.showLibrary"
         static let showExplore = "settings.showExplore"
         static let sectionLayoutMigrated = "settings.sectionLayoutMigrated"
+        /// One-time migration: user requested default order for 我的音乐板块
+        /// (liked,daily,recents,collections,downloads,cloud,rank) and 主页板块
+        /// (home,explore,fm,search,library). Rollback: remove this key or reorder in Settings.
+        static let sectionOrderV2Migrated = "settings.sectionOrderV2Migrated"
         static let showSearch = "settings.showSearch"
         static let showLikedInCreated = "settings.showLikedInCreatedPlaylists"
         static let searchOffMigrated = "settings.searchOffMigrated"
@@ -507,7 +524,10 @@ final class SettingsManager: ObservableObject {
 
     // MARK: - Per-Account Section Management Persistence
     private var activeSectionAccountKey: String = ""
+    private var isApplyingSectionSnapshot = false
+    private var sectionDefaultsObserver: NSObjectProtocol?
     private static let accountSectionsKey = "settings.accountSections.v1"
+    private static let lastActiveSectionAccountKey = "settings.lastActiveSectionAccountKey.v1"
     private static let sectionUserDefaultsKeys: [String] = [
         "tabOrder", "startTab", "bottomBarLyrics", "lyricBarAlignment",
         "tabBarShowsLabels", "librarySearchButton",
@@ -516,6 +536,36 @@ final class SettingsManager: ObservableObject {
         "libraryShowsCollections", "libraryShowsDownloads", "libraryShowsCloud",
         HomeFeed.hiddenSectionsKey,
     ]
+
+    private func startObservingSectionDefaults() {
+        guard sectionDefaultsObserver == nil else { return }
+        sectionDefaultsObserver = NotificationCenter.default.addObserver(
+            forName: UserDefaults.didChangeNotification,
+            object: UserDefaults.standard,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.persistActiveSectionSnapshot()
+            }
+        }
+    }
+
+    /// 每次用户在设置里改动任意板块配置（含 `@AppStorage("startTab")`）时，
+    /// 实时同步回当前账号快照，避免不切账号直接杀 App 重启后被旧快照覆盖。
+    func persistActiveSectionSnapshot() {
+        guard !isApplyingSectionSnapshot, !activeSectionAccountKey.isEmpty else { return }
+        let defaults = UserDefaults.standard
+        var all = defaults.dictionary(forKey: Self.accountSectionsKey) as? [String: [String: Any]] ?? [:]
+        let snap = currentSectionSnapshot()
+        if let existing = all[activeSectionAccountKey],
+           NSDictionary(dictionary: existing).isEqual(to: snap) {
+            return
+        }
+        isApplyingSectionSnapshot = true
+        defer { isApplyingSectionSnapshot = false }
+        all[activeSectionAccountKey] = snap
+        defaults.set(all, forKey: Self.accountSectionsKey)
+    }
 
     private func currentSectionSnapshot() -> [String: Any] {
         let defaults = UserDefaults.standard
@@ -536,6 +586,8 @@ final class SettingsManager: ObservableObject {
     }
 
     private func applySectionSnapshot(_ snap: [String: Any]) {
+        isApplyingSectionSnapshot = true
+        defer { isApplyingSectionSnapshot = false }
         let defaults = UserDefaults.standard
         if let v = snap["showHome"] as? Bool { showHome = v }
         if let v = snap["showExplore"] as? Bool { showExplore = v }
@@ -558,9 +610,9 @@ final class SettingsManager: ObservableObject {
             "showSearch": false,
             "showLibrary": true,
             "showLikedInCreated": false,
-            "tabOrder": "home,explore,library,search",
-            "startTab": "auto",
-            "libraryOrder": "liked,daily,recents,rank,collections,downloads,cloud",
+            "tabOrder": "home,explore,fm,search,library",
+            "startTab": "library",
+            "libraryOrder": "liked,daily,recents,collections,downloads,cloud,rank",
             "libraryShowsCreatedPlaylists": true,
             "libraryShowsCollectedPlaylists": true,
             "libraryShowsLiked": true,
@@ -580,12 +632,18 @@ final class SettingsManager: ObservableObject {
         let defaults = UserDefaults.standard
         var all = defaults.dictionary(forKey: Self.accountSectionsKey) as? [String: [String: Any]] ?? [:]
         let previous = activeSectionAccountKey
+        let lastPersisted = defaults.string(forKey: Self.lastActiveSectionAccountKey) ?? ""
         if !previous.isEmpty {
             all[previous] = currentSectionSnapshot()
         }
         activeSectionAccountKey = target
         if !target.isEmpty {
-            if let saved = all[target] {
+            // 同一账号冷启动（或首次升级记录前）：当前 UserDefaults 本身就是该账号的最新设置，
+            // 不能拿旧快照反向覆盖回去，而是把当前状态同步进快照。
+            let isColdStartSameAccount = previous.isEmpty && (lastPersisted.isEmpty || lastPersisted == target)
+            if isColdStartSameAccount {
+                all[target] = currentSectionSnapshot()
+            } else if let saved = all[target] {
                 applySectionSnapshot(saved)
             } else {
                 let crossPlatform = !previous.isEmpty && previous.prefix(3) != target.prefix(3)
@@ -594,7 +652,12 @@ final class SettingsManager: ObservableObject {
                 all[target] = initial
             }
         }
+        isApplyingSectionSnapshot = true
+        defer { isApplyingSectionSnapshot = false }
         defaults.set(all, forKey: Self.accountSectionsKey)
+        if !target.isEmpty {
+            defaults.set(target, forKey: Self.lastActiveSectionAccountKey)
+        }
     }
 
     @Published var soundEffectPreset: SoundEffectPreset {
@@ -698,6 +761,40 @@ final class SettingsManager: ObservableObject {
             showExplore = true
             defaults.set(true, forKey: Keys.sectionLayoutMigrated)
         }
+        // 一次性迁移默认板块顺序（仅替换未改动的旧默认值，不动用户自定义排序；
+        // 回滚只需删除 sectionOrderV2Migrated 或在设置中手动调整）。
+        if defaults.object(forKey: Keys.sectionOrderV2Migrated) == nil {
+            let newTabOrder = "home,explore,fm,search,library"
+            let oldTabOrder = "home,explore,library,search"
+            let newLibraryOrder = "liked,daily,recents,collections,downloads,cloud,rank"
+            let oldLibraryOrder = "liked,daily,recents,rank,collections,downloads,cloud"
+            if let curTab = defaults.string(forKey: "tabOrder"), curTab == oldTabOrder {
+                defaults.set(newTabOrder, forKey: "tabOrder")
+            } else if defaults.object(forKey: "tabOrder") == nil {
+                defaults.set(newTabOrder, forKey: "tabOrder")
+            }
+            if let curLib = defaults.string(forKey: "libraryOrder"), curLib == oldLibraryOrder {
+                defaults.set(newLibraryOrder, forKey: "libraryOrder")
+            } else if defaults.object(forKey: "libraryOrder") == nil {
+                defaults.set(newLibraryOrder, forKey: "libraryOrder")
+            }
+            if var all = defaults.dictionary(forKey: Self.accountSectionsKey) as? [String: [String: Any]] {
+                var changed = false
+                for (k, var snap) in all {
+                    if (snap["tabOrder"] as? String) == oldTabOrder {
+                        snap["tabOrder"] = newTabOrder
+                        changed = true
+                    }
+                    if (snap["libraryOrder"] as? String) == oldLibraryOrder {
+                        snap["libraryOrder"] = newLibraryOrder
+                        changed = true
+                    }
+                    all[k] = snap
+                }
+                if changed { defaults.set(all, forKey: Self.accountSectionsKey) }
+            }
+            defaults.set(true, forKey: Keys.sectionOrderV2Migrated)
+        }
         // 「我的」是兜底板块：只要还有别的板块开着，它就必须是开的（老数据里可能存成非法组合）。
         if !vLibrary && (vHome || vExplore || vFM || vSearch) { showLibrary = true }
         if defaults.object(forKey: Keys.showLikedInCreatedMigrated) == nil {
@@ -766,6 +863,7 @@ final class SettingsManager: ObservableObject {
         customEqualizerGains = SoundEffectPreferences.customConfiguration(
             from: defaults, key: Keys.customEqualizerGains).gains
         publishSoundEffectParameters()
+        startObservingSectionDefaults()
         #endif
     }
 }

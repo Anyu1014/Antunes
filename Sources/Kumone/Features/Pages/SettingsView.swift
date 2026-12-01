@@ -56,10 +56,10 @@ struct SettingsView: View {
     @AppStorage("librarySearchButton") private var librarySearchButton = true
     @AppStorage("bottomBarLyrics") private var bottomBarLyrics = true
     @AppStorage("lyricBarAlignment") private var lyricBarAlignment = "center"
-    @AppStorage("tabOrder") private var tabOrder = "home,explore,library,search"
-    @AppStorage("startTab") private var startTab = "auto"
+    @AppStorage("tabOrder") private var tabOrder = "home,explore,fm,search,library"
+    @AppStorage("startTab") private var startTab = "library"
     @AppStorage(HomeFeed.hiddenSectionsKey) private var hiddenHomeSections = ""
-    @AppStorage("libraryOrder") private var libraryOrder = "liked,daily,recents,rank,collections,downloads,cloud"
+    @AppStorage("libraryOrder") private var libraryOrder = "liked,daily,recents,collections,downloads,cloud,rank"
     @AppStorage("libraryShowsCreatedPlaylists") private var libraryShowsCreatedPlaylists = true
     @AppStorage("libraryShowsCollectedPlaylists") private var libraryShowsCollectedPlaylists = true
     @AppStorage("libraryShowsLiked") private var libraryShowsLiked = true
@@ -129,14 +129,14 @@ struct SettingsView: View {
     }
 
     private var orderedTabs: [String] {
-        orderedKeys(["home", "explore", "fm", "library", "search"], stored: tabOrder)
+        orderedKeys(["home", "explore", "fm", "search", "library"], stored: tabOrder)
     }
 
     private var orderedLibraryRows: [String] {
         let isQQ = !account.hasAuthCookie && qqAuth.isLoggedIn
         let all = isQQ
-            ? ["liked", "daily", "recents", "rank", "collections", "downloads"]
-            : ["liked", "daily", "recents", "rank", "collections", "downloads", "cloud"]
+            ? ["liked", "daily", "recents", "collections", "downloads", "rank"]
+            : ["liked", "daily", "recents", "collections", "downloads", "cloud", "rank"]
         return orderedKeys(all, stored: libraryOrder)
     }
 

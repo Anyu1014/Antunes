@@ -559,8 +559,8 @@ final class MusicApi {
             JSONObject found = result.getJSONArray("data").getJSONObject(0);
             String url = found.optString("url", "");
             if (!url.isEmpty() && !url.equals("null")) {
-                // 服务端会把无损以上的档位一律回成 level=lossless，但码率能看出真实档位。
-                lastResolvedLevel = servedLevel(found.optInt("br",0), found.optString("type",""));
+                // 结合请求档位、服务端 level 与码率推断真实档位，且不超过用户所选档位上限。
+                lastResolvedLevel = servedLevel(found.optInt("br",0), found.optString("type",""), found.optString("level",""), requestedQuality);
                 lastResolvedType = found.optString("type","");
                 return checkedMediaURL(url);
             }
@@ -574,17 +574,45 @@ final class MusicApi {
         throw new IOException("当前歌曲暂无可播放音源");
     }
 
-    /** 按码率/格式推断实际拿到的档位（与 iOS 的 SongURLData.servedQualityLevel 同一套阈值）。 */
-    static String servedLevel(int br, String type) {
-        String format = type == null ? "" : type.toLowerCase();
-        if (format.equals("flac") || format.equals("ape") || format.equals("wav")) {
-            if (br >= 1_400_000) return "hires";
-            if (br >= 700_000) return "lossless";
-            return "exhigh";
+    static int qualityTierRank(String q) {
+        if (q == null) return 3;
+        switch (q.toLowerCase()) {
+            case "standard": return 0;
+            case "higher": return 1;
+            case "exhigh": return 2;
+            case "lossless": return 3;
+            case "hires": return 4;
+            case "jyeffect":
+            case "sky": return 5;
+            case "jymaster": return 6;
+            default: return 3;
         }
-        if (br >= 256_000) return "exhigh";
-        if (br >= 160_000) return "higher";
-        return "standard";
+    }
+
+    /** 按请求档位 + 服务端 level + 码率推断实际拿到的档位（与 iOS SongURLData.servedQualityLevel 对齐）。 */
+    static String servedLevel(int br, String type, String serverLevel, String requestedQuality) {
+        String req = normalizeQuality(requestedQuality);
+        int reqRank = qualityTierRank(req);
+        String format = type == null ? "" : type.toLowerCase();
+        String rawLevel = serverLevel == null ? "" : serverLevel.toLowerCase();
+
+        String inferred;
+        if ("jymaster".equals(rawLevel) || "sky".equals(rawLevel) || "jyeffect".equals(rawLevel) || "hires".equals(rawLevel)) {
+            inferred = rawLevel;
+        } else if (format.equals("flac") || format.equals("ape") || format.equals("wav")) {
+            if (reqRank >= qualityTierRank("hires") && br >= 1_800_000) inferred = "hires";
+            else if (br >= 600_000 || "lossless".equals(rawLevel)) inferred = "lossless";
+            else inferred = "exhigh";
+        } else if (br >= 256_000 || "exhigh".equals(rawLevel)) {
+            inferred = "exhigh";
+        } else if (br >= 160_000 || "higher".equals(rawLevel)) {
+            inferred = "higher";
+        } else {
+            inferred = "standard";
+        }
+
+        if (qualityTierRank(inferred) > reqRank) return req;
+        return inferred;
     }
 
     static String checkedMediaURL(String value) throws Exception {

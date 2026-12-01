@@ -79,8 +79,8 @@ export const categories=['全部','推荐歌单','精品歌单','排行榜','官
 export function navigationTabs(prefs) {
   const all = [
     ['home','推荐','home','showHome'], ['explore','精选','grid','showExplore'],
-    ['fm','漫游','fm','showFM'], ['library','我的','user','showLibrary'],
-    ['search','搜索','search','showSearch']
+    ['fm','漫游','fm','showFM'], ['search','搜索','search','showSearch'],
+    ['library','我的','user','showLibrary']
   ];
   // 我的 也可以关，但全部关掉时至少留一个「我的」，否则底栏无处可去
   const order = Array.isArray(prefs.tabOrder) && prefs.tabOrder.length

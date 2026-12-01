@@ -4,5 +4,9 @@
 
 #include "Shared.xcconfig"
 
-// No additional release-specific overrides needed
-// All release settings use Xcode project defaults
+// Strip local/debug symbol tables in `xcodebuild build` (matching `xcodebuild archive`
+// App Store defaults) and eliminate dead code — zero runtime or speed impact.
+DEPLOYMENT_POSTPROCESSING = YES
+STRIP_INSTALLED_PRODUCT = YES
+COPY_PHASE_STRIP = YES
+DEAD_CODE_STRIPPING = YES

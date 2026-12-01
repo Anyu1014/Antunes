@@ -2,15 +2,26 @@ import AVFoundation
 import Combine
 import Foundation
 import MediaPlayer
+#if os(iOS)
+import UIKit
+#endif
 
 /// System Now Playing integration: media keys, Control Center, lock-screen metadata.
+///
+/// iOS 端同时存在 `AVPlayer`（MP3/M4A）与 `AVAudioEngine`（无损 FLAC）两路音频后端：
+/// `MPNowPlayingSession` 只能绑定 `AVPlayer`，一旦创建就会在系统 `MediaRemote` 中残留独立会话，
+/// 导致控制中心与锁屏/通知中心分别读取不同中心而出现歌名/状态分裂。
+/// 因此双平台统一只发布到进程级唯一的 `MPNowPlayingInfoCenter.default()` 与 `MPRemoteCommandCenter.shared()`，
+/// 从根源保证控制中心、锁屏、通知中心与软件内播放器 100% 同步。
 @MainActor
 final class NowPlayingManager {
     static let shared = NowPlayingManager()
 
     private weak var player: PlayerService?
+    private var currentTrackID: Int?
     private var artworkTask: Task<Void, Never>?
     private var playbackStateCancellables: Set<AnyCancellable> = []
+    private var lyricCancellables: Set<AnyCancellable> = []
     private var info: [String: Any] = [:]
     /// The second text line of the system card. While lyrics are loaded it
     /// carries the line being sung: that slot is the only lyric-shaped place
@@ -19,95 +30,20 @@ final class NowPlayingManager {
     private var artistLine = ""
     private var songTitle = ""
     private var lastSungLine = ""
-    private var lyricCancellables: Set<AnyCancellable> = []
-    #if os(iOS)
-    /// Binds the app's Now Playing state to its AVPlayer. The system's Now
-    /// Playing / lock-screen / Dynamic Island surface launches the app behind
-    /// the session on a tap; publishing through the process-wide centers
-    /// leaves that association implicit. `MPNowPlayingSession` is the iOS 16+
-    /// API for it (macOS has no equivalent). This is the client-side
-    /// hardening for #124/#40 — the launch itself is still controlled by the
-    /// system and the installed app's signing identity.
-    private var session: MPNowPlayingSession?
-    #endif
 
-    /// Where metadata is published. With a session this must be the session's
-    /// own center — the default center is not associated with it.
-    private var infoCenter: MPNowPlayingInfoCenter {
-        #if os(iOS)
-        if let session { return session.nowPlayingInfoCenter }
-        #endif
-        return .default()
-    }
-
-    /// Where remote commands are registered. The session owns its own
-    /// command center; registering on `.shared()` would leave those commands
-    /// outside the session.
-    private var commandCenter: MPRemoteCommandCenter {
-        #if os(iOS)
-        if let session { return session.remoteCommandCenter }
-        #endif
-        return .shared()
-    }
+    private var infoCenter: MPNowPlayingInfoCenter { .default() }
+    private var commandCenter: MPRemoteCommandCenter { .shared() }
 
     private init() {}
 
-    #if os(iOS)
-    private var activationAttemptInFlight = false
-    private var lastActivationAttempt: Date = .distantPast
-    /// `updateElapsed` ticks several times a second; activation is retried
-    /// no more often than this.
-    private static let activationRetryInterval: TimeInterval = 2
-
-    /// Claims the session again when it has lost its active slot (another app
-    /// took Now Playing while we were paused). While audio is audibly playing
-    /// a refusal means this install cannot activate a session at all, which
-    /// happens with some re-signed builds; the shared centers then take over
-    /// so the lock screen and Control Center keep their controls.
-    private func reclaimSessionIfNeeded(whilePlaying playing: Bool) {
-        guard let session, !session.isActive, !activationAttemptInFlight,
-              Date().timeIntervalSince(lastActivationAttempt) >= Self.activationRetryInterval
-        else { return }
-        activationAttemptInFlight = true
-        lastActivationAttempt = Date()
-        session.becomeActiveIfPossible { [weak self] success in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.activationAttemptInFlight = false
-                if !success, playing { self.fallBackToSharedCenters() }
-            }
-        }
-    }
-
-    /// Gives up the session: commands move to `MPRemoteCommandCenter.shared()`
-    /// and the current metadata is republished on the default info center.
-    private func fallBackToSharedCenters() {
-        guard session != nil, let player else { return }
-        session = nil
-        registerRemoteCommands(for: player)
-        let rate = info[MPNowPlayingInfoPropertyPlaybackRate] as? Double ?? 0
-        infoCenter.nowPlayingInfo = info.isEmpty ? nil : info
-        infoCenter.playbackState = info.isEmpty ? .stopped : (rate > 0 ? .playing : .paused)
-        refreshLikeState()
-    }
-    #endif
-
-    /// - Parameter avPlayer: the iOS AVPlayer backing playback. When supplied,
-    ///   the Now Playing session is bound to it so the system can identify the
-    ///   app behind the session.
-    func attach(to player: PlayerService, avPlayer: AVPlayer? = nil) {
+    func attach(to player: PlayerService) {
         self.player = player
         #if os(iOS)
-        if let avPlayer {
-            let session = MPNowPlayingSession(players: [avPlayer])
-            // We publish the full dictionary ourselves (elapsed time, queue
-            // count, artwork), which the automatic publisher would omit.
-            session.automaticallyPublishesNowPlayingInfo = false
-            self.session = session
-            session.becomeActiveIfPossible { _ in }
-        }
+        UIApplication.shared.beginReceivingRemoteControlEvents()
         #endif
         registerRemoteCommands(for: player)
+
+        lyricCancellables.removeAll()
         // A `@Published` property emits *before* it is written, so reading the
         // cursor straight from this sink would paint the line that just ended:
         // exactly one line behind the app. The main-queue hop reads the stored
@@ -115,6 +51,19 @@ final class NowPlayingManager {
         player.lyricsCursor.$activeIndex
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.refreshSungLine() }
+            .store(in: &lyricCancellables)
+
+        // 实时监听软件内播放/暂停状态变化，确保控制中心、锁屏与软件内按钮绝不错位。
+        player.$isPlaying
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] playing in
+                guard let self, let player = self.player, !self.info.isEmpty else { return }
+                let elapsed = player.progress
+                self.info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = elapsed
+                self.info[MPNowPlayingInfoPropertyPlaybackRate] = playing ? 1.0 : 0.0
+                self.infoCenter.nowPlayingInfo = self.info
+                self.infoCenter.playbackState = playing ? .playing : .paused
+            }
             .store(in: &lyricCancellables)
     }
 
@@ -159,35 +108,58 @@ final class NowPlayingManager {
         infoCenter.nowPlayingInfo = info
     }
 
-    /// Registers the remote commands on the current command center. Run again
-    /// when that center changes, i.e. when the session is given up.
     private func registerRemoteCommands(for player: PlayerService) {
         playbackStateCancellables.removeAll()
         let center = commandCenter
 
+        for cmd in [
+            center.playCommand,
+            center.pauseCommand,
+            center.togglePlayPauseCommand,
+            center.nextTrackCommand,
+            center.previousTrackCommand,
+            center.changePlaybackPositionCommand,
+            center.likeCommand,
+            center.changeShuffleModeCommand,
+            center.changeRepeatModeCommand,
+        ] {
+            cmd.removeTarget(nil)
+        }
+
+        center.playCommand.isEnabled = true
         center.playCommand.addTarget { [weak player] _ in
             guard let player, player.hasCurrentTrack else { return .noActionableNowPlayingItem }
             if !player.isPlaying { player.togglePlayPause() }
             return .success
         }
+
+        center.pauseCommand.isEnabled = true
         center.pauseCommand.addTarget { [weak player] _ in
             guard let player, player.hasCurrentTrack else { return .noActionableNowPlayingItem }
             if player.isPlaying { player.togglePlayPause() }
             return .success
         }
+
+        center.togglePlayPauseCommand.isEnabled = true
         center.togglePlayPauseCommand.addTarget { [weak player] _ in
             guard let player, player.hasCurrentTrack else { return .noActionableNowPlayingItem }
             player.togglePlayPause()
             return .success
         }
+
+        center.nextTrackCommand.isEnabled = true
         center.nextTrackCommand.addTarget { [weak player] _ in
             player?.next()
             return .success
         }
+
+        center.previousTrackCommand.isEnabled = true
         center.previousTrackCommand.addTarget { [weak player] _ in
             player?.previous()
             return .success
         }
+
+        center.changePlaybackPositionCommand.isEnabled = true
         center.changePlaybackPositionCommand.addTarget { [weak player] event in
             guard let event = event as? MPChangePlaybackPositionCommandEvent else { return .commandFailed }
             player?.seek(to: event.positionTime)
@@ -209,12 +181,11 @@ final class NowPlayingManager {
 
         // NB: we deliberately do NOT register skipForward/skipBackward (±15s).
         // Enabling those commands makes iOS show "back 15s / forward 15s" on the
-        // lock screen and Dynamic Island *instead of* previous/next track — a
-        // podcast-style layout that's wrong for a music player and hid the
-        // skip-track buttons (#83, #87). Previous/next above stay the system
-        // media buttons everywhere, including CarPlay.
+        // lock screen and Dynamic Island *instead of* previous/next track (#83, #87).
+        center.skipForwardCommand.isEnabled = false
+        center.skipBackwardCommand.isEnabled = false
 
-        // Shuffle / Repeat — backs the shuffle and repeat buttons on the CarPlay Now Playing screen.
+        center.changeShuffleModeCommand.isEnabled = true
         center.changeShuffleModeCommand.addTarget { [weak player] event in
             guard let player,
                   let event = event as? MPChangeShuffleModeCommandEvent else { return .commandFailed }
@@ -222,10 +193,11 @@ final class NowPlayingManager {
             if player.shuffleEnabled != wantOn { player.toggleShuffle() }
             return .success
         }
+
+        center.changeRepeatModeCommand.isEnabled = true
         center.changeRepeatModeCommand.addTarget { [weak player] event in
             guard let player,
                   let event = event as? MPChangeRepeatModeCommandEvent else { return .commandFailed }
-            // MPRepeatType: .off / .one / .all → RepeatMode: .off / .one / .all
             let target: RepeatMode? = switch event.repeatType {
                 case .off:  .off
                 case .one:  .one
@@ -237,8 +209,6 @@ final class NowPlayingManager {
         }
 
         #if os(macOS)
-        // Shuffle is one of the queue orders on macOS (`shuffleEnabled` is
-        // derived), so observe the order and map it back to on/off.
         player.$queueOrder
             .map { $0 == .shuffled }
             .removeDuplicates()
@@ -278,37 +248,60 @@ final class NowPlayingManager {
     }
 
     func updateMetadata(for track: Track, duration: TimeInterval) {
-        #if os(iOS)
-        // A session can lose its active slot while playback was stopped;
-        // claim it again as soon as a new track is put up. The player may not
-        // be audible yet, so a refusal here is not held against the session.
-        reclaimSessionIfNeeded(whilePlaying: false)
-        #endif
+        let playing = player?.isPlaying ?? false
+        let elapsed = max(0, player?.progress ?? 0)
+        let sameTrack = (currentTrackID == track.id) && !info.isEmpty
+
         artistLine = track.artistNames
         songTitle = track.name
-        lastSungLine = sungLine()
-        info = [
-            MPMediaItemPropertyTitle: titleLine,
-            MPMediaItemPropertyArtist: subtitle,
-            MPMediaItemPropertyAlbumTitle: track.album.name,
-            MPMediaItemPropertyPlaybackDuration: duration,
-            MPNowPlayingInfoPropertyElapsedPlaybackTime: 0.0,
-            MPNowPlayingInfoPropertyPlaybackRate: 1.0,
-            // Declare the session as audio so system surfaces treat it as a
-            // complete now-playing app (best-effort hardening for #36/#40).
-            MPNowPlayingInfoPropertyMediaType: MPNowPlayingInfoMediaType.audio.rawValue,
-        ]
-        infoCenter.nowPlayingInfo = info
-        infoCenter.playbackState = .playing
-        refreshLikeState()
+        let currentSung = sungLine()
+        if !sameTrack {
+            lastSungLine = currentSung
+        } else if !currentSung.isEmpty {
+            lastSungLine = currentSung
+        }
+        currentTrackID = track.id
+
+        // 同一首歌中途补齐精确时长（如流式 FLAC 首包到达）时原位更新，
+        // 不清空已加载的封面、当前进度与实际播放/暂停状态。
+        if sameTrack {
+            info[MPMediaItemPropertyTitle] = titleLine
+            info[MPMediaItemPropertyArtist] = subtitle
+            info[MPMediaItemPropertyAlbumTitle] = track.album.name
+            if duration > 0 {
+                info[MPMediaItemPropertyPlaybackDuration] = duration
+            }
+            info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = elapsed
+            info[MPNowPlayingInfoPropertyPlaybackRate] = playing ? 1.0 : 0.0
+            infoCenter.nowPlayingInfo = info
+            infoCenter.playbackState = playing ? .playing : .paused
+            refreshLikeState()
+            if info[MPMediaItemPropertyArtwork] != nil { return }
+        } else {
+            info = [
+                MPMediaItemPropertyTitle: titleLine,
+                MPMediaItemPropertyArtist: subtitle,
+                MPMediaItemPropertyAlbumTitle: track.album.name,
+                MPMediaItemPropertyPlaybackDuration: max(0, duration),
+                MPNowPlayingInfoPropertyElapsedPlaybackTime: elapsed,
+                MPNowPlayingInfoPropertyPlaybackRate: playing ? 1.0 : 0.0,
+                MPNowPlayingInfoPropertyDefaultPlaybackRate: 1.0,
+                MPNowPlayingInfoPropertyIsLiveStream: false,
+                MPNowPlayingInfoPropertyMediaType: MPNowPlayingInfoMediaType.audio.rawValue,
+            ]
+            infoCenter.nowPlayingInfo = info
+            infoCenter.playbackState = playing ? .playing : .paused
+            refreshLikeState()
+        }
 
         artworkTask?.cancel()
+        let expectedTrackID = track.id
         // 1024px: the lock screen's tap-to-fullscreen artwork presentation
         // needs high-resolution art to engage.
         guard let url = track.album.picUrl?.resizedImageURL(1024) else { return }
         artworkTask = Task { [weak self] in
             let apply: ImageCache.CachedImageHandler = { [weak self] image in
-                guard let self, !Task.isCancelled else { return }
+                guard let self, !Task.isCancelled, self.currentTrackID == expectedTrackID else { return }
                 let artwork = MPMediaItemArtwork(boundsSize: image.size) { _ in image }
                 self.info[MPMediaItemPropertyArtwork] = artwork
                 self.infoCenter.nowPlayingInfo = self.info
@@ -320,11 +313,8 @@ final class NowPlayingManager {
     }
 
     func updateElapsed(_ elapsed: TimeInterval, rate: Double) {
-        #if os(iOS)
-        // Resuming the same track publishes through here, not updateMetadata.
-        if rate > 0 { reclaimSessionIfNeeded(whilePlaying: true) }
-        #endif
-        info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = elapsed
+        guard !info.isEmpty else { return }
+        info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = max(0, elapsed)
         info[MPNowPlayingInfoPropertyPlaybackRate] = rate
         infoCenter.nowPlayingInfo = info
         infoCenter.playbackState = rate > 0 ? .playing : .paused
@@ -333,6 +323,7 @@ final class NowPlayingManager {
     func clear() {
         artworkTask?.cancel()
         artworkTask = nil
+        currentTrackID = nil
         info = [:]
         artistLine = ""
         songTitle = ""

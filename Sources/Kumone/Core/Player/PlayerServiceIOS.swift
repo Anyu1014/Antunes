@@ -3,6 +3,7 @@ import Combine
 import AVFoundation
 import Foundation
 import OSLog
+import UIKit
 
 enum RepeatMode: String, CaseIterable {
     case off, all, one
@@ -181,7 +182,8 @@ final class PlayerService: ObservableObject {
     // AVPlayer：先落一个本地文件，再用 AVAudioEngine 按帧播放与定位。
     private var flacPlayer: FLACFilePlayer?
 
-    private var flacTimer: Timer?
+    private var flacTimer: DispatchSourceTimer?
+    private var backgroundTransitionTask: UIBackgroundTaskIdentifier = .invalid
     private var lastPlaybackCheckpoint = ContinuousClock.now
 
     /// Live playback position straight from the player, for smooth per-frame
@@ -252,6 +254,7 @@ final class PlayerService: ObservableObject {
 
     private init() {
         engine.actionAtItemEnd = .pause
+        engine.allowsExternalPlayback = false
         sleepTimer.onDeadlineReached = { [weak self] in
             self?.pause()
         }
@@ -300,8 +303,9 @@ final class PlayerService: ObservableObject {
                 // FLAC 分支有自己的时钟；AVPlayer 没有 currentItem 时 time 会停在旧值，
                 // 两个时钟同时写 progress 就是「进度条在两首歌之间闪」。
                 guard self.flacPlayer == nil else { return }
-                let seconds = time.seconds
-                guard seconds.isFinite else { return }
+                let rawSeconds = time.seconds
+                guard rawSeconds.isFinite else { return }
+                let seconds = self.duration > 0 ? min(max(0, rawSeconds), self.duration) : max(0, rawSeconds)
 
                 // 与原版一致：歌词每个 tick 都跟，进度条/锁屏按 0.45s 阈值发布。
                 self.updateLyricsCursor(at: seconds)
@@ -321,7 +325,7 @@ final class PlayerService: ObservableObject {
             }
         }
 
-        NowPlayingManager.shared.attach(to: self, avPlayer: engine)
+        NowPlayingManager.shared.attach(to: self)
 
 
         offlineActivatedScope = AccountStore.shared.offlineScope
@@ -362,8 +366,12 @@ final class PlayerService: ObservableObject {
             guard wasPlayingBeforeInterruption, options.contains(.shouldResume) else { return }
             wasPlayingBeforeInterruption = false
             try? AVAudioSession.sharedInstance().setActive(true)
-            engine.play()
             isPlaying = true
+            if let flacPlayer {
+                flacPlayer.play()
+            } else {
+                engine.play()
+            }
             NowPlayingManager.shared.updateElapsed(progress, rate: 1)
         @unknown default:
             break
@@ -445,6 +453,7 @@ final class PlayerService: ObservableObject {
         engine.pause()
         flacPlayer?.pause()
         isPlaying = false
+        endBackgroundTransitionTask()
         AudioSpectrum.shared.reset()
         NowPlayingManager.shared.updateElapsed(progress, rate: 0)
         persistState()
@@ -790,9 +799,13 @@ final class PlayerService: ObservableObject {
 
         if repeatMode == .one, !isFMMode {
             scrobbled = false
-            seek(to: 0)
-            engine.play()
             isPlaying = true
+            seek(to: 0)
+            if let flacPlayer {
+                flacPlayer.play()
+            } else {
+                engine.play()
+            }
             return
         }
         advanceToNext(userInitiated: false)
@@ -812,15 +825,29 @@ final class PlayerService: ObservableObject {
     /// 下一次解析跳过本地下载/缓存，直接走网络（手动换档位时置 true）。
     private var bypassLocalOnce = false
 
+    private func beginBackgroundTransitionTask() {
+        endBackgroundTransitionTask()
+        backgroundTransitionTask = UIApplication.shared.beginBackgroundTask(withName: "com.antunes.track-transition") { [weak self] in
+            Task { @MainActor in
+                self?.endBackgroundTransitionTask()
+            }
+        }
+    }
+
+    private func endBackgroundTransitionTask() {
+        guard backgroundTransitionTask != .invalid else { return }
+        let task = backgroundTransitionTask
+        backgroundTransitionTask = .invalid
+        UIApplication.shared.endBackgroundTask(task)
+    }
+
     private func startPlaying(_ track: Track,
                               localLease: OfflinePlaybackLease? = nil, resumeAt: TimeInterval = 0) {
-        // 切歌先把上一首彻底静音：新音源（尤其 FLAC 要先整段下载）就位前，
-        // 旧的那一路若还在响，听感就是「换了歌但声音没变」。
-        if currentTrack?.id != track.id {
-            engine.pause()
-            engine.replaceCurrentItem(with: nil)
-            stopFLAC()
-        }
+        // 后台切歌时先申请短暂后台执行租约，防止停止上一首音频引擎到新歌网络取链起播之间的空窗被系统挂起。
+        beginBackgroundTransitionTask()
+        engine.pause()
+        engine.replaceCurrentItem(with: nil)
+        stopFLAC()
         offlineScan?.cancel()
         offlineScan = nil
         offlineScanID = UUID()
@@ -902,15 +929,7 @@ final class PlayerService: ObservableObject {
                         releaseAudioCacheLease(lease)
                         return
                     }
-                    servedQuality = cached.metadata.servedQuality
-                    await installResolvedAsset(
-                        AVURLAsset(url: cached.fileURL),
-                        for: track,
-                        generation: generation,
-                        durationMS: nil,
-                        cacheLease: lease,
-                        resumeAt: resumeAt
-                    )
+                    await installCachedEntry(cached, lease: lease, for: track, generation: generation, resumeAt: resumeAt)
                     return
                 }
             } catch {
@@ -952,7 +971,7 @@ final class PlayerService: ObservableObject {
             if let urlString = data?.url {
                 resolvedURL = URL(string: urlString.replacingOccurrences(of: "http://", with: "https://"))
             }
-            resolvedServedQuality = data?.servedQualityLevel
+            resolvedServedQuality = data?.servedQualityLevel(forRequested: settingsQuality)
             resolvedIsFLAC = data?.type?.lowercased() == "flac"
         }
         guard generation == resolveGeneration else { return }
@@ -982,10 +1001,12 @@ final class PlayerService: ObservableObject {
             ToastCenter.shared.show(String(localized: "VIP 歌曲，当前为试听片段"))
         }
 
-        // 无损 / Hi-Res / 母带：换帧精确引擎（见 flacPlayer 的注释）。
+        // 无损 / Hi-Res / 母带：换帧精确边下边播引擎（见 FLACFilePlayer）。
         if resolvedIsFLAC {
-            await installFLACSource(url, for: track, generation: generation,
-                                    durationMS: data?.time, resumeAt: resumeAt)
+            let platform = QQMusicAuth.shared.trackMeta(for: track.id) != nil ? "qq" : "ne"
+            let qualityKey = resolvedServedQuality ?? settingsQuality
+            installFLACSource(url, for: track, platform: platform, quality: qualityKey,
+                              generation: generation, durationMS: data?.time, resumeAt: resumeAt)
             return
         }
 
@@ -1015,6 +1036,8 @@ final class PlayerService: ObservableObject {
         if isPlaying {
             engine.play()
             scrobbleStartIfNeeded()
+        } else {
+            endBackgroundTransitionTask()
         }
 
         if let time = data?.time, time > 0 {
@@ -1025,44 +1048,170 @@ final class PlayerService: ObservableObject {
 
     // MARK: - FLAC source
 
-    private func installFLACSource(_ url: URL, for track: Track, generation: Int,
-                                   durationMS: Int?, resumeAt: TimeInterval) async {
-        let remote = CDNHost.preferred(for: url)
+    private func isLocalFLACFile(_ url: URL, formatHint: OfflineAudioFormat? = nil) -> Bool {
+        formatHint == .flac || FLACParser.isFLACFile(at: url)
+    }
+
+    private func replacePlaybackLeases(
+        resourceLoader: CachingAudioResourceLoader? = nil,
+        cacheLease: UUID? = nil,
+        offlineLease: OfflinePlaybackLease? = nil,
+        beforeRelease: (() -> Void)? = nil
+    ) {
+        let previousResourceLoader = audioResourceLoader
+        let previousCacheLease = audioCacheLease
+        let previousOfflineLease = offlinePlaybackLease
+        if resourceLoader != nil {
+            pendingAudioResourceLoader = nil
+        }
+        audioResourceLoader = resourceLoader
+        audioCacheLease = cacheLease
+        offlinePlaybackLease = offlineLease
+        beforeRelease?()
+        previousResourceLoader?.cancel()
+        if let previousCacheLease { releaseAudioCacheLease(previousCacheLease) }
+        if let previousOfflineLease { Task { try? await OfflineStore.shared.release(previousOfflineLease) } }
+    }
+
+    private func installCachedEntry(
+        _ cached: AudioCacheEntry,
+        lease: UUID,
+        for track: Track,
+        generation: Int,
+        resumeAt: TimeInterval
+    ) async {
+        servedQuality = cached.metadata.servedQuality
+        if isLocalFLACFile(cached.fileURL) {
+            installLocalFLACFile(
+                cached.fileURL,
+                for: track,
+                generation: generation,
+                durationSeconds: nil,
+                cacheLease: lease,
+                resumeAt: resumeAt
+            )
+            return
+        }
+        await installResolvedAsset(
+            AVURLAsset(url: cached.fileURL),
+            for: track,
+            generation: generation,
+            durationMS: nil,
+            cacheLease: lease,
+            resumeAt: resumeAt
+        )
+    }
+
+    /// 本地已下载或已缓存的完整 FLAC 文件：直接原位交给 `FLACFilePlayer` 按采样帧精确调度，
+    /// 不走 `AVPlayer`（解决下载无损声画/歌词不同步），也不向 `Caches/FLAC` 额外拷贝任何字节。
+    private func installLocalFLACFile(
+        _ localURL: URL,
+        for track: Track,
+        generation: Int,
+        durationSeconds: TimeInterval?,
+        cacheLease: UUID? = nil,
+        offlineLease: OfflinePlaybackLease? = nil,
+        resumeAt: TimeInterval
+    ) {
+        guard generation == resolveGeneration else {
+            if let cacheLease { releaseAudioCacheLease(cacheLease) }
+            if let offlineLease { Task { try? await OfflineStore.shared.release(offlineLease) } }
+            return
+        }
+        engine.pause()
+        engine.replaceCurrentItem(with: nil)
+        stopFLAC()
+        replacePlaybackLeases(cacheLease: cacheLease, offlineLease: offlineLease)
+
+        // 已下载歌曲同时清理可能残留在缓存目录里的同曲副本，确保零重复占用。
+        if offlineLease != nil {
+            FLACFileStore.removeCachedCopies(forTrackID: track.id)
+            Task { try? await AudioCache.shared.remove(trackID: track.id) }
+        }
+
         do {
-            let local = try await FLACFileStore.localCopy(of: remote, trackID: track.id)
-            guard generation == resolveGeneration else { return }
-            // 同一时刻只允许一路音源：先把 AVPlayer 那条彻底停掉，
-            // 否则 mp3 还在播、FLAC 又起，就成了两首歌叠在一起。
-            engine.pause()
-            engine.replaceCurrentItem(with: nil)
-            stopFLAC()
+            try? AVAudioSession.sharedInstance().setActive(true)
             let player = FLACFilePlayer()
-            try player.load(url: local, startAt: resumeAt, autoplay: false)
             player.onEnded = { [weak self] in self?.handleItemEnded() }
+            player.onReadyToPlay = { [weak self] in
+                guard let self, self.resolveGeneration == generation else { return }
+                self.endBackgroundTransitionTask()
+                NowPlayingManager.shared.updateElapsed(self.livePlaybackTime, rate: self.isPlaying ? 1 : 0)
+            }
             player.setVolume(volume)
+            try player.load(url: localURL, startAt: resumeAt, autoplay: isPlaying)
             flacPlayer = player
-            if let ms = durationMS, ms > 0 {
-                duration = TimeInterval(ms) / 1000
-                NowPlayingManager.shared.updateMetadata(for: track, duration: duration)
+
+            let actualDuration = player.duration > 0 ? player.duration : (durationSeconds ?? 0)
+            if actualDuration > 0 {
+                duration = actualDuration
+                NowPlayingManager.shared.updateMetadata(for: track, duration: actualDuration)
             }
             if isPlaying {
-                player.play()
                 scrobbleStartIfNeeded()
             }
             startFLACTimer()
         } catch {
-            print("FLAC load failed: \(error)")
+            print("Local FLAC load failed: \(error)")
             handleUnplayable(track)
         }
     }
 
-    /// FLAC 分支的 0.2s 采样：歌词每 tick 跟，进度条/锁屏按 0.45s 阈值发布，
-    /// 与 AVPlayer 那条观察器保持同一节奏。
+    private func installFLACSource(_ url: URL, for track: Track, platform: String, quality: String,
+                                   generation: Int, durationMS: Int?, resumeAt: TimeInterval) {
+        guard generation == resolveGeneration else { return }
+        let remote = CDNHost.preferred(for: url)
+        let cacheURL = FLACFileStore.cacheURL(platform: platform, trackID: track.id, quality: quality)
+        // 同一时刻只允许一路音源：先把 AVPlayer 那条彻底停掉，
+        // 否则 mp3 还在播、FLAC 又起，就成了两首歌叠在一起。
+        engine.pause()
+        engine.replaceCurrentItem(with: nil)
+        stopFLAC()
+        replacePlaybackLeases()
+
+        try? AVAudioSession.sharedInstance().setActive(true)
+        let player = FLACFilePlayer()
+        player.onEnded = { [weak self] in self?.handleItemEnded() }
+        player.onReadyToPlay = { [weak self] in
+            guard let self, self.resolveGeneration == generation else { return }
+            self.endBackgroundTransitionTask()
+            NowPlayingManager.shared.updateElapsed(self.livePlaybackTime, rate: self.isPlaying ? 1 : 0)
+        }
+        player.onDuration = { [weak self] dur in
+            guard let self, self.resolveGeneration == generation, dur > 0 else { return }
+            self.duration = dur
+            NowPlayingManager.shared.updateMetadata(for: track, duration: dur)
+        }
+        player.onError = { [weak self] error in
+            guard let self, self.resolveGeneration == generation else { return }
+            print("FLAC stream failed: \(error)")
+            self.handleUnplayable(track)
+        }
+        player.setVolume(volume)
+        flacPlayer = player
+
+        if let ms = durationMS, ms > 0 {
+            duration = TimeInterval(ms) / 1000
+            NowPlayingManager.shared.updateMetadata(for: track, duration: duration)
+        }
+        player.loadStream(remoteURL: remote, cacheURL: cacheURL, startAt: resumeAt, autoplay: isPlaying)
+        if isPlaying {
+            scrobbleStartIfNeeded()
+        }
+        startFLACTimer()
+    }
+
+    /// FLAC 分支的 0.2s 采样：使用 GCD `DispatchSourceTimer` 保证锁屏后台也不被主 RunLoop 休眠吞掉；
+    /// 歌词每 tick 跟，进度条/锁屏按 0.45s 阈值发布，并执行完播兜底检查。
     private func startFLACTimer() {
-        flacTimer?.invalidate()
-        flacTimer = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] _ in
-            Task { @MainActor in
-                guard let self, let player = self.flacPlayer, !self.isScrubbing else { return }
+        flacTimer?.cancel()
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(deadline: .now() + 0.2, repeating: 0.2, leeway: .milliseconds(50))
+        timer.setEventHandler { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, let player = self.flacPlayer else { return }
+                player.pollCompletionIfNeeded()
+                guard self.flacPlayer === player, !self.isScrubbing else { return }
                 let seconds = player.position
                 guard seconds.isFinite else { return }
                 self.updateLyricsCursor(at: seconds)
@@ -1076,16 +1225,19 @@ final class PlayerService: ObservableObject {
                 }
             }
         }
+        timer.resume()
+        flacTimer = timer
     }
 
     private func stopFLAC() {
-        flacTimer?.invalidate()
+        flacTimer?.cancel()
         flacTimer = nil
         flacPlayer?.stop()
         flacPlayer = nil
     }
 
     private func handleUnplayable(_ track: Track) {
+        endBackgroundTransitionTask()
         consecutiveFailures += 1
         let reason = lastResolveFailure
             ?? track.playability(privilege: nil,
@@ -1150,15 +1302,7 @@ final class PlayerService: ObservableObject {
                 releaseAudioCacheLease(lease)
                 return true
             }
-            servedQuality = cached.metadata.servedQuality
-            await installResolvedAsset(
-                AVURLAsset(url: cached.fileURL),
-                for: track,
-                generation: generation,
-                durationMS: nil,
-                cacheLease: lease,
-                resumeAt: resumeAt
-            )
+            await installCachedEntry(cached, lease: lease, for: track, generation: generation, resumeAt: resumeAt)
             return true
         } catch {
             print("Audio cache fallback lookup failed: \(error)")
@@ -1233,21 +1377,13 @@ final class PlayerService: ObservableObject {
                 self?.handleItemEnded()
             }
         }
-        let previousResourceLoader = audioResourceLoader
-        let previousCacheLease = audioCacheLease
-        let previousOfflineLease = offlinePlaybackLease
-        if resourceLoader != nil {
-            pendingAudioResourceLoader = nil
+        replacePlaybackLeases(
+            resourceLoader: resourceLoader,
+            cacheLease: cacheLease,
+            offlineLease: offlineLease
+        ) { [self] in
+            engine.replaceCurrentItem(with: item)
         }
-        audioResourceLoader = resourceLoader
-        audioCacheLease = cacheLease
-        offlinePlaybackLease = offlineLease
-        engine.replaceCurrentItem(with: item)
-        previousResourceLoader?.cancel()
-        if let previousCacheLease {
-            releaseAudioCacheLease(previousCacheLease)
-        }
-        if let previousOfflineLease { Task { try? await OfflineStore.shared.release(previousOfflineLease) } }
         if resumeAt > 0 {
             // The item's own length when known; the published duration may
             // still belong to the previous song or be unknown.
@@ -1259,12 +1395,9 @@ final class PlayerService: ObservableObject {
         if isPlaying {
             engine.play()
             scrobbleStartIfNeeded()
+        } else {
+            endBackgroundTransitionTask()
         }
-        previousResourceLoader?.cancel()
-        if let previousCacheLease {
-            releaseAudioCacheLease(previousCacheLease)
-        }
-        if let previousOfflineLease { Task { try? await OfflineStore.shared.release(previousOfflineLease) } }
 
         if let durationMS, durationMS > 0 {
             duration = TimeInterval(durationMS) / 1000
@@ -1276,6 +1409,7 @@ final class PlayerService: ObservableObject {
     private func itemBecameReady(generation: Int) {
         guard generation == resolveGeneration else { return }
         consecutiveFailures = 0
+        endBackgroundTransitionTask()
     }
 
     /// An upstream stream or a cached file failed. The song gets one reload,
@@ -1477,6 +1611,17 @@ final class PlayerService: ObservableObject {
     private func playOfflineFile(_ lease: OfflinePlaybackLease, for track: Track, generation: Int,
                                  resumeAt: TimeInterval = 0) async {
         servedQuality = lease.descriptor.identity.quality
+        if isLocalFLACFile(lease.url, formatHint: lease.descriptor.identity.format) {
+            installLocalFLACFile(
+                lease.url,
+                for: track,
+                generation: generation,
+                durationSeconds: lease.descriptor.duration,
+                offlineLease: lease,
+                resumeAt: resumeAt
+            )
+            return
+        }
         await installResolvedAsset(AVURLAsset(url: lease.url), for: track, generation: generation,
                                        durationMS: Int(lease.descriptor.duration * 1000),
                                        offlineLease: lease, resumeAt: resumeAt)

@@ -338,17 +338,21 @@ struct GradientCollectionPage<Tools: View, Rows: View>: View {
 
     private func landscapeArtwork(side: CGFloat) -> some View {
         coverArt(size: CGSize(width: side, height: side))
-            .overlay(alignment: .bottom) {
-                LinearGradient(stops: [
-                    .init(color: palette.primary.opacity(0), location: 0),
-                    .init(color: palette.primary.opacity(0.70), location: 0.58),
-                    .init(color: palette.primary, location: 1)
-                ], startPoint: .top, endPoint: .bottom)
-                .frame(height: side * 0.68)
-            }
             .mask {
                 edgeFade(.leading, .trailing)
-                    .mask { edgeFade(.top, .bottom) }
+                    .mask {
+                        // 底部直接渐隐到透明，由底层统一页面背景承接，避免主题色过渡时出现分层硬边。
+                        LinearGradient(stops: [
+                            .init(color: .clear, location: 0),
+                            .init(color: .black.opacity(0.28), location: 0.022),
+                            .init(color: .black.opacity(0.55), location: 0.047),
+                            .init(color: .black.opacity(0.80), location: 0.074),
+                            .init(color: .black, location: 0.105),
+                            .init(color: .black, location: 0.32),
+                            .init(color: .black.opacity(0.30), location: 0.71),
+                            .init(color: .clear, location: 1)
+                        ], startPoint: .top, endPoint: .bottom)
+                    }
             }
     }
 
@@ -406,11 +410,18 @@ struct GradientCollectionPage<Tools: View, Rows: View>: View {
     }
 
     private var collectionCopy: some View {
-        VStack(spacing: landscapeLeftWidth == nil ? (portraitSquareCover ? 8 : 13) : 7) {
+        let titleColor: Color = if !hasPalette {
+            Color.primary
+        } else if portraitSquareCover {
+            palette.isLight ? Color.black : Color.white
+        } else {
+            palette.secondary
+        }
+        return VStack(spacing: landscapeLeftWidth == nil ? (portraitSquareCover ? 8 : 13) : 7) {
             Text(title)
                 .font(.system(size: landscapeLeftWidth == nil ? 28 : 24, weight: .bold))
                 .lineLimit(landscapeLeftWidth == nil && !portraitSquareCover ? nil : 2)
-                .foregroundStyle(portraitSquareCover ? (palette.isLight ? Color.black : Color.white) : palette.secondary)
+                .foregroundStyle(titleColor)
                 .multilineTextAlignment(.center)
                 .accessibilityAddTraits(.isHeader)
             let hasDescription = !(description ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -458,21 +469,24 @@ struct GradientCollectionPage<Tools: View, Rows: View>: View {
     }
 
     private var actionPills: some View {
-        HStack(spacing: 10) {
+        let playForeground = hasPalette ? palette.primary : Platform.windowBackgroundColor
+        let playBackground = hasPalette ? heroAccent : Color.primary.opacity(0.18)
+        let favoriteBackground = hasPalette ? palette.secondary.opacity(0.12) : Color.primary.opacity(0.08)
+        return HStack(spacing: 10) {
             Button(action: play) {
                 Image(systemName: "play.fill")
-                    .foregroundStyle(palette.primary)
+                    .foregroundStyle(playForeground)
                     .frame(width: 90, height: 44)
-                    .background(heroAccent, in: Capsule())
+                    .background(playBackground, in: Capsule())
             }
             .disabled(!canPlay)
             .opacity(canPlay ? 1 : 0.5)
             .accessibilityLabel("播放全部")
             Button { favorite?() } label: {
                 Image(systemName: isFavorite ? "heart.fill" : "heart")
-                    .foregroundStyle(isFavorite ? (Theme.isQQActive ? Theme.heartColor : palette.secondary) : Color.primary)
+                    .foregroundStyle(isFavorite ? (Theme.isQQActive ? Theme.heartColor : (hasPalette ? palette.secondary : Color.primary)) : Color.primary)
                     .frame(width: 90, height: 44)
-                    .background(palette.secondary.opacity(0.12), in: Capsule())
+                    .background(favoriteBackground, in: Capsule())
             }
             .disabled(favorite == nil)
             .opacity(favorite == nil ? 0.5 : 1)
@@ -485,19 +499,24 @@ struct GradientCollectionPage<Tools: View, Rows: View>: View {
 
     private var squarePlaylistHero: some View {
         VStack(spacing: 0) {
+            // 封面底部通过 alpha 遮罩平滑渐隐至完全透明，直接露出下方统一页面背景色，
+            // 彻底消除 SwiftUI 叠加 LinearGradient 在主题色动画/加载首帧时出现的上下分层硬边闪烁。
             coverArt(size: CGSize(width: width, height: width))
+                .mask {
+                    LinearGradient(stops: [
+                        .init(color: .black, location: 0),
+                        .init(color: .black, location: 0.54),
+                        .init(color: .black.opacity(0.86), location: 0.66),
+                        .init(color: .black.opacity(0.56), location: 0.77),
+                        .init(color: .black.opacity(0.24), location: 0.88),
+                        .init(color: .black.opacity(0.06), location: 0.95),
+                        .init(color: .clear, location: 1)
+                    ], startPoint: .top, endPoint: .bottom)
+                }
                 .overlay(alignment: .bottom) {
                     collectionCopy
                         .padding(.horizontal, 20)
                         .padding(.bottom, 14)
-                        .background {
-                            LinearGradient(stops: [
-                                .init(color: .clear, location: 0),
-                                .init(color: palette.primary.opacity(0.72), location: 0.52),
-                                .init(color: palette.primary, location: 1)
-                            ], startPoint: .top, endPoint: .bottom)
-                            .padding(.top, -10)
-                        }
                 }
             actionPills
                 .padding(.bottom, 6)
@@ -515,22 +534,30 @@ struct GradientCollectionPage<Tools: View, Rows: View>: View {
         .padding(.bottom, 12)
         .frame(maxWidth: .infinity)
         .background(alignment: .top) {
-            ZStack {
-                coverArt(size: CGSize(width: width, height: coverHeight))
-                // 竖屏：降低衔接处的底色覆盖，封面主体保留更多细节。
-                LinearGradient(stops: [
-                    .init(color: (style == .dimmed ? Color.black : palette.primary).opacity(0.28), location: 0),
-                    .init(color: .clear, location: 0.34),
-                    .init(color: palette.primary.opacity(0), location: 0.62),
-                    .init(color: palette.primary.opacity(0.06), location: 0.67),
-                    .init(color: palette.primary.opacity(0.28), location: 0.73),
-                    .init(color: palette.primary.opacity(0.60), location: 0.79),
-                    .init(color: palette.primary.opacity(0.84), location: 0.85),
-                    .init(color: palette.primary.opacity(0.96), location: 0.93),
-                    .init(color: palette.primary, location: 1)
-                ], startPoint: .top, endPoint: .bottom)
-            }
-            .frame(width: width, height: coverHeight)
+            coverArt(size: CGSize(width: width, height: coverHeight))
+                .overlay(alignment: .top) {
+                    if hasPalette {
+                        LinearGradient(stops: [
+                            .init(color: (style == .dimmed ? Color.black : palette.primary).opacity(0.28), location: 0),
+                            .init(color: .clear, location: 1)
+                        ], startPoint: .top, endPoint: .bottom)
+                        .frame(height: coverHeight * 0.34)
+                    }
+                }
+                // 竖屏：底部直接渐隐到透明，与页面统一底色严丝合缝，过渡期不会出现上下分层。
+                .mask {
+                    LinearGradient(stops: [
+                        .init(color: .black, location: 0),
+                        .init(color: .black, location: 0.62),
+                        .init(color: .black.opacity(0.94), location: 0.67),
+                        .init(color: .black.opacity(0.72), location: 0.73),
+                        .init(color: .black.opacity(0.40), location: 0.79),
+                        .init(color: .black.opacity(0.16), location: 0.85),
+                        .init(color: .black.opacity(0.04), location: 0.93),
+                        .init(color: .clear, location: 1)
+                    ], startPoint: .top, endPoint: .bottom)
+                }
+                .frame(width: width, height: coverHeight)
         }
     }
 }

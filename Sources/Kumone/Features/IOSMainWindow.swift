@@ -1269,7 +1269,7 @@ struct IOSLibraryView: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var hasUnreadMessages = false
     @State private var showQuickAccountPopover = false
-    @AppStorage("libraryOrder") private var libraryOrder = "liked,daily,recents,rank,collections,downloads,cloud"
+    @AppStorage("libraryOrder") private var libraryOrder = "liked,daily,recents,collections,downloads,cloud,rank"
     @AppStorage("libraryShowsLiked") private var libraryShowsLiked = true
     @AppStorage("libraryShowsDaily") private var libraryShowsDaily = true
     @AppStorage("libraryShowsRecents") private var libraryShowsRecents = true
@@ -1282,7 +1282,7 @@ struct IOSLibraryView: View {
 
     /// “我的音乐”那一组行的顺序与开关，读的是设置里同一批 AppStorage 键。
     private var libraryRowOrder: [String] {
-        let all = ["liked", "daily", "recents", "rank", "collections", "downloads", "cloud"]
+        let all = ["liked", "daily", "recents", "collections", "downloads", "cloud", "rank"]
         let order = libraryOrder.split(separator: ",").map(String.init)
         return all
             .sorted { (order.firstIndex(of: $0) ?? 99) < (order.firstIndex(of: $1) ?? 99) }

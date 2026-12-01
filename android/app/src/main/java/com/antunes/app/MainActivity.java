@@ -323,25 +323,34 @@ public class MainActivity extends Activity {
             actualQuality=ra.level;
         }else{
             url=api.audioURL(id,quality,submittedSession);
+            if(api.lastResolvedLevel!=null&&!api.lastResolvedLevel.isEmpty())actualQuality=api.lastResolvedLevel;
         }
         String fileKey=isQQ?("qq_"+id):String.valueOf(id);
+        String cachePrefix=isQQ?("qq_"+id):("ne_"+id);
+        String cacheKey=cachePrefix+"_"+(actualQuality==null||actualQuality.isEmpty()?"lossless":actualQuality);
         File dir=new File(getFilesDir(),"audio");if(!dir.isDirectory()&&!dir.mkdirs())throw new IOException("下载目录创建失败");
-        File tmp=new File(dir,fileKey+".part");HttpURLConnection con=(HttpURLConnection)new URL(url).openConnection();con.setInstanceFollowRedirects(false);con.setConnectTimeout(15000);con.setReadTimeout(30000);
-        if(isQQ)con.setRequestProperty("Referer","https://y.qq.com/");
+        File tmp=new File(dir,fileKey+".part");
+        HttpURLConnection con=null;
         try{
-            if(con.getResponseCode()!=200)throw new IOException("音频下载失败");
-            String type=con.getContentType();if(type!=null&&(type.contains("text")||type.contains("json")))throw new IOException("下载的内容不是音频");
-            long expected=con.getContentLengthLong();long total=0;
-            try(InputStream in=con.getInputStream();FileOutputStream out=new FileOutputStream(tmp)){byte[] buffer=new byte[32768];int n;while((n=in.read(buffer))!=-1){total+=n;if(total>600L*1024*1024)throw new IOException("音频文件过大");out.write(buffer,0,n);}out.getFD().sync();}
-            if(total<1024||(expected>0&&total!=expected))throw new IOException("音频下载不完整");
+            // 若该曲同档位已在在线播放缓存（SimpleCache）中完整落盘，直接导出转正，免重复下载并清掉缓存副本。
+            if(!PlaybackService.exportFromCacheIfComplete(this,cacheKey,tmp)){
+                con=(HttpURLConnection)new URL(url).openConnection();con.setInstanceFollowRedirects(false);con.setConnectTimeout(15000);con.setReadTimeout(30000);
+                if(isQQ)con.setRequestProperty("Referer","https://y.qq.com/");
+                if(con.getResponseCode()!=200)throw new IOException("音频下载失败");
+                String type=con.getContentType();if(type!=null&&(type.contains("text")||type.contains("json")))throw new IOException("下载的内容不是音频");
+                long expected=con.getContentLengthLong();long total=0;
+                try(InputStream in=con.getInputStream();FileOutputStream out=new FileOutputStream(tmp)){byte[] buffer=new byte[32768];int n;while((n=in.read(buffer))!=-1){total+=n;if(total>600L*1024*1024)throw new IOException("音频文件过大");out.write(buffer,0,n);}out.getFD().sync();}
+                if(total<1024||(expected>0&&total!=expected))throw new IOException("音频下载不完整");
+            }
             File audio=new File(dir,fileKey+".audio");if(!tmp.renameTo(audio))throw new IOException("音频保存失败");
+            PlaybackService.evictTrackCache(this,cachePrefix);
             track.put("quality",actualQuality);
             track.put("downloadedAt",System.currentTimeMillis());
             track.put("owner",currentDownloadOwner());
             android.util.AtomicFile metadata=new android.util.AtomicFile(new File(dir,fileKey+".json"));FileOutputStream out=metadata.startWrite();
             try{out.write(track.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));metadata.finishWrite(out);}catch(Exception e){metadata.failWrite(out);throw e;}
             return track;
-        }finally{con.disconnect();if(tmp.exists())tmp.delete();}
+        }finally{if(con!=null)con.disconnect();if(tmp.exists())tmp.delete();}
     }
     private void embedQQWebView(String requestId, JSONObject bounds){
         if(destroyed||rootContainer==null||web==null){reply(requestId,null,"页面已关闭");return;}

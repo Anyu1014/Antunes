@@ -2446,13 +2446,13 @@ struct NowPlayingScrubber: View {
         }
     }
 
-    /// 实时显示「实际在播的档位」（`servedQuality`），解析中回落到设置里的档位。
+    /// 实时显示「实际在播的档位」（`servedQuality`），解析中回落到设置里的档位；
+    /// 仅当实际档位**低于**所选档位（发生降质）时才附加「↓」。
     private var currentQualityName: String {
-        let served = player.servedQuality.flatMap(AudioQuality.init(rawValue:))
-        let name = (served ?? settings.audioQuality.normalized).displayName
-        // 网易云对没有母带/高解析授权的歌会按低一档给地址，这里把「实际比所选低」标出来，
-        // 免得让人以为切换没生效。
-        if let served, served != settings.audioQuality.normalized { return name + " ↓" }
+        let selected = settings.audioQuality.normalized
+        let served = player.servedQuality.flatMap(AudioQuality.init(rawValue:))?.normalized
+        let name = (served ?? selected).displayName
+        if let served, served.tierRank < selected.tierRank { return name + " ↓" }
         return name
     }
 

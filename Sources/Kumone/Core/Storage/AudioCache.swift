@@ -174,6 +174,20 @@ actor AudioCache {
         try enforce(maximumBytes: Int64(maximumSizeMB) * 1_000_000)
     }
 
+    /// 歌曲已进入「我的下载」后移除对应的在线播放缓存，避免双重占用空间。
+    func remove(trackID: Int) throws {
+        guard let entry = try loadEntry(trackID: trackID) else { return }
+        if leases.values.contains(entry.fileURL) {
+            clearAfterRelease.insert(entry.fileURL)
+            let meta = metadataURL(for: trackID)
+            if fileManager.fileExists(atPath: meta.path) {
+                try fileManager.removeItem(at: meta)
+            }
+        } else {
+            try removeEntry(entry)
+        }
+    }
+
     func beginWrite(
         trackID: Int,
         requestedQuality: String,

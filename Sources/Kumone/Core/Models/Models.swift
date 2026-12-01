@@ -353,19 +353,38 @@ struct SongURLData: Decodable, Hashable {
     private enum CodingKeys: String, CodingKey {
         case id, url, br, size, type, level, fee, freeTrialInfo, time, code, md5
     }
-    /// 服务端把无损以上的档位一律回成 `level: "lossless"`，但码率能看出真实情况
-    /// （实测同一首：lossless/hires/jymaster 都是同一个 1.6 Mbps 的 flac）。
-    /// 所以展示用的档位按码率推断，而不是照抄 `level`。
-    var servedQualityLevel: String {
+    /// 结合请求档位与服务端返回信息推断实际播放档位：
+    /// - 16bit/44.1~48kHz 标准无损（CD 级）码率常见在 700~1700 kbps，之前用 1.4 Mbps 阈值会把普通无损误判成 Hi-Res；
+    /// - 同时实际档位不应越过用户本次请求的档位上限（例如选「无损」时展示「无损」，不会误标成「Hi-Res ↓」）。
+    func servedQualityLevel(forRequested requested: String) -> String {
+        let reqQuality = (AudioQuality(rawValue: requested) ?? .lossless).normalized
         let format = (type ?? "").lowercased()
-        if format == "flac" || format == "ape" || format == "wav" {
-            if br >= 1_400_000 { return AudioQuality.hires.apiLevel }
-            if br >= 700_000 { return AudioQuality.lossless.apiLevel }
-            return AudioQuality.exhigh.apiLevel
+        let rawLevel = (level ?? "").lowercased()
+
+        let inferred: AudioQuality
+        if let explicit = AudioQuality(rawValue: rawLevel),
+           [.jymaster, .sky, .jyeffect, .hires].contains(explicit) {
+            inferred = explicit.normalized
+        } else if format == "flac" || format == "ape" || format == "wav" {
+            if reqQuality.tierRank >= AudioQuality.hires.tierRank && br >= 1_800_000 {
+                inferred = .hires
+            } else if br >= 600_000 || rawLevel == "lossless" {
+                inferred = .lossless
+            } else {
+                inferred = .exhigh
+            }
+        } else if br >= 256_000 || rawLevel == "exhigh" {
+            inferred = .exhigh
+        } else if br >= 160_000 || rawLevel == "higher" {
+            inferred = .higher
+        } else {
+            inferred = .standard
         }
-        if br >= 256_000 { return AudioQuality.exhigh.apiLevel }
-        if br >= 160_000 { return AudioQuality.higher.apiLevel }
-        return AudioQuality.standard.apiLevel
+
+        if inferred.tierRank > reqQuality.tierRank {
+            return reqQuality.apiLevel
+        }
+        return inferred.apiLevel
     }
 
 

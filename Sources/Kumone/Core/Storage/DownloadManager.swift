@@ -691,6 +691,21 @@ final class DownloadManager: ObservableObject {
                 await complete(job: job, descriptor: local)
                 return
             }
+            // 若该曲已在在线播放缓存（Caches/FLAC）中落盘且字节数吻合，直接迁入离线库转正，免重复下载且不留双份空间。
+            if resource.descriptor.identity.format == .flac {
+                for cachedFLAC in FLACFileStore.cachedFiles(forTrackID: job.track.id) {
+                    let size = (try? cachedFLAC.resourceValues(forKeys: [.fileSizeKey]))?.fileSize.map(Int64.init) ?? 0
+                    guard size == resource.descriptor.byteCount else { continue }
+                    if (try? await store.importDownload(at: cachedFLAC, descriptor: resource.descriptor)) != nil {
+                        if current(job) {
+                            await complete(job: job, descriptor: resource.descriptor)
+                        } else {
+                            try? await store.remove(id: resource.descriptor.identity.id)
+                        }
+                        return
+                    }
+                }
+            }
             guard current(job) else { return }
             var resumeData = await persistence.resumeData(jobID: job.id)
             guard current(job), let i = index(job.id) else { return }
@@ -847,6 +862,10 @@ final class DownloadManager: ObservableObject {
             try await persist()
             try? await persistence.saveResumeData(nil, jobID: job.id)
             if let token = job.token { await store.releaseDownloadReservation(token: token) }
+            FLACFileStore.removeCachedCopies(forTrackID: job.track.id)
+            #if os(iOS)
+            try? await AudioCache.shared.remove(trackID: job.track.id)
+            #endif
             await mergeLibraryEntry(trackID: job.track.id, scope: job.accountScope)
             guard current(job), let i = index(job.id) else { return }
             fetchMetadata(catalog.jobs[i])

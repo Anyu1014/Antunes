@@ -6,12 +6,21 @@ android {
     namespace 'com.antunes.app'
     compileSdk 36
     buildFeatures { buildConfig true }
-    defaultConfig { applicationId 'com.antunes.app'; minSdk 29; targetSdk 36; versionCode 18; versionName '2.4' }
+    defaultConfig { applicationId 'com.antunes.app'; minSdk 29; targetSdk 36; versionCode 19; versionName '2.5' }
     signingConfigs { release { if (signingFile.exists()) { storeFile rootProject.file('.signing/release.jks'); storePassword signing['storePassword']; keyAlias signing['keyAlias']; keyPassword signing['keyPassword'] } } }
     buildTypes {
         // debug 用 release 证书签名：模拟器里那份是 release 签名的旧包，这样 adb install -r 可直接覆盖、不丢登录态
         debug { if (signingFile.exists()) signingConfig signingConfigs.release }
-        release { minifyEnabled false; if (signingFile.exists()) signingConfig signingConfigs.release }
+        release {
+            minifyEnabled true
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+            if (signingFile.exists()) signingConfig signingConfigs.release
+        }
     }
     compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+}
+dependencies {
+    implementation 'androidx.media3:media3-exoplayer:1.5.1'
+    implementation 'androidx.media3:media3-datasource:1.5.1'
+    implementation 'androidx.media3:media3-database:1.5.1'
 }
