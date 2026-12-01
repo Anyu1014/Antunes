@@ -59,8 +59,18 @@ Antunes 是一个**聚合音乐客户端**：把五个平台的曲库收进同�
 
 ## 致谢
 
-- **[missuo](https://github.com/missuo)** —— [kumone](https://github.com/missuo/kumone) 作者。本项目的 iOS 端、界面设计与绝大部分业务逻辑来自他的工作；没有 kumone 就没有 Antunes。
+### 上游项目（本项目由此而来）
+
+- **[missuo](https://github.com/missuo)** —— [kumone](https://github.com/missuo/kumone) 作者。Antunes 的 iOS 端、界面设计与绝大部分业务逻辑直接来自他的工作；没有 kumone 就没有 Antunes。
 - **kumone 的贡献者与 MOE AI LLC** —— 上游协议实现、歌词与播放内核。
+
+### 参考实现（备用源码）
+
+- **[youshen2](https://github.com/youshen2)** —— [MeloX](https://github.com/youshen2/MeloX) 作者。以下部分参考了 MeloX 的实现思路：
+  - **无损播放**：用 `AVAudioEngine` + `AVAudioPlayerNode.scheduleSegment(startingFrame:)` 按帧定位，绕开系统播放器对 FLAC 的 seek 误差；
+  - **音质体系**：档位定义、按歌曲可用性逐档回退、以及「实际在播档位」与「设置档位」分开呈现；
+  - **首页推荐**：板块槽位的划分方式，以及服务端不下发某些板块时的本地兜底策略。
+  MeloX 以 GPL-3.0 发布，相关实现的使用以其许可证为前提。
 - **node-qrcode**（Ryan Day、Soldair、Enrico La Monica）—— 二维码渲染，MIT License。
 
 ## 许可证
