@@ -71,6 +71,10 @@ Antunes 是一个**聚合音乐客户端**：把五个平台的曲库收进同�
   - **音质体系**：档位定义、按歌曲可用性逐档回退、以及「实际在播档位」与「设置档位」分开呈现；
   - **首页推荐**：板块槽位的划分方式，以及服务端不下发某些板块时的本地兜底策略。
   MeloX 以 GPL-3.0 发布，相关实现的使用以其许可证为前提。
+- **[Wow-CaiCai](https://github.com/Wow-CaiCai)** —— [Coda](https://github.com/Wow-CaiCai/Coda) 作者。本项目「一处听五家」的形态参考了 Coda：
+  - **多平台聚合**：网易云音乐 / QQ 音乐 / 酷狗音乐 / 汽水音乐 / 波点音乐 收在同一个入口，多账号登录与切换；
+  - **界面组织**：首页、精选、搜索、歌单、正在播放与歌词在同一套 SwiftUI 结构下跨 Mac / iPhone / iPad 的排布方式。
+  Coda 以 AGPL-3.0-or-later 发布，相关实现的使用以其许可证为前提。
 - **node-qrcode**（Ryan Day、Soldair、Enrico La Monica）—— 二维码渲染，MIT License。
 
 ## 许可证
