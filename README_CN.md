@@ -1,5 +1,6 @@
-> [!IMPORTANT]
-> Antunes 基于 [missuo/kumone](https://github.com/missuo/kumone) 二次开发，安卓移植开发中。上游署名、许可证和历史记录保留；当前仅本地热更新，未发布安装包。
+> [!NOTE]
+> 本文件是上游 [missuo/kumone](https://github.com/missuo/kumone) 遗留的旧说明（仅 iOS/macOS），内容已过时。
+> 现在的 Antunes 是双端聚合客户端，最新说明、功能与下载请看 **[README.md](README.md)**。
 
 <div align="right">
 
