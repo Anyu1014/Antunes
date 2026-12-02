@@ -84,10 +84,15 @@ struct PlayerLyricsList: View {
                     .foregroundStyle(primaryColor.opacity(0.6))
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else {
+        } else if player.isLoadingLyrics {
             ProgressView()
                 .controlSize(.small)
                 .tint(primaryColor)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            Text("暂无歌词")
+                .font(.system(size: 15))
+                .foregroundStyle(primaryColor.opacity(0.55))
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }

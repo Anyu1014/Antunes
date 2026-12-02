@@ -48,7 +48,7 @@ struct PlaylistCreator: Codable, Hashable {
 /// field names and numeric types the service uses across endpoints.
 struct PlaylistSummary: Codable, Hashable, Identifiable {
     let id: Int
-    let name: String
+    var name: String
     var coverURL: String?
     let playCount: Int
     let trackCount: Int
@@ -107,7 +107,7 @@ struct TrackIDRef: Codable, Hashable {
 
 struct PlaylistDetail: Codable, Hashable {
     let id: Int
-    let name: String
+    var name: String
     var coverImgUrl: String?
     let creator: PlaylistCreator?
     var description: String?

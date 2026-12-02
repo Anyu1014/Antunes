@@ -182,6 +182,11 @@ public class MainActivity extends Activity {
                     case "extraLyric":result=extraAuth.fetchLyrics(a.optJSONObject("track"));break;
                     case "fallbackLyric":result=extraAuth.fetchFallbackLyrics(a.optJSONObject("track"),a.optString("source","auto"));break;
                     case "extraComments":result=extraAuth.fetchComments(a.optJSONObject("track"));break;
+                    case "extraCreatePlaylist":result=extraAuth.createPlaylist(a.optString("name",""),a.optBoolean("isPrivate",false));break;
+                    case "extraDeletePlaylist":result=extraAuth.deletePlaylist(a.optJSONObject("playlist"));break;
+                    case "extraRenamePlaylist":result=extraAuth.renamePlaylist(a.optJSONObject("playlist"),a.optString("name",""));break;
+                    case "extraPlaylistTracks":result=extraAuth.playlistTracks(a.optJSONObject("playlist"),a.optJSONArray("tracks"),a.optBoolean("add",true));break;
+                    case "extraUpdatePlaylistCover":result=extraAuth.updatePlaylistCover(a.getString("id"),a.getString("jpeg"));break;
                     case "qqLibrary":result=qqAuth.fetchLibrary();break;
                     case "qqPlaylistDetail":result=qqAuth.fetchPlaylistDetail(a.getString("id"));break;
                     case "qqLyric":result=qqAuth.fetchLyrics(a.getString("mid"));break;
@@ -408,14 +413,14 @@ public class MainActivity extends Activity {
         try{
             // 若该曲同档位已在在线播放缓存（SimpleCache）中完整落盘，直接导出转正，免重复下载并清掉缓存副本。
             if(!PlaybackService.exportFromCacheIfComplete(this,cacheKey,tmp)){
-                con=(HttpURLConnection)new URL(url).openConnection();con.setInstanceFollowRedirects(isExtra);con.setConnectTimeout(15000);con.setReadTimeout(30000);
+                con=(HttpURLConnection)new URL(url).openConnection();con.setInstanceFollowRedirects(true);con.setConnectTimeout(15000);con.setReadTimeout(30000);
                 if(isQQ)con.setRequestProperty("Referer","https://y.qq.com/");
                 if(extraHeaders!=null){for(java.util.Map.Entry<String,String> h:extraHeaders.entrySet())con.setRequestProperty(h.getKey(),h.getValue());}
-                if(con.getResponseCode()!=200)throw new IOException("音频下载失败");
+                int code=con.getResponseCode();if(code!=200&&code!=206)throw new IOException("音频下载失败");
                 String type=con.getContentType();if(type!=null&&(type.contains("text")||type.contains("json")))throw new IOException("下载的内容不是音频");
                 long expected=con.getContentLengthLong();long total=0;
                 try(InputStream in=con.getInputStream();FileOutputStream out=new FileOutputStream(tmp)){byte[] buffer=new byte[32768];int n;while((n=in.read(buffer))!=-1){total+=n;if(total>600L*1024*1024)throw new IOException("音频文件过大");out.write(buffer,0,n);}out.getFD().sync();}
-                if(total<1024||(expected>0&&total!=expected))throw new IOException("音频下载不完整");
+                if(total<4096||(expected>1024&&total<(long)(expected*0.98)))throw new IOException("音频下载不完整");
             }
             File audio=new File(dir,fileKey+".audio");if(!tmp.renameTo(audio))throw new IOException("音频保存失败");
             PlaybackService.evictTrackCache(this,cachePrefix);

@@ -544,6 +544,7 @@ final class QQMusicAuth: ObservableObject {
     private static func httpGetJSON(_ urlString: String, cookieHeader: String, referer: String) async -> [String: Any]? {
         guard let url = URL(string: urlString) else { return nil }
         var req = URLRequest(url: url, timeoutInterval: 12)
+        req.cachePolicy = .reloadIgnoringLocalCacheData
         req.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
         req.setValue(referer, forHTTPHeaderField: "Referer")
         req.setValue(apiUserAgent, forHTTPHeaderField: "User-Agent")
@@ -754,7 +755,8 @@ final class QQMusicAuth: ObservableObject {
         guard isLoggedIn else { throw AuthError.accountNotFound }
         let currentUin = activeUin.isEmpty ? "0" : activeUin
         let header = cookieHeader
-        let urlString = "https://c.y.qq.com/qzone/fcg-bin/fcg_ucc_getcdinfo_byids_cp.fcg?type=1&json=1&utf8=1&onlysong=0&new_format=1&disstid=\(dissid)&loginUin=\(currentUin)&hostUin=0&format=json&inCharset=utf8&outCharset=utf-8&notice=0&platform=yqq.json&needNewCode=0"
+        let bust = Int(Date().timeIntervalSince1970 * 1000)
+        let urlString = "https://c.y.qq.com/qzone/fcg-bin/fcg_ucc_getcdinfo_byids_cp.fcg?type=1&json=1&utf8=1&onlysong=0&new_format=1&disstid=\(dissid)&loginUin=\(currentUin)&hostUin=0&format=json&inCharset=utf8&outCharset=utf-8&notice=0&platform=yqq.json&needNewCode=0&_=\(bust)"
         guard let root = await Self.httpGetJSON(urlString, cookieHeader: header, referer: "https://y.qq.com/n/yqq/playlist"),
               let cdlist = root["cdlist"] as? [[String: Any]],
               let cd = cdlist.first
@@ -851,6 +853,36 @@ final class QQMusicAuth: ObservableObject {
 
     func resolveAudioURL(songmid: String, mediaMid: String, preferredQuality: String) async -> URL? {
         await resolveAudio(songmid: songmid, mediaMid: mediaMid, preferredQuality: preferredQuality)?.url
+    }
+
+    func downloadResource(track: Track, level: String, accountScope: String) async throws -> OfflineAudioResource {
+        guard let meta = trackMeta(for: track.id),
+              let resolved = await resolveAudio(songmid: meta.mid, mediaMid: meta.mediaMid, preferredQuality: level) else {
+            throw OfflineAudioError.unavailable
+        }
+        let ext = resolved.fileType.lowercased()
+        let format = OfflineAudioFormat(rawValue: ext) ?? (ext == "flac" ? .flac : (ext == "m4a" || ext == "aac" ? .m4a : .mp3))
+        var byteCount: Int64 = 1
+        var headReq = URLRequest(url: resolved.url, timeoutInterval: 8)
+        headReq.httpMethod = "HEAD"
+        headReq.setValue("https://y.qq.com/", forHTTPHeaderField: "Referer")
+        if let (_, resp) = try? await URLSession.shared.data(for: headReq),
+           let http = resp as? HTTPURLResponse,
+           http.expectedContentLength > 0 {
+            byteCount = http.expectedContentLength
+        }
+        let md5 = Data("qq:\(track.id):\(meta.mid):\(level)".utf8).md5Hex().lowercased()
+        let duration = track.duration > 0 ? track.duration : 1
+        let identity = OfflineAudioIdentity(
+            accountScope: accountScope,
+            trackID: track.id,
+            source: Upstream.tag,
+            quality: resolved.level.isEmpty ? level : resolved.level,
+            format: format,
+            contentMD5: md5
+        )
+        let descriptor = OfflineAudioDescriptor(identity: identity, byteCount: byteCount, duration: duration)
+        return OfflineAudioResource(descriptor: descriptor, url: resolved.url)
     }
 
     private static func isReachableAudioURL(_ url: URL) async -> Bool {
@@ -2081,6 +2113,95 @@ final class QQMusicAuth: ObservableObject {
             throw NSError(domain: "QQMusicAuth", code: -1, userInfo: [NSLocalizedDescriptionKey: "QQ 音乐保存歌单信息失败"])
         }
         await refreshLibrary()
+    }
+
+    func resolveDirID(forPlaylistID playlistID: Int) -> Int {
+        let idStr = String(playlistID)
+        if let liked = likedPlaylist, (liked.id == idStr || liked.dirid == playlistID) {
+            return liked.dirid > 0 ? liked.dirid : 201
+        }
+        if let hit = createdPlaylists.first(where: { $0.id == idStr || $0.dirid == playlistID }), hit.dirid > 0 {
+            return hit.dirid
+        }
+        return playlistID == 201 ? 201 : 0
+    }
+
+    func invalidatePlaylistDetailCache(id: String) {
+        playlistDetailMemoryCache.removeValue(forKey: id)
+        try? FileManager.default.removeItem(at: Self.playlistCacheDir.appendingPathComponent("\(id).json"))
+    }
+
+    func removeCachedTrack(playlistID: String, trackID: Int) {
+        if let existing = cachedPlaylistDetail(id: playlistID) {
+            let filtered = existing.tracks.filter { $0.id != trackID }
+            storePlaylistDetailCache(
+                id: playlistID,
+                detail: PlaylistDetail(tracks: filtered, playCount: existing.playCount, description: existing.description)
+            )
+        }
+    }
+
+    func updatePlaylistTracks(playlistID: Int, songIDs: [Int], adding: Bool) async throws {
+        guard isLoggedIn else { throw AuthError.missingCredential(fromWeb: false) }
+        let validSongs = songIDs.filter { $0 > 0 }
+        guard !validSongs.isEmpty else {
+            throw NSError(domain: "QQMusicAuth", code: -1, userInfo: [NSLocalizedDescriptionKey: "未找到可操作的歌曲"])
+        }
+        var dirid = resolveDirID(forPlaylistID: playlistID)
+        if dirid <= 0 {
+            await refreshLibrary()
+            dirid = resolveDirID(forPlaylistID: playlistID)
+        }
+        guard dirid > 0 else {
+            throw NSError(domain: "QQMusicAuth", code: -1, userInfo: [NSLocalizedDescriptionKey: "未找到该 QQ 音乐歌单目录编号"])
+        }
+        let tid: Int = {
+            let idStr = String(playlistID)
+            if let hit = createdPlaylists.first(where: { $0.id == idStr || $0.dirid == dirid }), let t = Int(hit.id) {
+                return t
+            }
+            if let liked = likedPlaylist, (liked.id == idStr || dirid == 201), let t = Int(liked.id) {
+                return t
+            }
+            return playlistID != dirid ? playlistID : 0
+        }()
+        let vSongInfo = validSongs.map { ["songId": $0, "songType": 0] }
+        let payload: [String: Any] = [
+            "comm": androidComm(),
+            "req_0": [
+                "module": "music.musicasset.PlaylistDetailWrite",
+                "method": adding ? "AddSonglist" : "DelSonglist",
+                "param": [
+                    "dirId": dirid,
+                    "tid": tid,
+                    "bFmtUtf8": true,
+                    "v_songInfo": vSongInfo,
+                ],
+            ],
+        ]
+        guard let res = await postMusicu(payload),
+              let req0 = res["req_0"] as? [String: Any],
+              (req0["code"] as? Int ?? -1) == 0,
+              ((req0["data"] as? [String: Any])?["retCode"] as? Int ?? 0) == 0
+        else {
+            throw NSError(domain: "QQMusicAuth", code: -1, userInfo: [NSLocalizedDescriptionKey: adding ? "添加到 QQ 音乐歌单失败" : "从 QQ 音乐歌单移除失败"])
+        }
+        let pidStr = tid > 0 ? String(tid) : String(playlistID)
+        if adding {
+            invalidatePlaylistDetailCache(id: pidStr)
+            if String(playlistID) != pidStr { invalidatePlaylistDetailCache(id: String(playlistID)) }
+        } else {
+            for sid in validSongs {
+                removeCachedTrack(playlistID: pidStr, trackID: sid)
+                if String(playlistID) != pidStr { removeCachedTrack(playlistID: String(playlistID), trackID: sid) }
+            }
+        }
+        if dirid == 201 {
+            for sid in validSongs {
+                if adding { likedTrackIDs.insert(sid) } else { likedTrackIDs.remove(sid) }
+            }
+        }
+        Task { await self.refreshLibrary() }
     }
 
     static let likedLocalNotice = "由于官方收藏音乐没有封面和简介，但仍您可在以下用户名旁的箭头处修改封面和简介，您上传的封面和简介仅留存用作个人的歌单美化"

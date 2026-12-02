@@ -34,6 +34,7 @@ struct QQPlaylistDetailView: View {
     @State private var containerSize: CGSize = .zero
     @State private var isSelecting = false
     @State private var selectedIDs: Set<Int> = []
+    @State private var manualOrder: [Int] = []
     @State private var addSelectionToPlaylist = false
     @State private var locateTrackID: Int?
     @State private var locateRequest = 0
@@ -90,6 +91,34 @@ struct QQPlaylistDetailView: View {
         _playCount = State(initialValue: cached?.playCount ?? 0)
         _descriptionText = State(initialValue: liked ? auth.localPlaylistDescription(playlistID: playlist.id) : (cached?.description ?? ""))
         _isSubscribed = State(initialValue: auth.collectedPlaylists.contains { $0.id == playlist.id })
+        let orderKey = Self.manualOrderKey(uin: auth.uin, playlistID: playlist.id)
+        _manualOrder = State(initialValue: UserDefaults.standard.array(forKey: orderKey) as? [Int] ?? [])
+    }
+
+    private static func manualOrderKey(uin: String, playlistID: String) -> String {
+        let scope = uin.isEmpty ? "qq:0" : "qq:\(uin)"
+        return "playlistOrder.\(scope).\(playlistID)"
+    }
+
+    private var orderedTracks: [Track] {
+        guard !manualOrder.isEmpty else { return tracks }
+        let rank = Dictionary(manualOrder.enumerated().map { ($0.element, $0.offset) }, uniquingKeysWith: min)
+        let ranked = tracks.filter { rank[$0.id] != nil }.sorted { rank[$0.id, default: 0] < rank[$1.id, default: 0] }
+        var iterator = ranked.makeIterator()
+        return tracks.map { track in rank[track.id] == nil ? track : iterator.next() ?? track }
+    }
+
+    private func moveTrack(_ id: Int, relativeTo target: Int, after: Bool) {
+        guard id != target, !isLoading else { return }
+        let current = orderedTracks
+        guard let from = current.firstIndex(where: { $0.id == id }) else { return }
+        var order = current.map(\.id)
+        order.remove(at: from)
+        guard let index = order.firstIndex(of: target) else { return }
+        order.insert(id, at: index + (after ? 1 : 0))
+        guard order != current.map(\.id) else { return }
+        manualOrder = order
+        UserDefaults.standard.set(order, forKey: Self.manualOrderKey(uin: qqAuth.uin, playlistID: playlist.id))
     }
 
     private var isLandscape: Bool {
@@ -101,9 +130,10 @@ struct QQPlaylistDetailView: View {
     }
 
     private var filteredTracks: [Track] {
+        let base = orderedTracks
         let q = filterText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !q.isEmpty else { return tracks }
-        return tracks.filter {
+        guard !q.isEmpty else { return base }
+        return base.filter {
             $0.name.lowercased().contains(q)
                 || $0.artistNames.lowercased().contains(q)
                 || $0.album.name.lowercased().contains(q)
@@ -111,7 +141,7 @@ struct QQPlaylistDetailView: View {
     }
 
     private var selectedTrackList: [Track] {
-        tracks.filter { selectedIDs.contains($0.id) }
+        orderedTracks.filter { selectedIDs.contains($0.id) }
     }
 
     var body: some View {
@@ -203,7 +233,7 @@ struct QQPlaylistDetailView: View {
                 editDescription: isOwnPlaylist ? { openEditor() } : nil,
                 isFavorite: isSubscribed,
                 canPlay: !tracks.isEmpty,
-                play: { player.play(tracks: tracks, source: .none) },
+                play: { player.play(tracks: orderedTracks, source: .none) },
                 favorite: (!isOwnPlaylist && !playlist.isToplist) ? { toggleFavorite() } : nil,
                 search: {
                     withAnimation(AppAnimation.standard) {
@@ -306,13 +336,25 @@ struct QQPlaylistDetailView: View {
             EmptyStateView(icon: "music.note.list", title: filterText.isEmpty ? "暂无歌曲" : "没有匹配的歌曲")
                 .frame(minHeight: 200)
         } else {
+            #if os(iOS)
+            let move: ((Int, Int, Bool) -> Void)? = isSelecting && !isLoading
+                ? { moveTrack($0, relativeTo: $1, after: $2) } : nil
+            #else
+            let move: ((Int, Int, Bool) -> Void)? = nil
+            #endif
             TrackListView(
                 tracks: displayed,
                 showRank: playlist.isToplist,
                 source: .none,
+                removableFromPlaylistID: isOwnPlaylist ? (Int(playlist.id) ?? (playlist.dirid > 0 ? playlist.dirid : nil)) : nil,
+                onRemoved: isOwnPlaylist ? { removed in
+                    tracks.removeAll { $0.id == removed.id }
+                    qqAuth.removeCachedTrack(playlistID: cacheKey, trackID: removed.id)
+                } : nil,
                 selection: isSelecting ? $selectedIDs : nil,
+                onMove: move,
                 layout: .stack,
-                queue: tracks
+                queue: orderedTracks
             )
             .padding(.horizontal, 6)
         }
@@ -432,7 +474,7 @@ struct QQPlaylistDetailView: View {
             } else {
                 HStack(spacing: 10) {
                     Button {
-                        player.play(tracks: tracks, source: .none)
+                        player.play(tracks: orderedTracks, source: .none)
                     } label: {
                         HStack(spacing: 6) {
                             Image(systemName: "play.fill")

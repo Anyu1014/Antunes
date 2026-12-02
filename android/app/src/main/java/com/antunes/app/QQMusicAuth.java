@@ -778,7 +778,8 @@ final class QQMusicAuth {
         }
         String url = "https://c.y.qq.com/qzone/fcg-bin/fcg_ucc_getcdinfo_byids_cp.fcg?type=1&json=1&utf8=1&onlysong=0&new_format=1&disstid="
             + dissid + "&loginUin=" + (currentUin.isEmpty() ? "0" : currentUin)
-            + "&hostUin=0&format=json&inCharset=utf8&outCharset=utf-8&notice=0&platform=yqq.json&needNewCode=0";
+            + "&hostUin=0&format=json&inCharset=utf8&outCharset=utf-8&notice=0&platform=yqq.json&needNewCode=0&_="
+            + System.currentTimeMillis();
         JSONObject res = httpGetJson(url, cookieHeader, "https://y.qq.com/n/yqq/playlist");
         JSONArray cdlist = res != null ? res.optJSONArray("cdlist") : null;
         JSONObject cd = cdlist != null && cdlist.length() > 0 ? cdlist.optJSONObject(0) : null;

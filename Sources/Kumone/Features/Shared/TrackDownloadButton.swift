@@ -84,7 +84,10 @@ struct TrackDownloadButton: View {
             confirmRemoval = true
             return
         }
-        guard account.isLoggedIn else { openLogin(); return }
+        guard account.canDownload else { openLogin(); return }
+        if downloads.accountScope == nil, let scope = account.offlineScope {
+            downloads.activate(accountScope: scope)
+        }
         let jobID = state.jobID
         if isActive, let jobID { submit { await downloads.cancel(jobID) }; return }
         MeteredDownloadCenter.shared.request(bulk: false, count: 1, network: downloads.network) { metered in

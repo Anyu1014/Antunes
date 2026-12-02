@@ -504,7 +504,10 @@ struct TrackDownloadActions: View {
     }
 
     private func enqueue() {
-        guard account.isLoggedIn else { openLogin(); return }
+        guard account.canDownload else { openLogin(); return }
+        if downloads.accountScope == nil, let scope = account.offlineScope {
+            downloads.activate(accountScope: scope)
+        }
         MeteredDownloadCenter.shared.request(bulk: false, count: 1, network: downloads.network) { metered in
             Task { await downloads.enqueue(track: track, quality: settings.downloadQuality.rawValue, allowsMetered: metered) }
         }
@@ -624,7 +627,10 @@ struct DownloadCollectionButton: View {
     private func activate() {
         guard !isSubmitting, !isRemoving else { return }
         if !isActive && !canResume && isComplete { requestRemoval(); return }
-        guard account.isLoggedIn else { openLogin(); return }
+        guard account.canDownload else { openLogin(); return }
+        if downloads.accountScope == nil, let scope = account.offlineScope {
+            downloads.activate(accountScope: scope)
+        }
         if isActive {
             isSubmitting = true
             Task { [scope = downloads.accountScope] in

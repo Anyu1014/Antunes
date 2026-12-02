@@ -719,21 +719,31 @@ struct PlaylistDetailView: View {
 
     #if os(iOS)
     private func playlistDescriptionSheet(_ detail: PlaylistDetail) -> some View {
+        let isExtra = ExtraPlatformAuthStore.shared.isLoggedIn
         let owner = account.authenticatedAccountID
         let scope = account.offlineScope
         let binding = MusicClient.shared.authenticationFingerprint
-        let editable = isOwnPlaylist && owner != nil && scope != nil && binding != nil
+        let editable = isOwnPlaylist && owner != nil && scope != nil && (isExtra || binding != nil)
+        let localBeautifyNote = isExtra ? ExtraPlatformAuthStore.localBeautifyNotice : nil
         let deleteAction: (@MainActor () async throws -> Void)?
         if editable && detail.specialType != 5 {
             deleteAction = {
-                guard let scope, let binding, owner == account.authenticatedAccountID,
-                      scope == account.offlineScope, binding == MusicClient.shared.authenticationFingerprint else {
-                    throw MusicAPIError.needLogin
+                if isExtra {
+                    guard owner == account.authenticatedAccountID, scope == account.offlineScope else {
+                        throw MusicAPIError.needLogin
+                    }
+                    try await MusicAPI.deletePlaylist(id: playlistID, binding: nil)
+                } else {
+                    guard let binding, owner == account.authenticatedAccountID,
+                          scope == account.offlineScope, binding == MusicClient.shared.authenticationFingerprint else {
+                        throw MusicAPIError.needLogin
+                    }
+                    try await MusicAPI.deletePlaylist(id: playlistID, binding: binding)
                 }
-                try await MusicAPI.deletePlaylist(id: playlistID, binding: binding)
-                await PlaylistSnapshotStore.shared.removePlaylist(id: playlistID, scope: scope)
-                guard owner == account.authenticatedAccountID, scope == account.offlineScope,
-                      binding == MusicClient.shared.authenticationFingerprint else { return }
+                if let scope {
+                    await PlaylistSnapshotStore.shared.removePlaylist(id: playlistID, scope: scope)
+                }
+                guard owner == account.authenticatedAccountID, scope == account.offlineScope else { return }
                 account.userPlaylists.removeAll { $0.id == playlistID }
                 playlistWasDeleted = true
                 showFullDescription = false
@@ -742,26 +752,46 @@ struct PlaylistDetailView: View {
         } else {
             deleteAction = nil
         }
-        return PlaylistDescriptionSheet(detail: detail, editable: editable, onDelete: deleteAction, onSave: { description, jpeg in
-            guard editable, let scope, let binding, owner == account.authenticatedAccountID,
-                  scope == account.offlineScope, binding == MusicClient.shared.authenticationFingerprint else {
-                throw MusicAPIError.needLogin
+        return PlaylistDescriptionSheet(
+            detail: detail,
+            editable: editable,
+            localBeautifyNote: localBeautifyNote,
+            onDelete: deleteAction,
+            onSave: { newName, description, jpeg in
+                guard editable, let scope, owner == account.authenticatedAccountID,
+                      scope == account.offlineScope, (isExtra || binding == MusicClient.shared.authenticationFingerprint) else {
+                    throw MusicAPIError.needLogin
+                }
+                var updatedName: String?
+                if let newName {
+                    updatedName = try await MusicAPI.renamePlaylist(id: playlistID, name: newName, binding: binding)
+                }
+                var coverURL: String?
+                if isExtra {
+                    if let description {
+                        ExtraPlatformAuthStore.shared.saveLocalPlaylistDescription(playlistID: playlistID, description: description)
+                    }
+                    if let jpeg {
+                        coverURL = try ExtraPlatformAuthStore.shared.saveLocalPlaylistCover(playlistID: playlistID, jpeg: jpeg)
+                    }
+                } else if let binding {
+                    if let description {
+                        try await MusicAPI.updatePlaylistDescription(id: playlistID, description: description, binding: binding)
+                    }
+                    if let jpeg {
+                        coverURL = try await MusicAPI.updatePlaylistCover(id: playlistID, jpeg: jpeg, binding: binding)
+                    }
+                }
+                guard owner == account.authenticatedAccountID, scope == account.offlineScope,
+                      (isExtra || binding == MusicClient.shared.authenticationFingerprint) else { throw CancellationError() }
+                if let index = account.userPlaylists.firstIndex(where: { $0.id == playlistID }) {
+                    if let updatedName { account.userPlaylists[index].name = updatedName }
+                    if let coverURL { account.userPlaylists[index].coverURL = coverURL }
+                }
+                await model.applyEditedMetadata(name: updatedName, description: description, coverURL: coverURL, scope: scope)
+                return coverURL
             }
-            var coverURL: String?
-            if let description {
-                try await MusicAPI.updatePlaylistDescription(id: playlistID, description: description, binding: binding)
-            }
-            if let jpeg {
-                coverURL = try await MusicAPI.updatePlaylistCover(id: playlistID, jpeg: jpeg, binding: binding)
-            }
-            guard owner == account.authenticatedAccountID, scope == account.offlineScope,
-                  binding == MusicClient.shared.authenticationFingerprint else { throw CancellationError() }
-            if let coverURL, let index = account.userPlaylists.firstIndex(where: { $0.id == playlistID }) {
-                account.userPlaylists[index].coverURL = coverURL
-            }
-            await model.applyEditedMetadata(description: description, coverURL: coverURL, scope: scope)
-            return coverURL
-        })
+        )
     }
     #endif
 
@@ -1194,9 +1224,12 @@ private struct HeaderStuckKey: PreferenceKey {
 #if os(iOS)
 private struct PlaylistDescriptionSheet: View {
     let editable: Bool
+    let localBeautifyNote: String?
     let onDelete: (@MainActor () async throws -> Void)?
-    let onSave: @MainActor (String?, Data?) async throws -> String?
+    let onSave: @MainActor (String?, String?, Data?) async throws -> String?
     @Environment(\.dismiss) private var dismiss
+    @State private var originalName: String
+    @State private var nameDraft: String
     @State private var original: String
     @State private var draft: String
     @State private var coverURL: String?
@@ -1206,11 +1239,15 @@ private struct PlaylistDescriptionSheet: View {
     @State private var message = ""
     @State private var confirmDeletion = false
 
-    init(detail: PlaylistDetail, editable: Bool, onDelete: (@MainActor () async throws -> Void)?,
-         onSave: @escaping @MainActor (String?, Data?) async throws -> String?) {
+    init(detail: PlaylistDetail, editable: Bool, localBeautifyNote: String? = nil,
+         onDelete: (@MainActor () async throws -> Void)?,
+         onSave: @escaping @MainActor (String?, String?, Data?) async throws -> String?) {
         self.editable = editable
+        self.localBeautifyNote = localBeautifyNote
         self.onDelete = onDelete
         self.onSave = onSave
+        _originalName = State(initialValue: detail.name)
+        _nameDraft = State(initialValue: detail.name)
         _original = State(initialValue: detail.description ?? "")
         _draft = State(initialValue: detail.description ?? "")
         _coverURL = State(initialValue: detail.coverImgUrl)
@@ -1221,7 +1258,11 @@ private struct PlaylistDescriptionSheet: View {
             Group {
                 if editable {
                     Form {
-                        Section("歌单封面") {
+                        Section("歌单名称") {
+                            TextField("输入歌单名称", text: $nameDraft)
+                                .disabled(busy)
+                        }
+                        Section {
                             HStack {
                                 Group {
                                     if let jpeg, let image = UIImage(data: jpeg) {
@@ -1237,12 +1278,20 @@ private struct PlaylistDescriptionSheet: View {
                                 }
                                 .disabled(busy)
                             }
+                        } header: {
+                            Text("歌单封面")
                         }
-                        Section("歌单简介") {
+                        Section {
                             TextEditor(text: $draft)
                                 .frame(minHeight: 112)
                                 .accessibilityLabel("歌单简介")
                                 .disabled(busy)
+                        } header: {
+                            Text("歌单简介")
+                        } footer: {
+                            if let localBeautifyNote {
+                                Text(localBeautifyNote)
+                            }
                         }
                         if busy { ProgressView() }
                         if !message.isEmpty {
@@ -1265,7 +1314,7 @@ private struct PlaylistDescriptionSheet: View {
                 Button("确认删除", role: .destructive) { deletePlaylist() }
                 Button("取消", role: .cancel) {}
             } message: {
-                Text("这会删除网易云音乐上的歌单，无法撤销。")
+                Text("这会删除该平台上的歌单，无法撤销。")
             }
             .toolbar {
                 ToolbarItem(placement: .primaryAction) {
@@ -1308,9 +1357,15 @@ private struct PlaylistDescriptionSheet: View {
 
     private func finish() {
         guard !busy else { return }
+        let trimmedName = nameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let changedName: String? = editable && trimmedName != originalName ? trimmedName : nil
+        if changedName != nil, trimmedName.isEmpty {
+            message = "歌单名称不能为空"
+            return
+        }
         let description = editable && draft != original ? draft : nil
         let jpeg = editable ? self.jpeg : nil
-        guard description != nil || jpeg != nil else { dismiss(); return }
+        guard changedName != nil || description != nil || jpeg != nil else { dismiss(); return }
         if let description, description.utf16.count > 1000 {
             message = "歌单简介最多 1000 字符"
             return
@@ -1320,12 +1375,16 @@ private struct PlaylistDescriptionSheet: View {
         Task {
             defer { busy = false }
             do {
+                if let changedName {
+                    _ = try await onSave(changedName, nil, nil)
+                    originalName = changedName
+                }
                 if let description {
-                    _ = try await onSave(description, nil)
+                    _ = try await onSave(nil, description, nil)
                     original = description
                 }
                 if let jpeg {
-                    coverURL = try await onSave(nil, jpeg)
+                    coverURL = try await onSave(nil, nil, jpeg)
                     self.jpeg = nil
                 }
                 dismiss()

@@ -361,7 +361,7 @@ struct TrackRow: View {
             .opacity(liked || isHovering ? 1 : 0)
 
             #if os(iOS)
-            if style == .full, downloadState.isDownloaded {
+            if downloadState.isDownloaded {
                 Image(systemName: "arrow.down.circle.fill")
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(.secondary)
@@ -845,7 +845,15 @@ struct AddToPlaylistSheet: View {
         self.centered = centered
     }
 
+    private struct PickerPlaylist: Identifiable {
+        let id: Int
+        let name: String
+        let coverURL: String?
+        let trackCount: Int
+    }
+
     @EnvironmentObject private var account: AccountStore
+    @ObservedObject private var qqAuth = QQMusicAuth.shared
     @Environment(\.dismiss) private var dismiss
     @State private var newName = ""
     @State private var creating = false
@@ -853,6 +861,21 @@ struct AddToPlaylistSheet: View {
     @State private var statusMessage: String?
 
     private var isBusy: Bool { creating || busyPlaylistID != nil }
+    private var targetPlaylists: [PickerPlaylist] {
+        if qqAuth.isActivePlatform {
+            var list: [QQMusicAuth.PlaylistSummary] = []
+            if let liked = qqAuth.likedPlaylist { list.append(liked) }
+            list.append(contentsOf: qqAuth.createdPlaylists)
+            return list.compactMap { p in
+                let pid = Int(p.id) ?? p.dirid
+                guard pid > 0 else { return nil }
+                return PickerPlaylist(id: pid, name: p.name, coverURL: p.coverURL.isEmpty ? nil : p.coverURL, trackCount: p.trackCount)
+            }
+        }
+        return account.createdPlaylists.map {
+            PickerPlaylist(id: $0.id, name: $0.name, coverURL: $0.coverURL, trackCount: $0.trackCount)
+        }
+    }
 
     @ViewBuilder
     var body: some View {
@@ -936,14 +959,14 @@ struct AddToPlaylistSheet: View {
                     .accessibilityIdentifier("addToPlaylistStatus")
             }
             Divider().opacity(0.4)
-            if account.createdPlaylists.isEmpty {
+            if targetPlaylists.isEmpty {
                 EmptyStateView(icon: "music.note.list", title: "还没有创建歌单")
                     .frame(height: min(200, listHeight))
                     .clipped()
             } else {
                 ScrollView {
                     LazyVStack(spacing: 1) {
-                        ForEach(account.createdPlaylists) { playlist in
+                        ForEach(targetPlaylists) { playlist in
                             Button {
                                 add(to: playlist)
                             } label: {
@@ -1031,7 +1054,7 @@ struct AddToPlaylistSheet: View {
             .disabled(newName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isBusy)
     }
 
-    private func add(to playlist: PlaylistSummary) {
+    private func add(to playlist: PickerPlaylist) {
         guard !isBusy, !tracks.isEmpty else { return }
         statusMessage = nil
         busyPlaylistID = playlist.id

@@ -637,11 +637,27 @@ enum MusicAPI {
 
     @discardableResult
     static func createPlaylist(name: String, isPrivate: Bool) async throws -> Int? {
+        if await MainActor.run(body: { QQMusicAuth.shared.isActivePlatform }) {
+            let created = try await QQMusicAuth.shared.createPlaylist(name: name)
+            return Int(created.id) ?? created.dirid
+        }
         if await ExtraPlatformRouter.shared.activePlatform != nil {
             return try await ExtraPlatformRouter.shared.createPlaylist(name: name, isPrivate: isPrivate)
         }
         return try await eapi(PlaylistCreateResponse.self, "/playlist/create",
                        ["name": name, "privacy": isPrivate ? 10 : 0, "type": "NORMAL"]).id
+    }
+
+    @discardableResult
+    static func renamePlaylist(id: Int, name: String, binding: String? = nil) async throws -> String {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { throw MusicAPIError.business(code: 400, message: "歌单名称不能为空") }
+        if await ExtraPlatformRouter.shared.activePlatform != nil {
+            return try await ExtraPlatformRouter.shared.renamePlaylist(id: id, name: trimmed)
+        }
+        _ = try await eapi(CodeOnly.self, "/playlist/name/update", ["id": id, "name": trimmed],
+                           requiringAuthentication: binding)
+        return trimmed
     }
 
     static func updatePlaylistDescription(id: Int, description: String, binding: String) async throws {
@@ -769,6 +785,14 @@ enum MusicAPI {
     }
 
     static func playlistTracks(op: String, playlistID: Int, trackIDs: [Int]) async throws {
+        if await MainActor.run(body: { QQMusicAuth.shared.isActivePlatform }) {
+            try await QQMusicAuth.shared.updatePlaylistTracks(playlistID: playlistID, songIDs: trackIDs, adding: op == "add")
+            return
+        }
+        if await ExtraPlatformRouter.shared.activePlatform != nil {
+            try await ExtraPlatformRouter.shared.playlistTracks(op: op, playlistID: playlistID, trackIDs: trackIDs)
+            return
+        }
         let ids = "[" + trackIDs.map(String.init).joined(separator: ",") + "]"
         let data = try await client.eapi("/playlist/manipulate/tracks",
                                          ["op": op, "pid": playlistID, "trackIds": ids, "imme": "true"])
@@ -840,6 +864,12 @@ enum MusicAPI {
     /// jar without reading or changing the listener's current login.
     static func songDownloadResource(track: Track, level: String, accountScope: String,
                                      client: MusicClient = .shared) async throws -> OfflineAudioResource {
+        let isQQ = await MainActor.run {
+            QQMusicAuth.shared.isActivePlatform || QQMusicAuth.shared.trackMeta(for: track.id) != nil
+        }
+        if isQQ {
+            return try await QQMusicAuth.shared.downloadResource(track: track, level: level, accountScope: accountScope)
+        }
         if await ExtraPlatformRouter.shared.activePlatform != nil {
             return try await ExtraPlatformRouter.shared.downloadResource(track: track, level: level, accountScope: accountScope)
         }
@@ -870,13 +900,13 @@ enum MusicAPI {
         components.scheme = "https"
         guard let url = components.url else { throw OfflineAudioError.invalidResource }
         // Some download responses omit time, and some songs (cloud drive,
-        // simplified entries) omit dt. Whichever is known supplies the duration;
-        // when both are, they must agree, which also rejects a trial URL.
+        // simplified entries) omit dt or carry slightly different durations.
+        // Only reject obvious short trial clips.
         let responseDuration = data.time > 0 ? Double(data.time) / 1000 : 0
-        if responseDuration > 0, track.duration > 0, abs(responseDuration - track.duration) > max(2, track.duration * 0.03) {
+        if !track.isCloud, responseDuration > 0, track.duration > 90, responseDuration < 60 {
             throw OfflineAudioError.invalidAudio
         }
-        let duration = track.duration > 0 ? track.duration : responseDuration
+        let duration = responseDuration > 0 ? responseDuration : track.duration
         guard duration > 0 else { throw OfflineAudioError.unavailable }
         let identity = OfflineAudioIdentity(accountScope: accountScope, trackID: track.id, source: Upstream.tag,
                                             quality: quality, format: format, contentMD5: md5)

@@ -1,6 +1,9 @@
 import Combine
 import Foundation
 import Security
+#if canImport(UIKit)
+import UIKit
+#endif
 
 /// 酷狗音乐 / 汽水音乐 / 波点音乐 的统一多账号存储与激活管理器。
 /// 与 `AccountStore`（网易云）和 `QQMusicAuth`（QQ 音乐）共享全局 5 槽位池（允许单平台多账号），
@@ -397,5 +400,108 @@ final class ExtraPlatformAuthStore: ObservableObject {
             status = SecItemAdd(add as CFDictionary, nil)
         }
         return status == errSecSuccess
+    }
+
+    // MARK: - Local Playlist Beautification (Cover & Description)
+
+    static let localBeautifyNotice = "由于官方歌单暂不支持修改封面和简介，但仍您可在以下用户名旁的箭头处修改封面和简介，您上传的封面和简介仅留存用作个人的歌单美化"
+
+    private var beautifyScopeKey: String {
+        (activeOfflineScope ?? "extra").replacingOccurrences(of: ":", with: "_")
+    }
+
+    private func localDescKey(playlistID: Int) -> String {
+        "antunes.extra.localDesc.v1.\(beautifyScopeKey).\(playlistID)"
+    }
+
+    func localPlaylistDescription(playlistID: Int) -> String? {
+        UserDefaults.standard.string(forKey: localDescKey(playlistID: playlistID))
+    }
+
+    func saveLocalPlaylistDescription(playlistID: Int, description: String) {
+        UserDefaults.standard.set(description, forKey: localDescKey(playlistID: playlistID))
+    }
+
+    private static var customCoversDir: URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("AntunesExtraCovers", isDirectory: true)
+    }
+
+    private func localCoverFileURL(playlistID: Int) -> URL {
+        Self.customCoversDir.appendingPathComponent("\(beautifyScopeKey)_\(playlistID).jpg")
+    }
+
+    func localPlaylistCoverURL(playlistID: Int) -> String? {
+        let url = localCoverFileURL(playlistID: playlistID)
+        return FileManager.default.fileExists(atPath: url.path) ? url.absoluteString : nil
+    }
+
+    func saveLocalPlaylistCover(playlistID: Int, jpeg: Data) throws -> String {
+        let dir = Self.customCoversDir
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let target = localCoverFileURL(playlistID: playlistID)
+        try jpeg.write(to: target, options: .atomic)
+        // Append timestamp query so SwiftUI CachedAsyncImage reloads immediately.
+        return target.absoluteString + "?t=\(Int(Date().timeIntervalSince1970))"
+    }
+
+    func defaultLocalCoverURL() -> URL? {
+        let dir = Self.customCoversDir
+        let fileURL = dir.appendingPathComponent("extra-default-v1.png")
+        if FileManager.default.fileExists(atPath: fileURL.path) {
+            return fileURL
+        }
+        #if canImport(UIKit)
+        let size = CGSize(width: 800, height: 800)
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = true
+        let renderer = UIGraphicsImageRenderer(size: size, format: format)
+        let img = renderer.image { ctx in
+            UIColor.white.setFill()
+            ctx.fill(CGRect(origin: .zero, size: size))
+
+            let paragraph = NSMutableParagraphStyle()
+            paragraph.alignment = .center
+            paragraph.lineSpacing = 12
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: UIFont.systemFont(ofSize: 32, weight: .regular),
+                .foregroundColor: UIColor(white: 0.42, alpha: 1.0),
+                .paragraphStyle: paragraph,
+            ]
+            let text = Self.localBeautifyNotice as NSString
+            let insetX: CGFloat = 96
+            let maxRect = CGSize(width: size.width - insetX * 2, height: size.height * 0.5)
+            let bounds = text.boundingRect(
+                with: maxRect,
+                options: [.usesLineFragmentOrigin, .usesFontLeading],
+                attributes: attrs,
+                context: nil
+            )
+            let y = (size.height * 0.42) - (bounds.height / 2)
+            let drawRect = CGRect(x: insetX, y: max(80, y), width: size.width - insetX * 2, height: ceil(bounds.height) + 8)
+            text.draw(in: drawRect, withAttributes: attrs)
+        }
+        if let png = img.pngData() {
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try? png.write(to: fileURL, options: .atomic)
+            return fileURL
+        }
+        #endif
+        return nil
+    }
+
+    func resolvePlaylistCoverURL(playlistID: Int, remoteURL: String?, isOwned: Bool) -> String {
+        if let local = localPlaylistCoverURL(playlistID: playlistID) {
+            return local
+        }
+        let remote = (remoteURL ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !remote.isEmpty {
+            return remote
+        }
+        if isOwned, let placeholder = defaultLocalCoverURL() {
+            return placeholder.absoluteString
+        }
+        return ""
     }
 }

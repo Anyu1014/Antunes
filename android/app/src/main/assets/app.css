@@ -126,8 +126,8 @@
 .playlist-duration{width:36px;flex:0 0 36px;margin-left:0}
 .playlist-more{width:24px;flex:0 0 24px;margin-left:0}
 .list-row.accent-row span{color:var(--accent)}
-.list-row.liked-row>svg:first-child{color:#ff4d6d}
-:root[data-platform=qq] .qq-music-group .list-row:not(.liked-row)>svg:first-child{color:var(--ink)}
+.list-row.liked-row>svg:first-child{color:#ff4d6d!important}
+:root[data-platform=qq] .library-music-group .list-row:not(.liked-row)>svg:first-child,:root[data-platform=qq] .qq-music-group .list-row:not(.liked-row)>svg:first-child{color:var(--ink)!important}
 .playlist-heart{color:#ff4d6d}
 :root[data-platform=qq] svg[data-icon=heartFill],:root[data-platform=qq] .feature svg[data-icon=heart],:root[data-platform=qq] .np-head .round.accent,:root[data-platform=qq] .np-land-controls [data-transport=like].accent,:root[data-platform=qq] .fm-controls .round.accent{color:#ff4d6d!important}
 .list-row.liked-row>span{color:var(--ink)}
@@ -1095,16 +1095,16 @@ body.chrome-hidden #chrome{display:none}
 :root[data-platform=qq][data-theme=dark]{--accent:#1FA862;--accent-deep:#17884E;--accent-light:#27C072}
 :root[data-platform=kugou]{--accent:#0099FF;--accent-deep:#0070D9;--accent-light:#33B5FF}
 :root[data-platform=kugou][data-theme=dark]{--accent:#1AA3FF;--accent-deep:#0066CC;--accent-light:#4DBBFF}
-:root[data-platform=qishui]{--accent:#00C7AB;--accent-deep:#009985;--accent-light:#2AE0C4}
-:root[data-platform=qishui][data-theme=dark]{--accent:#00B89E;--accent-deep:#008573;--accent-light:#26D4BA}
-:root[data-platform=bodian]{--accent:#8B5CF6;--accent-deep:#6D3AD9;--accent-light:#A78BFA}
-:root[data-platform=bodian][data-theme=dark]{--accent:#966BF8;--accent-deep:#6D3AD9;--accent-light:#B49BFC}
-:root[data-platform=kugou] svg[data-icon=heartFill],:root[data-platform=qishui] svg[data-icon=heartFill],:root[data-platform=bodian] svg[data-icon=heartFill]{color:#ff4d6d!important}
-:root[data-platform=qq] .feature:first-child{background:linear-gradient(120deg,var(--accent-light),var(--accent-deep))}
-:root[data-platform=qq] .playlist-play{background:linear-gradient(100deg,var(--accent-light),var(--accent-deep));box-shadow:0 5px 14px rgba(39,192,114,.25)}
-:root[data-platform=qq] .playlist-picker-create button{background:var(--accent)}
-:root[data-platform=qq] .message-entry.has-unread::after{background:var(--accent)}
-:root[data-platform=qq] .playlist-vip{color:var(--accent);border-color:var(--accent)}
+:root[data-platform=qishui]{--accent:#169250;--accent-deep:#10703C;--accent-light:#1FA862}
+:root[data-platform=qishui][data-theme=dark]{--accent:#138548;--accent-deep:#0E6636;--accent-light:#1BA159}
+:root[data-platform=bodian]{--accent:#E5A000;--accent-deep:#C78800;--accent-light:#F5B81D}
+:root[data-platform=bodian][data-theme=dark]{--accent:#F2B705;--accent-deep:#C78800;--accent-light:#FFD038}
+:root[data-platform=qq] svg[data-icon=heartFill],:root[data-platform=kugou] svg[data-icon=heartFill],:root[data-platform=qishui] svg[data-icon=heartFill],:root[data-platform=bodian] svg[data-icon=heartFill]{color:#ff4d6d!important}
+:root:is([data-platform=qq],[data-platform=kugou],[data-platform=qishui],[data-platform=bodian]) .feature:first-child{background:linear-gradient(120deg,var(--accent-light),var(--accent-deep))}
+:root:is([data-platform=qq],[data-platform=kugou],[data-platform=qishui],[data-platform=bodian]) .playlist-play{background:linear-gradient(100deg,var(--accent-light),var(--accent-deep));box-shadow:0 5px 14px color-mix(in srgb,var(--accent) 28%,transparent)}
+:root:is([data-platform=qq],[data-platform=kugou],[data-platform=qishui],[data-platform=bodian]) .playlist-picker-create button{background:var(--accent)}
+:root:is([data-platform=qq],[data-platform=kugou],[data-platform=qishui],[data-platform=bodian]) .message-entry.has-unread::after{background:var(--accent)}
+:root:is([data-platform=qq],[data-platform=kugou],[data-platform=qishui],[data-platform=bodian]) .playlist-vip{color:var(--accent);border-color:var(--accent)}
 
 .playlist-rank{width:26px;flex:none;text-align:center;font-size:13px;font-weight:600;font-variant-numeric:tabular-nums;color:var(--muted)}
 .playlist-rank.top{font-size:14px;font-weight:700;color:var(--accent)}

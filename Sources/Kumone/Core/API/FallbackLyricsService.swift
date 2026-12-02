@@ -166,7 +166,7 @@ enum FallbackLyricsService {
             URLQueryItem(name: "format", value: "json"),
         ]
         guard let url = comps.url else { return nil }
-        var req = URLRequest(url: url, timeoutInterval: 8)
+        var req = URLRequest(url: url, timeoutInterval: 5)
         req.setValue("https://y.qq.com/", forHTTPHeaderField: "Referer")
         req.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
         guard let (data, _) = try? await URLSession.shared.data(for: req),
@@ -217,7 +217,7 @@ enum FallbackLyricsService {
             URLQueryItem(name: "g_tk", value: "5381"),
         ]
         guard let lrcURL = lrcComps.url else { return nil }
-        var lrcReq = URLRequest(url: lrcURL, timeoutInterval: 8)
+        var lrcReq = URLRequest(url: lrcURL, timeoutInterval: 5)
         lrcReq.setValue("https://y.qq.com/", forHTTPHeaderField: "Referer")
         lrcReq.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
         guard let (lrcData, _) = try? await URLSession.shared.data(for: lrcReq),
@@ -245,7 +245,7 @@ enum FallbackLyricsService {
             URLQueryItem(name: "offset", value: "0"),
         ]
         guard let url = comps.url else { return nil }
-        var req = URLRequest(url: url, timeoutInterval: 8)
+        var req = URLRequest(url: url, timeoutInterval: 5)
         req.setValue("https://music.163.com/", forHTTPHeaderField: "Referer")
         req.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
         guard let (data, _) = try? await URLSession.shared.data(for: req),
@@ -298,7 +298,7 @@ enum FallbackLyricsService {
             URLQueryItem(name: "yv", value: "-1"),
         ]
         guard let lrcURL = lrcComps.url else { return nil }
-        var lrcReq = URLRequest(url: lrcURL, timeoutInterval: 8)
+        var lrcReq = URLRequest(url: lrcURL, timeoutInterval: 5)
         lrcReq.setValue("https://music.163.com/", forHTTPHeaderField: "Referer")
         guard let (lrcData, _) = try? await URLSession.shared.data(for: lrcReq),
               let decoded = try? JSONDecoder().decode(LyricResponse.self, from: lrcData) else { return nil }
@@ -321,7 +321,7 @@ enum FallbackLyricsService {
         }
         comps.queryItems = items
         guard let url = comps.url,
-              let (data, _) = try? await URLSession.shared.data(for: URLRequest(url: url, timeoutInterval: 8)),
+              let (data, _) = try? await URLSession.shared.data(for: URLRequest(url: url, timeoutInterval: 5)),
               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let candidates = root["candidates"] as? [[String: Any]],
               let first = candidates.first,
@@ -338,7 +338,7 @@ enum FallbackLyricsService {
             URLQueryItem(name: "charset", value: "utf8"),
         ]
         guard let dlURL = dlComps.url,
-              let (dlData, _) = try? await URLSession.shared.data(for: URLRequest(url: dlURL, timeoutInterval: 8)),
+              let (dlData, _) = try? await URLSession.shared.data(for: URLRequest(url: dlURL, timeoutInterval: 5)),
               let dlRoot = try? JSONSerialization.jsonObject(with: dlData) as? [String: Any],
               let contentB64 = dlRoot["content"] as? String,
               let rawBytes = Data(base64Encoded: contentB64),
@@ -356,7 +356,7 @@ enum FallbackLyricsService {
         if !artist.isEmpty { items.append(URLQueryItem(name: "artist_name", value: artist)) }
         comps.queryItems = items
         guard let url = comps.url else { return nil }
-        var req = URLRequest(url: url, timeoutInterval: 8)
+        var req = URLRequest(url: url, timeoutInterval: 5)
         req.setValue("Antunes/2.5", forHTTPHeaderField: "User-Agent")
         guard let (data, _) = try? await URLSession.shared.data(for: req),
               let rows = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { return nil }

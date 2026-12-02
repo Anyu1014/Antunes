@@ -168,8 +168,9 @@ final class PlaylistContent: ObservableObject {
         }
     }
 
-    func applyEditedMetadata(description: String? = nil, coverURL: String? = nil, scope: String) async {
+    func applyEditedMetadata(name: String? = nil, description: String? = nil, coverURL: String? = nil, scope: String) async {
         guard scope == loadedScope, scope == accountScope(), var detail else { return }
+        if let name, !name.isEmpty { detail.name = name }
         if let description { editedDescription = description; detail.description = description }
         if let coverURL { editedCoverURL = coverURL; detail.coverImgUrl = coverURL }
         self.detail = detail

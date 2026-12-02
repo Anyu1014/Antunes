@@ -154,11 +154,17 @@ final class ExtraPlatformRouter {
 
         let isOwned = owned ?? (item.isOwned == true)
         let ownerUID = isOwned || liked ? (AccountStore.shared.profile?.userId ?? 0) : 0
+        let coverStr = ExtraPlatformAuthStore.shared.resolvePlaylistCoverURL(
+            playlistID: pid,
+            remoteURL: item.coverURL?.absoluteString,
+            isOwned: isOwned || liked
+        )
+        let descStr = ExtraPlatformAuthStore.shared.localPlaylistDescription(playlistID: pid) ?? (item.kugouIntro ?? "")
         let json: [String: Any] = [
             "id": pid,
             "name": liked ? "我喜欢的音乐" : item.name,
-            "coverImgUrl": item.coverURL?.absoluteString ?? "",
-            "picUrl": item.coverURL?.absoluteString ?? "",
+            "coverImgUrl": coverStr,
+            "picUrl": coverStr,
             "trackCount": item.trackCount,
             "playCount": 0,
             "subscribed": !isOwned && !liked,
@@ -167,7 +173,7 @@ final class ExtraPlatformRouter {
                 "userId": ownerUID,
                 "nickname": item.creatorName.isEmpty ? (activePlatform?.displayName ?? "") : item.creatorName,
             ],
-            "description": item.kugouIntro ?? "",
+            "description": descStr,
         ]
         return try PlatformMusicAPI.decode(PlaylistSummary.self, json)
     }
@@ -519,11 +525,17 @@ final class ExtraPlatformRouter {
         let isLiked = name == "我喜欢" || name == "我喜欢的音乐" || item?.qishui?.type == 1
         let isOwned = (item?.isOwned == true) || isLiked
         let ownerUID = isOwned ? (AccountStore.shared.profile?.userId ?? 0) : 0
+        let resolvedCover = ExtraPlatformAuthStore.shared.resolvePlaylistCoverURL(
+            playlistID: id,
+            remoteURL: isOwned ? item?.coverURL?.absoluteString : (item?.coverURL?.absoluteString ?? mapped.first?.album.picUrl),
+            isOwned: isOwned
+        )
+        let resolvedDesc = ExtraPlatformAuthStore.shared.localPlaylistDescription(playlistID: id) ?? (item?.kugouIntro ?? "")
         let playlistObj: [String: Any] = [
             "id": id,
             "name": isLiked ? "我喜欢的音乐" : name,
-            "coverImgUrl": item?.coverURL?.absoluteString ?? mapped.first?.album.picUrl ?? "",
-            "description": item?.kugouIntro ?? "",
+            "coverImgUrl": resolvedCover,
+            "description": resolvedDesc,
             "trackCount": mapped.count,
             "playCount": 0,
             "subscribed": !isOwned,
@@ -964,7 +976,7 @@ final class ExtraPlatformRouter {
         let identity = OfflineAudioIdentity(
             accountScope: accountScope,
             trackID: track.id,
-            source: provider.scopePrefix,
+            source: Upstream.tag,
             quality: level,
             format: format,
             contentMD5: md5
@@ -998,13 +1010,68 @@ final class ExtraPlatformRouter {
         guard let provider = activePlatform, let item = catalog.playlists[id] else { throw MusicProviderError.unsupported }
         switch provider {
         case .kugou:
-            throw MusicProviderError.unsupported
+            try await KugouMusicAPI.shared.unsubscribePlaylist(listID: item.id)
         case .qishui:
             guard let pid = item.qishui?.playlistID else { throw MusicProviderError.missingTrack }
             try await QishuiMusicAPI.shared.deletePlaylist(id: pid)
         case .bodian:
             guard let pid = item.bodian?.playlistID else { throw MusicProviderError.missingTrack }
             try await BodianMusicAPI.shared.deletePlaylist(pid)
+        default:
+            throw MusicProviderError.unsupported
+        }
+    }
+
+    func renamePlaylist(id: Int, name: String) async throws -> String {
+        ensureLoaded()
+        guard let provider = activePlatform, var item = catalog.playlists[id] else { throw MusicProviderError.unsupported }
+        let updated: String
+        switch provider {
+        case .kugou:
+            updated = try await KugouMusicAPI.shared.renamePlaylist(item, name: name)
+        case .qishui:
+            guard let pid = item.qishui?.playlistID else { throw MusicProviderError.missingTrack }
+            updated = try await QishuiMusicAPI.shared.renamePlaylist(id: pid, name: name)
+        case .bodian:
+            guard let pid = item.bodian?.playlistID else { throw MusicProviderError.missingTrack }
+            updated = try await BodianMusicAPI.shared.renamePlaylist(pid, name: name)
+        default:
+            throw MusicProviderError.unsupported
+        }
+        item.name = updated
+        catalog.playlists[id] = item
+        return updated
+    }
+
+    func playlistTracks(op: String, playlistID: Int, trackIDs: [Int]) async throws {
+        ensureLoaded()
+        guard let provider = activePlatform, let playlist = catalog.playlists[playlistID] else {
+            throw MusicProviderError.unsupported
+        }
+        let adding = (op == "add")
+        let songs: [ProviderSong] = try trackIDs.map { try song($0) }
+        guard !songs.isEmpty else { throw MusicProviderError.missingTrack }
+        switch provider {
+        case .kugou:
+            if adding {
+                try await KugouMusicAPI.shared.addSongs(listID: playlist.id, songs: songs)
+            } else {
+                try await KugouMusicAPI.shared.deleteSongs(listID: playlist.id, songs: songs)
+            }
+        case .qishui:
+            guard let pid = playlist.qishui?.playlistID else { throw MusicProviderError.missingTrack }
+            let tids = songs.compactMap { $0.qishui?.trackID }.filter { !$0.isEmpty }
+            guard !tids.isEmpty else { throw MusicProviderError.missingTrack }
+            if adding {
+                try await QishuiMusicAPI.shared.appendPlaylistTracks(playlistID: pid, trackIDs: tids)
+            } else {
+                try await QishuiMusicAPI.shared.deletePlaylistTracks(playlistID: pid, trackIDs: tids)
+            }
+        case .bodian:
+            guard let pid = playlist.bodian?.playlistID else { throw MusicProviderError.missingTrack }
+            let mids = songs.compactMap { $0.bodian?.musicID }.filter { !$0.isEmpty }
+            guard !mids.isEmpty else { throw MusicProviderError.missingTrack }
+            try await BodianMusicAPI.shared.editPlaylist(pid, musicIDs: mids, adding: adding)
         default:
             throw MusicProviderError.unsupported
         }

@@ -154,6 +154,7 @@ final class PlayerService: ObservableObject {
     /// surfaced as "Recently Played" in the Dock menu.
     @Published private(set) var recentContexts: [PlayContext] = []
     @Published private(set) var lyrics: ParsedLyrics?
+    @Published private(set) var isLoadingLyrics = false
     @Published var activePanel: RightPanel?
     @Published var showNowPlaying = false
 
@@ -1532,6 +1533,12 @@ final class PlayerService: ObservableObject {
 
     @discardableResult
     private func loadLyrics(for track: Track, generation: Int, forceReload: Bool = false) async -> Bool {
+        isLoadingLyrics = true
+        defer {
+            if generation == resolveGeneration {
+                isLoadingLyrics = false
+            }
+        }
         let scope = offlineAccountScope
         let manualSource = FallbackLyricsService.source(for: track.id)
         if !forceReload && manualSource == .auto, let scope,

@@ -22,6 +22,7 @@ final class AccountStore: ObservableObject {
     }
 
     var isLoggedIn: Bool { (MusicClient.shared.isLoggedIn || ExtraPlatformAuthStore.shared.isLoggedIn) && profile != nil }
+    var canDownload: Bool { isLoggedIn || QQMusicAuth.shared.isLoggedIn }
     var hasAuthCookie: Bool { MusicClient.shared.isLoggedIn }
     var activePlatform: MusicPlatform {
         if hasAuthCookie { return .netease }

@@ -22,3 +22,6 @@ node_modules/
 
 # gh CLI 状态目录（运行时产物，不入库）
 /.local/
+
+# iOS 设备构建的中间目录（本机产物，不入库）
+/.build-ios-device/

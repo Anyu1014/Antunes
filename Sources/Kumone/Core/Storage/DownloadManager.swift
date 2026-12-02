@@ -364,6 +364,7 @@ final class DownloadManager: ObservableObject {
         }
         // Attach every owner before restarting shared jobs, so the scheduler
         // always sees the complete collection request.
+        publish()
         await resumeJobs(resumableIDs, allowsMetered: allowsMetered, restartingActive: true)
         publish()
         do { try await persist(); errorMessage = nil; schedule(); return true }
@@ -843,6 +844,7 @@ final class DownloadManager: ObservableObject {
             catalog.jobs[i].status = .complete
             cancelNetworkRetry(job.id)
             catalog.jobs[i].errorMessage = nil
+            await mergeLibraryEntry(trackID: job.track.id, scope: job.accountScope, fallbackTrack: job.track)
             publish()
             try await persist()
             guard current(job), let i = index(job.id) else { return }
@@ -866,7 +868,6 @@ final class DownloadManager: ObservableObject {
             #if os(iOS)
             try? await AudioCache.shared.remove(trackID: job.track.id)
             #endif
-            await mergeLibraryEntry(trackID: job.track.id, scope: job.accountScope)
             guard current(job), let i = index(job.id) else { return }
             fetchMetadata(catalog.jobs[i])
             if workers[job.id]?.attempt == job.attempt { workers[job.id] = nil }
@@ -1051,18 +1052,20 @@ final class DownloadManager: ObservableObject {
     /// running alongside keeps the merged entry, since its snapshot may predate
     /// this song's retention, and still publishes every other song. A scan that
     /// starts later makes the merge step aside; its own snapshot covers the song.
-    private func mergeLibraryEntry(trackID: Int, scope: String) async {
-        let scanID = libraryScanID
+    private func mergeLibraryEntry(trackID: Int, scope: String, fallbackTrack: Track? = nil) async {
         guard let records = try? await store.availableRecords(accountScope: scope, trackID: trackID) else { return }
-        guard libraryScanID == scanID, accountScope == scope, !Task.isCancelled else { return }
+        guard accountScope == scope, !Task.isCancelled else { return }
         guard !records.isEmpty else {
             libraryMergedTrackIDs.insert(trackID)
+            downloadedBytes[trackID] = nil
             offlineTracks.removeAll { $0.id == trackID }
             return
         }
         let stored = await metadataReader(trackID, scope)
-        guard libraryScanID == scanID, accountScope == scope, !Task.isCancelled else { return }
-        guard let track = stored ?? catalog.jobs.first(where: { $0.accountScope == scope && $0.track.id == trackID })?.track else { return }
+        guard accountScope == scope, !Task.isCancelled else { return }
+        guard let track = stored ?? fallbackTrack ?? catalog.jobs.first(where: { $0.accountScope == scope && $0.track.id == trackID })?.track else { return }
+        let totalBytes = records.reduce(Int64(0)) { $0 + max(0, $1.descriptor.byteCount) }
+        downloadedBytes[trackID] = totalBytes
         let entry = OfflineLibraryTrack(track: track, assets: records)
         var merged = offlineTracks.filter { $0.id != trackID }
         merged.insert(entry, at: merged.firstIndex { Self.precedes(entry, $0) } ?? merged.endIndex)

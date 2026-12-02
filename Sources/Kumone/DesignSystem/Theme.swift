@@ -30,17 +30,70 @@ enum Theme {
     private static let neteaseAccent = Color(red: 0.925, green: 0.286, blue: 0.286) // #EC4949
     private static let neteaseAccentDeep = Color(red: 0.788, green: 0.161, blue: 0.161) // #C92929
 
-    private static let kugouAccent = Color(red: 0.0, green: 0.60, blue: 1.0) // #0099FF
+    private static let kugouAccent: Color = {
+        #if canImport(UIKit)
+        Color(UIColor { traits in
+            traits.userInterfaceStyle == .dark
+                ? UIColor(red: 26 / 255, green: 163 / 255, blue: 255 / 255, alpha: 1) // #1AA3FF
+                : UIColor(red: 0 / 255, green: 153 / 255, blue: 255 / 255, alpha: 1) // #0099FF
+        })
+        #elseif canImport(AppKit)
+        Color(NSColor(name: nil) { appearance in
+            let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            return isDark
+                ? NSColor(srgbRed: 26 / 255, green: 163 / 255, blue: 255 / 255, alpha: 1) // #1AA3FF
+                : NSColor(srgbRed: 0 / 255, green: 153 / 255, blue: 255 / 255, alpha: 1) // #0099FF
+        })
+        #else
+        Color(red: 0.0, green: 0.60, blue: 1.0) // #0099FF
+        #endif
+    }()
     private static let kugouAccentDeep = Color(red: 0.0, green: 0.44, blue: 0.85) // #0070D9
-    private static let kugouAccentLight = Color(red: 0.20, green: 0.72, blue: 1.0)
+    private static let kugouAccentLight = Color(red: 0.20, green: 0.71, blue: 1.0) // #33B5FF
 
-    private static let qishuiAccent = Color(red: 0.0, green: 0.78, blue: 0.67) // #00C7AB
-    private static let qishuiAccentDeep = Color(red: 0.0, green: 0.60, blue: 0.52) // #009985
-    private static let qishuiAccentLight = Color(red: 0.16, green: 0.88, blue: 0.76)
+    /// 汽水音乐：在 QQ 音乐绿（#27C072 / #1FA862）的基础上加深一档。
+    private static let qishuiAccent: Color = {
+        #if canImport(UIKit)
+        Color(UIColor { traits in
+            traits.userInterfaceStyle == .dark
+                ? UIColor(red: 19 / 255, green: 133 / 255, blue: 72 / 255, alpha: 1) // #138548
+                : UIColor(red: 22 / 255, green: 146 / 255, blue: 80 / 255, alpha: 1) // #169250
+        })
+        #elseif canImport(AppKit)
+        Color(NSColor(name: nil) { appearance in
+            let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            return isDark
+                ? NSColor(srgbRed: 19 / 255, green: 133 / 255, blue: 72 / 255, alpha: 1) // #138548
+                : NSColor(srgbRed: 22 / 255, green: 146 / 255, blue: 80 / 255, alpha: 1) // #169250
+        })
+        #else
+        Color(red: 22 / 255, green: 146 / 255, blue: 80 / 255) // #169250
+        #endif
+    }()
+    private static let qishuiAccentDeep = Color(red: 16 / 255, green: 112 / 255, blue: 60 / 255) // #10703C
+    private static let qishuiAccentLight = Color(red: 31 / 255, green: 168 / 255, blue: 98 / 255) // #1FA862
 
-    private static let bodianAccent = Color(red: 0.55, green: 0.36, blue: 0.96) // #8B5CF6
-    private static let bodianAccentDeep = Color(red: 0.43, green: 0.23, blue: 0.85) // #6D3AD9
-    private static let bodianAccentLight = Color(red: 0.68, green: 0.52, blue: 0.98)
+    /// 波点音乐：黄色主题。
+    private static let bodianAccent: Color = {
+        #if canImport(UIKit)
+        Color(UIColor { traits in
+            traits.userInterfaceStyle == .dark
+                ? UIColor(red: 242 / 255, green: 183 / 255, blue: 5 / 255, alpha: 1) // #F2B705
+                : UIColor(red: 229 / 255, green: 160 / 255, blue: 0 / 255, alpha: 1) // #E5A000
+        })
+        #elseif canImport(AppKit)
+        Color(NSColor(name: nil) { appearance in
+            let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            return isDark
+                ? NSColor(srgbRed: 242 / 255, green: 183 / 255, blue: 5 / 255, alpha: 1) // #F2B705
+                : NSColor(srgbRed: 229 / 255, green: 160 / 255, blue: 0 / 255, alpha: 1) // #E5A000
+        })
+        #else
+        Color(red: 229 / 255, green: 160 / 255, blue: 0 / 255) // #E5A000
+        #endif
+    }()
+    private static let bodianAccentDeep = Color(red: 199 / 255, green: 136 / 255, blue: 0 / 255) // #C78800
+    private static let bodianAccentLight = Color(red: 245 / 255, green: 184 / 255, blue: 29 / 255) // #F5B81D
 
     private static let qqAccent: Color = {
         #if canImport(UIKit)

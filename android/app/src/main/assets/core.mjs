@@ -1,15 +1,16 @@
 export function escapeHTML(value) { return String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
 export function applyPlaylistOrder(tracks, order) {
-  const rank=new Map(order.map((id,i)=>[id,i]));
-  const ranked=tracks.filter(t=>rank.has(t.id)).sort((a,b)=>rank.get(a.id)-rank.get(b.id));
+  const rank=new Map(order.map((id,i)=>[String(id),i]));
+  const ranked=tracks.filter(t=>rank.has(String(t.id))).sort((a,b)=>rank.get(String(a.id))-rank.get(String(b.id)));
   let i=0;
-  return tracks.map(t=>rank.has(t.id)?ranked[i++]:t);
+  return tracks.map(t=>rank.has(String(t.id))?ranked[i++]:t);
 }
 export function movePlaylistTrack(tracks, id, anchor, after) {
-  if(id===anchor)return tracks;
-  const next=tracks.slice(),from=next.findIndex(t=>t.id===id);
+  const sid=String(id),sanchor=String(anchor);
+  if(sid===sanchor)return tracks;
+  const next=tracks.slice(),from=next.findIndex(t=>String(t.id)===sid);
   if(from<0)return tracks;
-  const [item]=next.splice(from,1),to=next.findIndex(t=>t.id===anchor);
+  const [item]=next.splice(from,1),to=next.findIndex(t=>String(t.id)===sanchor);
   if(to<0)return tracks;
   const at=to+Number(after);
   if(at===from)return tracks;

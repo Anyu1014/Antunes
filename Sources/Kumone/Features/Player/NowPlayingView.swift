@@ -1367,10 +1367,15 @@ private struct IOSImmersiveLyricsColumn: View {
                         .foregroundStyle(.white.opacity(0.6))
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
+            } else if player.isLoadingLyrics {
                 ProgressView()
                     .controlSize(.small)
                     .tint(.white)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                Text("暂无歌词")
+                    .font(.system(size: 15))
+                    .foregroundStyle(.white.opacity(0.55))
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
@@ -2004,11 +2009,18 @@ private struct IOSMinimalLyricsColumn: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .contentShape(Rectangle())
                     .onTapGesture(perform: closeLyrics)
-                } else {
+                } else if player.isLoadingLyrics {
                     ProgressView()
                         .controlSize(.small)
                         .tint(.white)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    Text("暂无歌词")
+                        .font(.system(size: 15))
+                        .foregroundStyle(.white.opacity(0.55))
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .contentShape(Rectangle())
+                        .onTapGesture(perform: closeLyrics)
                 }
             }
         }

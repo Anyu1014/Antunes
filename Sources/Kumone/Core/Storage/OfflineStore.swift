@@ -108,21 +108,33 @@ actor OfflineStore {
         importing.insert(id)
         defer { importing.remove(id) }
         var record: OfflineAudioRecord
+        let actualSize = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize.map(Int64.init) ?? 0
+        guard actualSize >= 4096 else {
+            throw OfflineAudioError.incomplete
+        }
+        if descriptor.byteCount > 1024 {
+            let minimumExpected = Int64(Double(descriptor.byteCount) * 0.98)
+            guard actualSize >= minimumExpected else { throw OfflineAudioError.incomplete }
+        }
+        let resolvedDescriptor = OfflineAudioDescriptor(
+            identity: descriptor.identity,
+            byteCount: actualSize,
+            duration: descriptor.duration
+        )
         if let existing = try db.record(id: id) {
-            guard existing.descriptor == descriptor else { throw OfflineAudioError.changedResource }
+            guard existing.descriptor.identity == descriptor.identity else { throw OfflineAudioError.changedResource }
             // Removed while it plays: the file goes when playback lets go of it,
             // and this copy has to wait for that.
             guard existing.state != .deleting else { throw OfflineAudioError.busy }
             if existing.state == .complete { return }
-            record = existing
+            record = OfflineAudioRecord(descriptor: resolvedDescriptor, state: existing.state,
+                                        retainedBy: existing.retainedBy, lastPlayed: existing.lastPlayed,
+                                        verifiedModificationDate: existing.verifiedModificationDate)
         } else {
-            record = OfflineAudioRecord(descriptor: descriptor)
+            record = OfflineAudioRecord(descriptor: resolvedDescriptor)
         }
         try makeDirectory(stagingURL(record).deletingLastPathComponent())
         try makeDirectory(audioURL(record).deletingLastPathComponent())
-        guard try url.resourceValues(forKeys: [.fileSizeKey]).fileSize.map(Int64.init) == descriptor.byteCount else {
-            throw OfflineAudioError.incomplete
-        }
         // Whatever an earlier attempt left behind is replaced by this file.
         try removeFiles(record)
         try FileManager.default.moveItem(at: url, to: stagingURL(record))
