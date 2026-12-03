@@ -271,6 +271,7 @@ function accountLoginRequest(path,payload){
 }
 function cancelAccountLogin(){
   if(loginAttempt){void native('cancelAccountLogin',{attempt:loginAttempt}).catch(()=>{});loginAttempt=null;}
+  void native('qqQrCancel').catch(()=>{});
 }
 const api=(path,payload={})=>{
   // 数据里缺 id 时会拼出 /v1/album/undefined 这类路径，原生白名单会直接拒绝并弹「未识别的接口」。
@@ -904,13 +905,16 @@ async function fmTrash(){
 
 async function homePage(ticket,session){
   if(isExtraMode()){
-    const label=platformFullName(extraAccount.platform);
+    const p=extraAccount.platform;
+    const recTitle=p==='kugou'?'酷狗推荐歌单':(p==='qishui'?'汽水推荐歌单':'波点推荐歌单');
+    const songTitle=p==='kugou'?'酷狗每日推荐':'波点潮趣日推';
+    const chartTitle=p==='kugou'?'酷狗排行榜':(p==='qishui'?'汽水排行榜':'波波排行榜');
     const data=await native('extraHome');
     const sections=[];
-    if(data?.playlists?.length)sections.push({slot:'recommendedPlaylists',title:label+'推荐歌单',playlists:data.playlists});
-    if(data?.newSongs?.length)sections.push({slot:'regionalHits',title:label+'每日推荐',songs:uniqueTracks(data.newSongs)});
-    if(data?.charts?.length)sections.push({slot:'charts',title:label+'排行榜',playlists:data.charts});
-    return homeHTML(sections,[null,null,{albums:data?.newAlbums||[]},{artists:data?.topArtists||[]}],true);
+    if(data?.playlists?.length)sections.push({slot:'recommendedPlaylists',title:recTitle,playlists:data.playlists});
+    if(p!=='qishui'&&data?.newSongs?.length)sections.push({slot:'regionalHits',title:songTitle,songs:uniqueTracks(data.newSongs)});
+    if(data?.charts?.length)sections.push({slot:'charts',title:chartTitle,playlists:data.charts});
+    return homeHTML(sections,[null,null,{albums:p==='kugou'?(data?.newAlbums||[]):[]},{artists:p==='kugou'?(data?.topArtists||[]):[]}],true);
   }
   if(isQQMode()){
     const homeCacheKey=`qqHomeCache:${qqAccount.uin||'0'}`;
@@ -994,7 +998,7 @@ function homeHTML(sections,values,signedIn){
   // 新碟上架 / 推荐歌手：不在参考实现的九板块里，本项目保留，固定在九板块之后。
   if(homeSectionEnabled('newAlbums'))right+=shelf(HOME_EXTRA_TITLES.newAlbums,values[2]?.albums||[],'album');
   if(homeSectionEnabled('topArtists'))right+=shelf(HOME_EXTRA_TITLES.topArtists,(values[3]?.list?.artists||values[3]?.artists||[]).slice(0,6),'artist');
-  if(!signedIn&&!qqAccount.loggedIn)left+='<p class="home-login-hint">部分功能需登录后完全显示。</p>';
+  if(!signedIn&&!qqAccount.loggedIn&&!extraAccount.loggedIn)left+='<p class="home-login-hint">部分功能需登录后完全显示。</p>';
   html+=`<div class="home-cols"><div class="home-col">${left}</div><div class="home-col">${right}</div></div>`;
   return html;
 }
@@ -1643,7 +1647,7 @@ async function loadPlaylist(id,previous){
 }
 async function playlistPage(ticket){
   const id=route.id,isExtra=['kugou','qishui','bodian'].includes(route.platform)||isExtraMode(),isQQ=!isExtra&&(route.platform==='qq'||isQQMode()),isToplist=!!route.isToplist,key=(isExtra?('extra-playlist-'+activePlatform()+'-'):(isQQ?(isToplist?'qq-top-':'qq-playlist-'):'playlist-'))+id;
-  const diskKey=isQQ?`qqPlaylistCache:${qqAccount.uin||'0'}:${isToplist?'top-':''}${id}`:'';
+  const diskKey=isExtra?`extraPlaylistCache:${activePlatform()}:${extraOwnerId()||'0'}:${id}`:(isQQ?`qqPlaylistCache:${qqAccount.uin||'0'}:${isToplist?'top-':''}${id}`:'');
   const snapshot=cache.get(key)||(diskKey?read(diskKey,undefined):undefined)||undefined;
   if(snapshot&&!cache.get(key))cache.set(key,snapshot);
   const session=sessionGeneration,current=()=>ticket===renderID&&session===sessionGeneration;
@@ -1818,7 +1822,7 @@ async function loadQQLibrary(){
 async function openQuickAccountSwitcher(){
   const existing=document.querySelector('#quick-account-popover');
   if(existing){existing.remove();return;}
-  if(!accountSlots.length)await loadSavedAccounts().catch(()=>{});
+  await loadSavedAccounts().catch(()=>{});
   const btn=document.querySelector('.top-bar button[aria-label="快速切换账号"]');
   const rect=btn?btn.getBoundingClientRect():{bottom:96,right:innerWidth-16};
   const accountAvatar=url=>url?cover(url,'account-row-avatar'):icon('user');
@@ -1863,7 +1867,19 @@ async function libraryPage(){
   const messageButton=isExtraMode()?'':round('chat',()=>navigate({kind:'messages'}),hasUnreadMessages?'私信，有未读消息':'私信',`message-entry${hasUnreadMessages?' has-unread':''}`);
   let html=header('我的',switchAccountButton+messageButton+searchButton+round('gear',()=>openSettings(),'设置'));
   if(isExtraMode()){
-    if(!extraLibrary)await loadExtraLibrary();
+    if(!extraLibrary){
+      const cachedExtra=readCachedExtraLibrary();
+      if(cachedExtra){
+        extraLibrary=cachedExtra;
+        if(Array.isArray(cachedExtra.likedIds))liked=new Set(cachedExtra.likedIds);
+        const session=sessionGeneration;
+        void loadExtraLibrary().then(fresh=>{
+          if(fresh&&session===sessionGeneration&&route.kind==='library')render();
+        });
+      }else{
+        await loadExtraLibrary();
+      }
+    }
     const label=platformFullName(extraAccount.platform);
     const subText=customProfileBio(extraAccount.id)||extraAccount.vipBadge||label;
     const profile=`<div class="group"><div class="list-row profile-row">${extraAccount.avatarUrl?cover(extraAccount.avatarUrl,'avatar'):`<span class="avatar">${icon('user')}</span>`}<span class="list-label"><strong>${e(extraAccount.nickname||label+'用户')}</strong><small>${e(subText)}</small></span></div></div>`;
@@ -1879,9 +1895,8 @@ async function libraryPage(){
       const pic=x.coverImgUrl||x.coverUrl||(isOwnList?extraDefaultCoverDataURL():'');
       return button(`${pic?cover(pic,'playlist-thumb'):`<span class="playlist-thumb">${icon('music')}</span>`}<span class="list-label"><strong>${e(x.name)}</strong><small>${x.trackCount||0} 首</small></span>${icon('chevron','chevron')}`,()=>navigate({kind:'playlist',id:x.id,platform:extraAccount.platform}),'list-row');
     }).join('');
-    if(prefs.libCreatedLists!==false&&own.length)right+=`<div class="group-label">创建的歌单</div><div class="group">${extraPlaylistRows(own,true)}</div>`;
+    if(prefs.libCreatedLists!==false)right+=`<div class="group-label row spread"><span>创建的歌单</span>${button(icon('plus'),newPlaylist,'accent','新建歌单')}</div>`+(own.length?`<div class="group">${extraPlaylistRows(own,true)}</div>`:`<div class="group">${listRow('刷新歌单','music',async()=>{extraLibrary=null;await loadExtraLibrary();render();})}</div>`);
     if(prefs.libCollectedLists!==false&&sub.length)right+=`<div class="group-label">收藏的歌单</div><div class="group">${extraPlaylistRows(sub,false)}</div>`;
-    if(!own.length&&!sub.length)right+=`<div class="group-label">${e(label)}歌单</div><div class="group">${listRow('刷新歌单','music',async()=>{extraLibrary=null;await loadExtraLibrary();render();})}</div>`;
     return html+`<div class="library-cols"><div class="library-col">${left}</div><div class="library-col">${right}</div></div>`;
   }
   if(!loggedIn&&qqAccount.loggedIn){
@@ -2670,7 +2685,7 @@ async function downloadAll(items){if(!items.length)return;confirmAction('下载�
 function loginPlatformTabs(current){
   return `<div class="segmented">${[['netease','网易云'],['qq','QQ 音乐'],['kugou','酷狗'],['qishui','汽水'],['bodian','波点']].map(([id,name])=>button(name,()=>{
     if(id==='netease')openLogin('qr',true);
-    else if(id==='qq')openQQLogin('web',true);
+    else if(id==='qq')openQQLogin('qr',true);
     else openExtraLogin(id,'qr',true);
   },id===current?'active':'')).join('')}</div>`;
 }
@@ -2802,12 +2817,18 @@ async function extraSignedIn(res){
   qqAccount={loggedIn:false,nickname:'',uin:'',vipBadge:'',avatarUrl:''};
   qqLibrary=null;
   extraAccount={loggedIn:!!res?.loggedIn,platform:res?.platform||'',id:res?.id||'',userId:res?.userId||'',nickname:res?.nickname||'',vipBadge:res?.vipBadge||'',avatarUrl:res?.avatarUrl||''};
-  extraLibrary=null;
+  extraLibrary=readCachedExtraLibrary();
+  if(extraLibrary&&Array.isArray(extraLibrary.likedIds))liked=new Set(extraLibrary.likedIds);
   cache.clear();
   resetAccountPage(false);
   syncAccountSections();
   await syncDownloadedIDs();
-  await loadExtraLibrary();
+  if(extraLibrary){
+    const session=sessionGeneration;
+    void loadExtraLibrary().then(fresh=>{if(fresh&&session===sessionGeneration&&route.kind==='library')render();});
+  }else{
+    await loadExtraLibrary();
+  }
   await loadSavedAccounts().catch(()=>{});
   render();
   toast('✓ '+platformFullName(extraAccount.platform)+'登录成功');
@@ -2820,11 +2841,32 @@ async function loadExtraStatus(){
     if(overlayKind==='settings')refreshSettings();
   }catch{}
 }
+function extraLibraryCacheKey(){return `extraLibraryCache:${activePlatform()}:${extraOwnerId()||'0'}`;}
+function readCachedExtraLibrary(){
+  if(!isExtraMode())return null;
+  const cached=read(extraLibraryCacheKey(),null);
+  return cached&&typeof cached==='object'?cached:null;
+}
+function writeCachedExtraLibrary(lib){
+  if(!isExtraMode()||!lib)return;
+  try{write(extraLibraryCacheKey(),lib);}catch{}
+}
 async function loadExtraLibrary(){
-  if(!isExtraMode())return;
+  if(!isExtraMode())return null;
+  const session=sessionGeneration;
   try{
-    extraLibrary=await native('extraLibrary');
-  }catch{extraLibrary={likedPlaylist:null,likedIds:[],created:[],collected:[]};}
+    const fresh=await native('extraLibrary');
+    if(session!==sessionGeneration||!isExtraMode())return null;
+    if(fresh&&typeof fresh==='object'){
+      extraLibrary=fresh;
+      if(Array.isArray(fresh.likedIds))liked=new Set(fresh.likedIds);
+      writeCachedExtraLibrary(fresh);
+      return fresh;
+    }
+  }catch{
+    if(!extraLibrary)extraLibrary={likedPlaylist:null,likedIds:[],created:[],collected:[]};
+  }
+  return null;
 }
 async function loadSavedAccounts(){
   if(!supportsAccountSwitching)return;
@@ -2892,11 +2934,17 @@ function syncQQWebBounds(){
     if(errNode)errNode.textContent=err.message||'内嵌网页加载失败';
   });
 }
-function openQQLogin(mode='web',replace=false){
+async function openQQLogin(mode='qr',replace=false,channel='qq'){
   stopQQWebEmbed();
   cancelAccountLogin();
-  let html=`<div class="login${mode==='web'?' qq-web-login':''}">${loginPlatformTabs('qq')}<div class="segmented">${[['web','网页登录'],['cookie','Cookie 导入']].map(([id,name])=>button(name,()=>openQQLogin(id,true),id===mode?'active':'')).join('')}</div>`;
-  if(mode==='web'){
+  const generation=++loginGeneration;
+  const kind='qq-login-'+mode+(mode==='qr'?'-'+channel:'');
+  const active=()=>generation===loginGeneration&&overlayKind===kind;
+  let html=`<div class="login${mode==='web'?' qq-web-login':''}">${loginPlatformTabs('qq')}<div class="segmented">${[['qr','扫码登录'],['web','网页登录'],['cookie','Cookie 导入']].map(([id,name])=>button(name,()=>openQQLogin(id,true,channel),id===mode?'active':'')).join('')}</div>`;
+  if(mode==='qr'){
+    html+=`<div class="segmented" style="margin-top:8px">${[['qq','QQ 扫码'],['wechat','微信扫码']].map(([id,name])=>button(name,()=>openQQLogin('qr',true,id),id===channel?'active':'')).join('')}</div>`;
+    html+=`<h2>登录 QQ 音乐</h2><p>${channel==='qq'?'请使用手机 QQ 扫描二维码并确认登录':'请使用手机微信扫描二维码并确认登录'}</p><div id="qr-area" class="loading"><span class="spinner"></span></div><p id="qr-status">正在获取二维码…</p><p id="qq-login-error" class="status-error"></p><p class="notice">${channel==='qq'?'单设备可截图后切换至手机 QQ 扫一扫相册识别，再返回此处。':'微信可能不支持本机相册识别，建议使用另一台设备扫码。'}</p>${button('刷新二维码',()=>openQQLogin('qr',true,channel),'muted-button')}`;
+  }else if(mode==='web'){
     html+='<p class="notice qq-web-hint">在下方网页右上角点「登录」，完成后手动点击下方「同步登录状态」</p>';
     html+='<div id="qq-web-slot" class="qq-web-slot"><span class="spinner"></span><span>正在加载 QQ 音乐…</span></div>';
     html+='<p id="qq-login-error" class="status-error"></p>';
@@ -2916,8 +2964,59 @@ function openQQLogin(mode='web',replace=false){
     html+='<h2>登录 QQ 音乐</h2><p class="notice">电脑浏览器打开 https://y.qq.com 登录 QQ 后，按 F12 → Network → 刷新页面，点任意请求，复制 Request Headers 里的整段 Cookie 粘贴到下方。</p><form id="qq-cookie-form"><textarea name="cookie" class="cookie-input" aria-label="QQ 音乐 Cookie" placeholder="uin=…; qm_keyst=…" autocomplete="off" spellcheck="false" required></textarea><button class="primary" type="submit">验证并登录</button></form><p id="qq-login-error" class="status-error"></p>';
   }
   html+='</div>';
-  showOverlay('qq-login-'+mode,html,{title:'账号登录',replace});
-  if(mode==='web'){
+  showOverlay(kind,html,{title:'账号登录',replace});
+  if(mode==='qr'){
+    try{
+      const qr=await native('qqQrStart',{channel});
+      if(!active())return;
+      if(!qr?.image)throw new Error('二维码获取失败');
+      $('#qr-area').innerHTML=`<img src="${e(qr.image)}" alt="QQ 音乐登录二维码" style="width:210px;height:210px;border-radius:12px;background:#fff;padding:10px;box-sizing:border-box;display:block;margin:0 auto">`;
+      $('#qr-status').textContent=channel==='qq'?'请使用手机 QQ 扫码登录':'请使用手机微信扫码登录';
+      let consecutiveErrors=0;
+      const poll=async()=>{
+        if(!active())return;
+        try{
+          const res=await native('qqQrPoll',{channel});
+          if(!active())return;
+          consecutiveErrors=0;
+          const st=res?.status||'waiting';
+          if(st==='success'&&res.account){
+            await qqSignedIn(res.account);
+            return;
+          }
+          if(st==='scanned'){
+            $('#qr-status').textContent='已扫码，请在手机上确认登录…';
+          }else if(st==='expired'){
+            $('#qr-status').textContent='二维码已过期，请点击下方刷新二维码';
+            return;
+          }else if(st==='error'){
+            const errNode=$('#qq-login-error');if(errNode)errNode.textContent=res?.message||'扫码登录失败，请重试';
+            $('#qr-status').textContent='登录未完成';
+            return;
+          }else if(st==='cancelled'){
+            return;
+          }else{
+            $('#qr-status').textContent=channel==='qq'?'请使用手机 QQ 扫码登录':'请使用手机微信扫码登录';
+          }
+        }catch(err){
+          if(!active())return;
+          consecutiveErrors++;
+          if(consecutiveErrors>=15){
+            const errNode=$('#qq-login-error');if(errNode)errNode.textContent=err?.message||'网络异常，请刷新重试';
+            $('#qr-status').textContent='网络异常';
+            return;
+          }
+        }
+        if(active())setTimeout(poll,channel==='qq'?2000:400);
+      };
+      setTimeout(poll,channel==='qq'?2000:300);
+    }catch(err){
+      if(!active())return;
+      $('#qr-area').innerHTML='';
+      $('#qr-status').textContent='二维码获取失败';
+      const errNode=$('#qq-login-error');if(errNode)errNode.textContent=err?.message||'请检查网络后重试';
+    }
+  }else if(mode==='web'){
     qqWebResizeHandler=()=>syncQQWebBounds();
     window.addEventListener('resize',qqWebResizeHandler);
     qqWebEmbedTimer=setTimeout(syncQQWebBounds,320);

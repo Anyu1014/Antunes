@@ -15,9 +15,13 @@ import java.io.*;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.net.URLDecoder;
+import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.security.KeyStore;
 import java.util.*;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 final class QQMusicAuth {
     private static QQMusicAuth shared;
@@ -2072,5 +2076,594 @@ final class QQMusicAuth {
             throw new IOException(like ? "评论点赞失败" : "取消点赞失败");
         }
         return new JSONObject().put("ok", true);
+    }
+
+    // MARK: - Official QR Login (QQ ptlogin2 + WeChat qrconnect)
+
+    private static final class QrCookie {
+        final String name;
+        final String value;
+        final String domain;
+        final String path;
+        final boolean secure;
+
+        QrCookie(String name, String value, String domain, String path, boolean secure) {
+            this.name = name;
+            this.value = value;
+            this.domain = domain;
+            this.path = path;
+            this.secure = secure;
+        }
+    }
+
+    private final AtomicLong qrGeneration = new AtomicLong(0);
+    private volatile String qrSig = "";
+    private final Map<String, String> qrCookies = Collections.synchronizedMap(new LinkedHashMap<>());
+    private final List<QrCookie> qrHandshakeCookies = Collections.synchronizedList(new ArrayList<>());
+    private volatile String wxUUID = "";
+    private volatile boolean wxScanned = false;
+
+    void cancelQrLogin() {
+        qrGeneration.incrementAndGet();
+        qrSig = "";
+        qrCookies.clear();
+        qrHandshakeCookies.clear();
+        wxUUID = "";
+        wxScanned = false;
+    }
+
+    JSONObject qrStart(String channel) throws Exception {
+        cancelQrLogin();
+        long gen = qrGeneration.get();
+        byte[] png = "wechat".equals(channel) ? fetchWeChatQrCode(gen) : fetchQqQrCode(gen);
+        String b64 = Base64.encodeToString(png, Base64.NO_WRAP);
+        return new JSONObject()
+            .put("image", "data:image/png;base64," + b64)
+            .put("channel", "wechat".equals(channel) ? "wechat" : "qq");
+    }
+
+    JSONObject qrPoll(String channel, int otherPlatformCount) throws Exception {
+        long gen = qrGeneration.get();
+        if ("wechat".equals(channel)) {
+            return pollWeChatQr(gen, otherPlatformCount);
+        }
+        return pollQqQr(gen, otherPlatformCount);
+    }
+
+    private byte[] fetchQqQrCode(long gen) throws Exception {
+        String url = "https://ssl.ptlogin2.qq.com/ptqrshow?appid=716027609&e=2&l=M&s=3&d=72&v=4&t="
+            + String.format(Locale.US, "%.6f", Math.random()) + "&daid=383&pt_3rd_aid=100497308";
+        HttpURLConnection conn = openQrConnection(url, "GET", "https://xui.ptlogin2.qq.com/", null, null);
+        try {
+            int code = conn.getResponseCode();
+            collectQrCookies(conn, new URL(url));
+            byte[] data = readAllBytes(code < 400 ? conn.getInputStream() : conn.getErrorStream());
+            if (gen != qrGeneration.get()) throw new IOException("已取消登录");
+            String sig = qrCookies.get("qrsig");
+            if (code != 200 || sig == null || sig.isEmpty() || data.length == 0) {
+                throw new IOException("获取 QQ 二维码失败，请检查网络后重试");
+            }
+            qrSig = sig;
+            return data;
+        } finally {
+            conn.disconnect();
+        }
+    }
+
+    private JSONObject pollQqQr(long gen, int otherPlatformCount) throws Exception {
+        String sig = qrSig;
+        if (sig == null || sig.isEmpty()) {
+            return new JSONObject().put("status", "expired");
+        }
+        String url = "https://ssl.ptlogin2.qq.com/ptqrlogin?u1="
+            + URLEncoder.encode("https://graph.qq.com/oauth2.0/login_jump", "UTF-8")
+            + "&ptqrtoken=" + hash33(sig)
+            + "&ptredirect=0&h=1&t=1&g=1&from_ui=1&ptlang=2052&action=0-0-" + System.currentTimeMillis()
+            + "&js_ver=22080914&js_type=1&login_sig=&pt_uistyle=40&aid=716027609&daid=383"
+            + "&pt_3rd_aid=100497308&o1vId=49283d5cbb01a744d46314da4608d929";
+        HttpURLConnection conn = openQrConnection(url, "GET", "https://xui.ptlogin2.qq.com/", "qrsig=" + sig, null);
+        String text;
+        try {
+            int code = conn.getResponseCode();
+            collectQrCookies(conn, new URL(url));
+            byte[] data = readAllBytes(code < 400 ? conn.getInputStream() : conn.getErrorStream());
+            text = new String(data, StandardCharsets.UTF_8);
+        } finally {
+            conn.disconnect();
+        }
+        if (gen != qrGeneration.get()) {
+            return new JSONObject().put("status", "cancelled");
+        }
+        List<String> parts = parsePtui(text);
+        if (parts.size() < 5) {
+            return new JSONObject().put("status", "error").put("message", "QQ 登录接口异常，请重试");
+        }
+        String ptCode = parts.get(0);
+        if ("0".equals(ptCode)) {
+            String redirectUrl = null;
+            for (int i = 1; i < parts.size(); i++) {
+                String p = parts.get(i);
+                if (p.startsWith("https://") || p.startsWith("http://")) {
+                    redirectUrl = p;
+                    break;
+                }
+            }
+            if (redirectUrl == null || redirectUrl.isEmpty()) {
+                return new JSONObject().put("status", "error").put("message", "登录成功但凭证获取失败");
+            }
+            try {
+                Map<String, String> creds = completeQqOAuth(redirectUrl, gen);
+                if (gen != qrGeneration.get()) return new JSONObject().put("status", "cancelled");
+                JSONObject account = completeLogin(creds, false, otherPlatformCount);
+                return new JSONObject().put("status", "success").put("account", account);
+            } catch (Exception e) {
+                return new JSONObject().put("status", "error").put("message", e.getMessage() != null ? e.getMessage() : "QQ 音乐登录失败");
+            }
+        } else if ("65".equals(ptCode) || "68".equals(ptCode)) {
+            return new JSONObject().put("status", "expired");
+        } else if ("67".equals(ptCode)) {
+            return new JSONObject().put("status", "scanned");
+        }
+        return new JSONObject().put("status", "waiting");
+    }
+
+    private Map<String, String> completeQqOAuth(String redirectUrl, long gen) throws Exception {
+        String current = redirectUrl;
+        for (int hop = 0; hop < 6; hop++) {
+            if (gen != qrGeneration.get()) throw new IOException("已取消登录");
+            URL url = new URL(current);
+            if (!isQqHost(url)) throw new IOException("QQ 登录跳转地址无效，请重新扫码");
+            String cookieHeader = qrHandshakeCookieHeader(url, "/check_sig".equals(url.getPath()));
+            HttpURLConnection conn = openQrConnection(current, "GET", "https://xui.ptlogin2.qq.com/", cookieHeader, null);
+            int status;
+            String location;
+            try {
+                status = conn.getResponseCode();
+                collectQrCookies(conn, url);
+                readAllBytes(status < 400 ? conn.getInputStream() : conn.getErrorStream());
+                location = conn.getHeaderField("Location");
+            } finally {
+                conn.disconnect();
+            }
+            if (status >= 400) {
+                throw new IOException("QQ 扫码已确认，但登录会话建立失败，请重新扫码");
+            }
+            if (status >= 300 && status <= 399 && location != null && !location.isEmpty()) {
+                current = new URL(url, location).toString();
+            } else {
+                break;
+            }
+        }
+
+        URL authUrl = new URL("https://graph.qq.com/oauth2.0/authorize");
+        List<QrCookie> graphCookies = matchingQrCookies(authUrl);
+        String graphKey = "";
+        for (QrCookie c : graphCookies) {
+            if ("p_skey".equals(c.name) && !c.value.isEmpty()) { graphKey = c.value; break; }
+        }
+        if (graphKey.isEmpty()) {
+            for (QrCookie c : graphCookies) {
+                if ("skey".equals(c.name) && !c.value.isEmpty()) { graphKey = c.value; break; }
+            }
+        }
+        if (graphKey.isEmpty()) {
+            throw new IOException("QQ 扫码已确认，但未取得授权会话，请重新扫码");
+        }
+
+        Map<String, String> fields = new TreeMap<>();
+        fields.put("response_type", "code");
+        fields.put("client_id", "100497308");
+        fields.put("redirect_uri", "https://y.qq.com/portal/wx_redirect.html?login_type=1&surl=https://y.qq.com/");
+        fields.put("scope", "all");
+        fields.put("state", "state");
+        fields.put("switch", "");
+        fields.put("from_ptlogin", "1");
+        fields.put("src", "1");
+        fields.put("update_auth", "1");
+        fields.put("openapi", "80901010_1030");
+        fields.put("g_tk", String.valueOf(hash5381(graphKey)));
+        fields.put("auth_time", String.valueOf(System.currentTimeMillis()));
+        fields.put("ui", "DFEC5395-9E69-4D3E-96A6-300BB770874D");
+
+        StringBuilder form = new StringBuilder();
+        for (Map.Entry<String, String> entry : fields.entrySet()) {
+            if (form.length() > 0) form.append('&');
+            form.append(URLEncoder.encode(entry.getKey(), "UTF-8").replace("+", "%20"))
+                .append('=')
+                .append(URLEncoder.encode(entry.getValue(), "UTF-8").replace("+", "%20"));
+        }
+        HttpURLConnection authConn = openQrConnection(
+            authUrl.toString(), "POST", "https://graph.qq.com/",
+            qrHandshakeCookieHeader(authUrl, false), "application/x-www-form-urlencoded");
+        int authStatus;
+        String authLocation;
+        try {
+            try (OutputStream os = authConn.getOutputStream()) {
+                os.write(form.toString().getBytes(StandardCharsets.UTF_8));
+            }
+            authStatus = authConn.getResponseCode();
+            collectQrCookies(authConn, authUrl);
+            readAllBytes(authStatus < 400 ? authConn.getInputStream() : authConn.getErrorStream());
+            authLocation = authConn.getHeaderField("Location");
+        } finally {
+            authConn.disconnect();
+        }
+        String oauthCode = null;
+        if (authStatus >= 300 && authStatus <= 399 && authLocation != null) {
+            URL cb = new URL(authUrl, authLocation);
+            if (isQqHost(cb)) {
+                oauthCode = extractQueryParam(cb.getQuery(), "code");
+            }
+        }
+        if (oauthCode == null || oauthCode.isEmpty()) {
+            throw new IOException("QQ 授权未返回凭证（HTTP " + authStatus + "），请重新扫码");
+        }
+
+        URL loginUrl = new URL("https://u.y.qq.com/cgi-bin/musicu.fcg");
+        JSONObject payload = new JSONObject()
+            .put("comm", new JSONObject().put("g_tk", 5381).put("platform", "yqq").put("ct", 24).put("cv", 0))
+            .put("req", new JSONObject()
+                .put("module", "QQConnectLogin.LoginServer")
+                .put("method", "QQLogin")
+                .put("param", new JSONObject().put("code", oauthCode)));
+        HttpURLConnection loginConn = openQrConnection(
+            loginUrl.toString(), "POST", "https://y.qq.com/",
+            qrHandshakeCookieHeader(loginUrl, false), "application/json");
+        int loginStatus;
+        String loginBody;
+        try {
+            try (OutputStream os = loginConn.getOutputStream()) {
+                os.write(payload.toString().getBytes(StandardCharsets.UTF_8));
+            }
+            loginStatus = loginConn.getResponseCode();
+            collectQrCookies(loginConn, loginUrl);
+            loginBody = new String(readAllBytes(loginStatus < 400 ? loginConn.getInputStream() : loginConn.getErrorStream()), StandardCharsets.UTF_8);
+        } finally {
+            loginConn.disconnect();
+        }
+        if (loginStatus < 200 || loginStatus >= 300) {
+            throw new IOException("QQ 授权已完成，但 QQ 音乐登录失败，请重试");
+        }
+        JSONObject json = new JSONObject(loginBody);
+        if (json.optInt("code", -1) != 0) {
+            throw new IOException("QQ 音乐拒绝登录（" + json.optInt("code", -1) + "），请重新扫码");
+        }
+        JSONObject req = json.optJSONObject("req");
+        if (req == null || req.optInt("code", -1) != 0) {
+            throw new IOException("QQ 音乐凭证换取失败（" + (req != null ? req.optInt("code", -1) : -1) + "），请重新扫码");
+        }
+        Map<String, String> merged = new LinkedHashMap<>(qrCookies);
+        JSONObject data = req.optJSONObject("data");
+        if (data != null) {
+            mergeQrLoginData(data, merged, 2);
+        }
+        return merged;
+    }
+
+    private byte[] fetchWeChatQrCode(long gen) throws Exception {
+        String appId = "wx48db31d50e334801";
+        String entry = "https://open.weixin.qq.com/connect/qrconnect?appid=" + appId
+            + "&redirect_uri=" + URLEncoder.encode("https://y.qq.com/portal/wx_redirect.html?login_type=2&surl=https://y.qq.com/", "UTF-8")
+            + "&response_type=code&scope=snsapi_login&state=STATE&href="
+            + URLEncoder.encode("https://y.qq.com/mediastyle/music_v17/src/css/popup_wechat.css#wechat_redirect", "UTF-8");
+        HttpURLConnection pageConn = openQrConnection(entry, "GET", null, null, null);
+        String html;
+        try {
+            int code = pageConn.getResponseCode();
+            if (code != 200) throw new IOException("获取微信二维码失败，请检查网络后重试");
+            html = new String(readAllBytes(pageConn.getInputStream()), StandardCharsets.UTF_8);
+        } finally {
+            pageConn.disconnect();
+        }
+        if (gen != qrGeneration.get()) throw new IOException("已取消登录");
+        Matcher m = Pattern.compile("uuid=([A-Za-z0-9_-]+)\"").matcher(html);
+        if (!m.find()) throw new IOException("微信二维码参数解析失败，请重试");
+        String uuid = m.group(1);
+
+        String imgUrl = "https://open.weixin.qq.com/connect/qrcode/" + uuid;
+        HttpURLConnection imgConn = openQrConnection(imgUrl, "GET", "https://open.weixin.qq.com/connect/qrconnect", null, null);
+        try {
+            int code = imgConn.getResponseCode();
+            byte[] png = readAllBytes(code < 400 ? imgConn.getInputStream() : imgConn.getErrorStream());
+            if (gen != qrGeneration.get()) throw new IOException("已取消登录");
+            if (code != 200 || png.length == 0) throw new IOException("微信二维码图片加载失败，请重试");
+            wxUUID = uuid;
+            wxScanned = false;
+            return png;
+        } finally {
+            imgConn.disconnect();
+        }
+    }
+
+    private JSONObject pollWeChatQr(long gen, int otherPlatformCount) throws Exception {
+        String uuid = wxUUID;
+        if (uuid == null || uuid.isEmpty()) {
+            return new JSONObject().put("status", "expired");
+        }
+        String url = "https://lp.open.weixin.qq.com/connect/l/qrconnect?uuid=" + URLEncoder.encode(uuid, "UTF-8")
+            + "&_=" + System.currentTimeMillis() + (wxScanned ? "&last=404" : "");
+        HttpURLConnection conn = openQrConnection(url, "GET", "https://open.weixin.qq.com/", null, null);
+        conn.setReadTimeout(25000);
+        String text;
+        try {
+            int code = conn.getResponseCode();
+            if (code != 200) return new JSONObject().put("status", wxScanned ? "scanned" : "waiting");
+            text = new String(readAllBytes(conn.getInputStream()), StandardCharsets.UTF_8);
+        } catch (java.net.SocketTimeoutException e) {
+            return new JSONObject().put("status", wxScanned ? "scanned" : "waiting");
+        } finally {
+            conn.disconnect();
+        }
+        if (gen != qrGeneration.get()) return new JSONObject().put("status", "cancelled");
+        Matcher m = Pattern.compile("window\\.wx_errcode\\s*=\\s*(\\d+);\\s*window\\.wx_code\\s*=\\s*'([^']*)'").matcher(text);
+        if (!m.find()) return new JSONObject().put("status", wxScanned ? "scanned" : "waiting");
+        String errCode = m.group(1);
+        String wxCode = m.group(2);
+        if ("408".equals(errCode)) {
+            return new JSONObject().put("status", wxScanned ? "scanned" : "waiting");
+        } else if ("404".equals(errCode)) {
+            wxScanned = true;
+            return new JSONObject().put("status", "scanned");
+        } else if ("405".equals(errCode)) {
+            if (wxCode == null || wxCode.isEmpty()) {
+                return new JSONObject().put("status", "error").put("message", "微信授权码为空，请重新扫码");
+            }
+            try {
+                Map<String, String> creds = exchangeWeChatCode(wxCode);
+                if (gen != qrGeneration.get()) return new JSONObject().put("status", "cancelled");
+                JSONObject account = completeLogin(creds, false, otherPlatformCount);
+                return new JSONObject().put("status", "success").put("account", account);
+            } catch (Exception e) {
+                return new JSONObject().put("status", "error").put("message", e.getMessage() != null ? e.getMessage() : "微信登录失败");
+            }
+        } else if ("402".equals(errCode)) {
+            return new JSONObject().put("status", "expired");
+        } else if ("403".equals(errCode)) {
+            return new JSONObject().put("status", "error").put("message", "微信已取消登录");
+        }
+        return new JSONObject().put("status", "error").put("message", "微信扫码失败（" + errCode + "）");
+    }
+
+    private Map<String, String> exchangeWeChatCode(String wxCode) throws Exception {
+        JSONObject payload = new JSONObject()
+            .put("comm", new JSONObject().put("g_tk", 5381).put("platform", "yqq").put("ct", 24).put("cv", 0).put("tmeLoginType", 1))
+            .put("req", new JSONObject()
+                .put("module", "music.login.LoginServer")
+                .put("method", "Login")
+                .put("param", new JSONObject().put("code", wxCode).put("strAppid", "wx48db31d50e334801")));
+        HttpURLConnection conn = openQrConnection("https://u.y.qq.com/cgi-bin/musicu.fcg", "POST", "https://y.qq.com/", null, "application/json");
+        int status;
+        String body;
+        try {
+            try (OutputStream os = conn.getOutputStream()) {
+                os.write(payload.toString().getBytes(StandardCharsets.UTF_8));
+            }
+            status = conn.getResponseCode();
+            body = new String(readAllBytes(status < 400 ? conn.getInputStream() : conn.getErrorStream()), StandardCharsets.UTF_8);
+        } finally {
+            conn.disconnect();
+        }
+        if (status < 200 || status >= 300) throw new IOException("微信授权已完成，但 QQ 音乐登录失败，请重试");
+        JSONObject json = new JSONObject(body);
+        if (json.optInt("code", -1) != 0) throw new IOException("QQ 音乐拒绝登录（" + json.optInt("code", -1) + "），请重新扫码");
+        JSONObject req = json.optJSONObject("req");
+        if (req == null || req.optInt("code", -1) != 0) {
+            throw new IOException("微信凭证换取失败（" + (req != null ? req.optInt("code", -1) : -1) + "），请重新扫码");
+        }
+        Map<String, String> merged = new LinkedHashMap<>();
+        JSONObject data = req.optJSONObject("data");
+        if (data != null) mergeQrLoginData(data, merged, 1);
+        return merged;
+    }
+
+    private static void mergeQrLoginData(JSONObject data, Map<String, String> out, int defaultLoginType) {
+        String musicKey = data.optString("musickey", "").trim();
+        if (!musicKey.isEmpty()) {
+            out.put("musickey", musicKey);
+            out.put("qm_keyst", musicKey);
+            out.put("qqmusic_key", musicKey);
+        }
+        String exactId = data.optString("str_musicid", "").trim();
+        if (!exactId.isEmpty() && !"0".equals(exactId)) {
+            out.put("str_musicid", exactId);
+            out.put("uin", exactId);
+        } else {
+            long numId = data.optLong("musicid", 0L);
+            if (numId > 0) {
+                String s = String.valueOf(numId);
+                out.put("str_musicid", s);
+                out.put("uin", s);
+            }
+        }
+        int loginType = data.optInt("loginType", defaultLoginType);
+        out.put("music_login_type", String.valueOf(loginType));
+        out.put("login_type", String.valueOf(loginType));
+        if (loginType == 1) {
+            String uid = out.get("uin");
+            if (uid != null && !uid.isEmpty()) {
+                out.put("wxuin", uid.startsWith("o") ? uid : ("o" + uid));
+            }
+        }
+        String[] extraKeys = {"encryptUin", "openid", "unionid", "refresh_token", "refresh_key", "musickeyCreateTime", "keyExpiresIn", "nick", "logo"};
+        for (String k : extraKeys) {
+            String v = data.optString(k, "").trim();
+            if (!v.isEmpty() && !"0".equals(v)) out.put(k, v);
+        }
+        if (loginType == 1 && out.containsKey("openid")) {
+            out.put("wxopenid", out.get("openid"));
+        }
+        if (out.containsKey("encryptUin")) {
+            out.put("euin", out.get("encryptUin"));
+        }
+    }
+
+    private HttpURLConnection openQrConnection(String urlStr, String method, String referer, String cookie, String contentType) throws IOException {
+        HttpURLConnection conn = (HttpURLConnection) new URL(urlStr).openConnection();
+        conn.setInstanceFollowRedirects(false);
+        conn.setRequestMethod(method);
+        conn.setConnectTimeout(15000);
+        conn.setReadTimeout(20000);
+        conn.setRequestProperty("User-Agent", API_UA);
+        if (referer != null && !referer.isEmpty()) conn.setRequestProperty("Referer", referer);
+        if (cookie != null && !cookie.isEmpty()) conn.setRequestProperty("Cookie", cookie);
+        if (contentType != null && !contentType.isEmpty()) {
+            conn.setRequestProperty("Content-Type", contentType);
+            conn.setDoOutput(true);
+        }
+        return conn;
+    }
+
+    private void collectQrCookies(HttpURLConnection conn, URL url) {
+        Map<String, List<String>> headers = conn.getHeaderFields();
+        if (headers == null) return;
+        for (Map.Entry<String, List<String>> entry : headers.entrySet()) {
+            if (entry.getKey() == null || !"set-cookie".equalsIgnoreCase(entry.getKey())) continue;
+            if (entry.getValue() == null) continue;
+            for (String raw : entry.getValue()) {
+                if (raw == null || raw.isEmpty()) continue;
+                String[] segs = raw.split(";");
+                if (segs.length == 0) continue;
+                int eq = segs[0].indexOf('=');
+                if (eq <= 0) continue;
+                String name = segs[0].substring(0, eq).trim();
+                String value = segs[0].substring(eq + 1).trim();
+                String domain = url.getHost().toLowerCase(Locale.ROOT);
+                String path = "/";
+                boolean secure = false;
+                boolean expired = false;
+                for (int i = 1; i < segs.length; i++) {
+                    String s = segs[i].trim();
+                    int idx = s.indexOf('=');
+                    String ak = (idx > 0 ? s.substring(0, idx) : s).trim().toLowerCase(Locale.ROOT);
+                    String av = idx > 0 ? s.substring(idx + 1).trim() : "";
+                    if ("domain".equals(ak) && !av.isEmpty()) domain = av.toLowerCase(Locale.ROOT);
+                    else if ("path".equals(ak) && !av.isEmpty()) path = av;
+                    else if ("secure".equals(ak)) secure = true;
+                    else if ("max-age".equals(ak)) {
+                        try { if (Long.parseLong(av) <= 0) expired = true; } catch (Exception ignored) {}
+                    }
+                }
+                synchronized (qrHandshakeCookies) {
+                    Iterator<QrCookie> it = qrHandshakeCookies.iterator();
+                    while (it.hasNext()) {
+                        QrCookie c = it.next();
+                        if (c.name.equals(name) && c.domain.equals(domain) && c.path.equals(path)) it.remove();
+                    }
+                    if (!expired && !value.isEmpty()) {
+                        qrHandshakeCookies.add(new QrCookie(name, value, domain, path, secure));
+                    }
+                }
+                if (!expired && !value.isEmpty()) {
+                    qrCookies.put(name, value);
+                }
+            }
+        }
+    }
+
+    private List<QrCookie> matchingQrCookies(URL url) {
+        String host = url.getHost().toLowerCase(Locale.ROOT);
+        String path = url.getPath() == null || url.getPath().isEmpty() ? "/" : url.getPath();
+        boolean isHttps = "https".equalsIgnoreCase(url.getProtocol());
+        List<QrCookie> out = new ArrayList<>();
+        synchronized (qrHandshakeCookies) {
+            for (QrCookie c : qrHandshakeCookies) {
+                String bare = c.domain.startsWith(".") ? c.domain.substring(1) : c.domain;
+                boolean hostOk = host.equals(bare) || (c.domain.startsWith(".") && host.endsWith("." + bare));
+                boolean pathOk = path.equals(c.path) || (path.startsWith(c.path) && (c.path.endsWith("/") || path.substring(c.path.length()).startsWith("/")));
+                if (hostOk && pathOk && (!c.secure || isHttps)) {
+                    out.add(c);
+                }
+            }
+        }
+        out.sort((a, b) -> Integer.compare(b.path.length(), a.path.length()));
+        return out;
+    }
+
+    private String qrHandshakeCookieHeader(URL url, boolean includeQrSig) {
+        StringBuilder sb = new StringBuilder();
+        for (QrCookie c : matchingQrCookies(url)) {
+            if (includeQrSig && "qrsig".equals(c.name)) continue;
+            if (sb.length() > 0) sb.append("; ");
+            sb.append(c.name).append('=').append(c.value);
+        }
+        if (includeQrSig && qrSig != null && !qrSig.isEmpty()) {
+            if (sb.length() > 0) sb.append("; ");
+            sb.append("qrsig=").append(qrSig);
+        }
+        return sb.toString();
+    }
+
+    private static boolean isQqHost(URL url) {
+        if (!"https".equalsIgnoreCase(url.getProtocol())) return false;
+        String host = url.getHost().toLowerCase(Locale.ROOT);
+        return "qq.com".equals(host) || host.endsWith(".qq.com");
+    }
+
+    private static List<String> parsePtui(String text) {
+        List<String> out = new ArrayList<>();
+        int open = text.indexOf('(');
+        int close = text.lastIndexOf(')');
+        if (open < 0 || close <= open) return out;
+        String inner = text.substring(open + 1, close);
+        Matcher m = Pattern.compile("'((?:\\\\.|[^'\\\\])*)'|\"((?:\\\\.|[^\"\\\\])*)\"").matcher(inner);
+        while (m.find()) {
+            String raw = m.group(1) != null ? m.group(1) : m.group(2);
+            if (raw != null) {
+                out.add(raw.replace("\\'", "'").replace("\\\"", "\"").replace("\\\\", "\\"));
+            }
+        }
+        return out;
+    }
+
+    private static String extractQueryParam(String query, String key) {
+        if (query == null || query.isEmpty()) return null;
+        for (String pair : query.split("&")) {
+            int eq = pair.indexOf('=');
+            if (eq <= 0) continue;
+            if (key.equals(pair.substring(0, eq))) {
+                try { return URLDecoder.decode(pair.substring(eq + 1), "UTF-8"); } catch (Exception e) { return pair.substring(eq + 1); }
+            }
+        }
+        return null;
+    }
+
+    private static byte[] readAllBytes(InputStream is) throws IOException {
+        if (is == null) return new byte[0];
+        ByteArrayOutputStream bos = new ByteArrayOutputStream();
+        byte[] buf = new byte[8192];
+        int n;
+        while ((n = is.read(buf)) >= 0) bos.write(buf, 0, n);
+        return bos.toByteArray();
+    }
+
+    private static int hash33(String t) {
+        double e = 0.0;
+        for (int i = 0; i < t.length(); i++) {
+            e = e + (double) toInt32Shift(e) + (double) t.charAt(i);
+        }
+        return toInt32(e) & 0x7FFFFFFF;
+    }
+
+    private static int hash5381(String t) {
+        double e = 5381.0;
+        for (int i = 0; i < t.length(); i++) {
+            e = e + (double) toInt32Shift(e) + (double) t.charAt(i);
+        }
+        return toInt32(e) & 0x7FFFFFFF;
+    }
+
+    private static int toInt32Shift(double d) {
+        long u = toUInt32(d);
+        return (int) ((u * 32L) & 0xFFFFFFFFL);
+    }
+
+    private static int toInt32(double d) {
+        return (int) (toUInt32(d) & 0xFFFFFFFFL);
+    }
+
+    private static long toUInt32(double d) {
+        double r = d % 4294967296.0;
+        if (r < 0) r += 4294967296.0;
+        return (long) r;
     }
 }

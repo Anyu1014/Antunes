@@ -81,6 +81,7 @@ final class QishuiPassportSession: NSObject, WKNavigationDelegate {
 
     static func bundledScript(_ name: String, sha256: String) throws -> String {
         let candidates: [URL?] = [
+            Bundle.module.url(forResource: name, withExtension: "js", subdirectory: "QishuiVerificationAssets"),
             Bundle.main.url(forResource: name, withExtension: "js", subdirectory: "QishuiVerificationAssets"),
             Bundle.main.url(forResource: name, withExtension: "js"),
             Bundle.main.url(forResource: "Kumone_KumoneCore", withExtension: "bundle").flatMap(Bundle.init(url:))?.url(forResource: name, withExtension: "js", subdirectory: "QishuiVerificationAssets"),

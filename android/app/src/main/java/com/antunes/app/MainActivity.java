@@ -136,6 +136,16 @@ public class MainActivity extends Activity {
                     case "qqWebEmbed":ui.post(()->embedQQWebView(id,a));return;
                     case "qqWebSync":ui.post(()->syncQQWebView(id));return;
                     case "qqWebClose":ui.post(()->{closeQQWebView();reply(id,new JSONObject(),null);});return;
+                    case "qqQrStart":result=qqAuth.qrStart(a.optString("channel","qq"));break;
+                    case "qqQrPoll": {
+                        JSONObject qrRes=qqAuth.qrPoll(a.optString("channel","qq"),api.savedAccountCount()+extraAuth.savedCount());
+                        result=qrRes;
+                        if("success".equals(qrRes.optString("status",""))){
+                            api.deactivateForSwitch();extraAuth.deactivateForSwitch();ui.post(()->resetPlaybackAfterAccountChange());
+                        }
+                        break;
+                    }
+                    case "qqQrCancel":qqAuth.cancelQrLogin();result=new JSONObject();break;
                     case "qqCookieLogin":result=qqAuth.loginWithCookieHeader(a.getString("cookie"),api.savedAccountCount()+extraAuth.savedCount());api.deactivateForSwitch();extraAuth.deactivateForSwitch();ui.post(()->resetPlaybackAfterAccountChange());break;
                     case "qqSwitchAccount":result=qqAuth.switchAccount(a.getString("uin"));api.deactivateForSwitch();extraAuth.deactivateForSwitch();ui.post(()->resetPlaybackAfterAccountChange());break;
                     case "qqRemoveAccount":qqAuth.removeAccount(a.getString("uin"));break;

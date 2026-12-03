@@ -1023,12 +1023,20 @@ final class ExtraPlatformAuth {
                 pr.put("page", "1");
                 pr.put("pagesize", "16");
                 JSONObject resp = kugouRequest(KG_GATEWAY, "/v2/special_recommend", pr, false, creds);
-                out.put("playlists", parseKugouPlaylists(resp));
-            } catch (Exception ignored) {}
+                JSONArray lists = parseKugouPlaylists(resp);
+                if (lists.length() == 0) lists = fetchKugouWebPlaylists(1);
+                out.put("playlists", lists);
+            } catch (Exception ignored) {
+                try { out.put("playlists", fetchKugouWebPlaylists(1)); } catch (Exception ignored2) {}
+            }
             try {
                 JSONObject resp = kugouRequest(KG_GATEWAY, "/rank/v1/list", Collections.emptyMap(), false, creds);
-                out.put("charts", parseKugouCharts(resp));
-            } catch (Exception ignored) {}
+                JSONArray charts = parseKugouCharts(resp);
+                if (charts.length() == 0) charts = fetchKugouWebCharts();
+                out.put("charts", charts);
+            } catch (Exception ignored) {
+                try { out.put("charts", fetchKugouWebCharts()); } catch (Exception ignored2) {}
+            }
             try { out.put("newSongs", fetchDaily()); } catch (Exception ignored) {}
         } else if ("bodian".equals(p)) {
             try {
@@ -1050,6 +1058,7 @@ final class ExtraPlatformAuth {
                 JSONObject resp = qishuiGet("/luna/pc/discover", Collections.emptyMap(), cookie);
                 out.put("charts", parseQishuiCharts(resp));
             } catch (Exception ignored) {}
+            try { out.put("newSongs", fetchFM()); } catch (Exception ignored) {}
         }
         return out;
     }
@@ -1064,17 +1073,27 @@ final class ExtraPlatformAuth {
             JSONObject rec = activeRecord();
             JSONObject creds = rec != null ? rec.optJSONObject("credentials") : null;
             if (isRank) {
-                JSONObject resp = kugouRequest(KG_GATEWAY, "/rank/v1/list", Collections.emptyMap(), false, creds);
-                out.put("playlists", parseKugouCharts(resp));
+                JSONArray charts = new JSONArray();
+                try {
+                    JSONObject resp = kugouRequest(KG_GATEWAY, "/rank/v1/list", Collections.emptyMap(), false, creds);
+                    charts = parseKugouCharts(resp);
+                } catch (Exception ignored) {}
+                if (charts.length() == 0) charts = fetchKugouWebCharts();
+                out.put("playlists", charts);
             } else {
-                Map<String, String> pr = new LinkedHashMap<>();
-                pr.put("category_id", "0");
-                pr.put("page", String.valueOf(Math.max(1, offset / 30 + 1)));
-                pr.put("pagesize", "30");
-                JSONObject resp = kugouRequest(KG_GATEWAY, "/v2/special_recommend", pr, false, creds);
-                JSONArray list = parseKugouPlaylists(resp);
+                int pageNum = Math.max(1, offset / 30 + 1);
+                JSONArray list = new JSONArray();
+                try {
+                    Map<String, String> pr = new LinkedHashMap<>();
+                    pr.put("category_id", "0");
+                    pr.put("page", String.valueOf(pageNum));
+                    pr.put("pagesize", "30");
+                    JSONObject resp = kugouRequest(KG_GATEWAY, "/v2/special_recommend", pr, false, creds);
+                    list = parseKugouPlaylists(resp);
+                } catch (Exception ignored) {}
+                if (list.length() == 0) list = fetchKugouWebPlaylists(pageNum);
                 out.put("playlists", list);
-                out.put("more", list.length() >= 30);
+                out.put("more", list.length() >= 20);
             }
         } else if ("bodian".equals(p)) {
             if (isRank) {
@@ -1370,21 +1389,33 @@ final class ExtraPlatformAuth {
         JSONObject creds = rec.optJSONObject("credentials");
 
         if ("kugou".equals(p)) {
+            String uidStr = creds != null ? creds.optString("userid", "") : "";
+            String tokenStr = creds != null ? creds.optString("token", "") : "";
             Map<String, String> pr = new LinkedHashMap<>();
-            pr.put("userid", creds.optString("userid"));
-            pr.put("token", creds.optString("token"));
+            pr.put("total_ver", "979");
+            pr.put("type", "2");
             pr.put("page", "1");
-            pr.put("pagesize", "100");
-            JSONObject resp = kugouRequest(KG_GATEWAY, "/v7/get_all_list", pr, false, creds);
-            JSONArray lists = parseKugouPlaylists(resp);
+            pr.put("pagesize", "200");
+            pr.put("userid", uidStr);
+            pr.put("token", tokenStr);
+            JSONObject body = new JSONObject();
+            body.put("total_ver", 979);
+            body.put("type", 2);
+            body.put("page", 1);
+            body.put("pagesize", 200);
+            try { body.put("userid", Long.parseLong(uidStr)); } catch (Exception e) { body.put("userid", 0); }
+            body.put("token", tokenStr);
+            JSONObject resp = kugouRequest(KG_GATEWAY, "/v7/get_all_list", pr, false, creds, body, "cloudlist.service.kugou.com");
+            JSONArray lists = parseKugouPlaylists(resp, uidStr);
             JSONArray created = new JSONArray();
             JSONArray collected = new JSONArray();
             for (int i = 0; i < lists.length(); i++) {
                 JSONObject pl = lists.optJSONObject(i);
                 if (pl == null) continue;
                 String name = pl.optString("name");
-                if ("我喜欢".equals(name) && out.isNull("likedPlaylist")) {
+                if (("我喜欢".equals(name) || "我喜欢的音乐".equals(name)) && out.isNull("likedPlaylist")) {
                     pl.put("name", "我喜欢的音乐");
+                    pl.put("owned", true);
                     out.put("likedPlaylist", pl);
                 } else if (pl.optBoolean("owned", true)) {
                     created.put(pl);
@@ -2459,7 +2490,63 @@ final class ExtraPlatformAuth {
         return out;
     }
 
+    private JSONArray fetchKugouWebPlaylists(int page) throws Exception {
+        Map<String, String> hdrs = new LinkedHashMap<>();
+        hdrs.put("User-Agent", BROWSER_UA);
+        JSONObject root = new JSONObject(httpGet("https://m.kugou.com/plist/index?json=true&page=" + Math.max(1, page), hdrs));
+        JSONObject plist = root.optJSONObject("plist");
+        JSONObject listObj = plist != null ? plist.optJSONObject("list") : null;
+        JSONArray rows = listObj != null ? listObj.optJSONArray("info") : null;
+        JSONArray out = new JSONArray();
+        if (rows == null) return out;
+        for (int i = 0; i < rows.length(); i++) {
+            JSONObject row = rows.optJSONObject(i);
+            if (row == null) continue;
+            String id = firstNonEmpty(row.optString("specialid"), row.optString("global_collection_id"), row.optString("id"));
+            String name = firstNonEmpty(row.optString("specialname"), row.optString("name"));
+            if (id.isEmpty() || name.isEmpty()) continue;
+            JSONObject p = new JSONObject();
+            p.put("id", id);
+            p.put("platform", "kugou");
+            p.put("name", name);
+            p.put("coverUrl", firstNonEmpty(row.optString("imgurl"), row.optString("pic")).replace("{size}", "400"));
+            p.put("trackCount", row.optInt("songcount", 0));
+            p.put("owned", false);
+            out.put(p);
+        }
+        return out;
+    }
+
+    private JSONArray fetchKugouWebCharts() throws Exception {
+        Map<String, String> hdrs = new LinkedHashMap<>();
+        hdrs.put("User-Agent", BROWSER_UA);
+        JSONObject root = new JSONObject(httpGet("https://m.kugou.com/rank/list?json=true", hdrs));
+        JSONObject rank = root.optJSONObject("rank");
+        JSONArray rows = rank != null ? rank.optJSONArray("list") : null;
+        JSONArray out = new JSONArray();
+        if (rows == null) return out;
+        for (int i = 0; i < Math.min(rows.length(), 20); i++) {
+            JSONObject row = rows.optJSONObject(i);
+            if (row == null) continue;
+            String id = firstNonEmpty(row.optString("rankid"), row.optString("id"));
+            String name = firstNonEmpty(row.optString("rankname"), row.optString("name"));
+            if (id.isEmpty() || name.isEmpty()) continue;
+            JSONObject p = new JSONObject();
+            p.put("id", "rank:" + id);
+            p.put("platform", "kugou");
+            p.put("name", name);
+            p.put("coverUrl", firstNonEmpty(row.optString("album_img_9"), row.optString("img_9"), row.optString("imgurl")).replace("{size}", "400"));
+            p.put("isToplist", true);
+            out.put(p);
+        }
+        return out;
+    }
+
     private JSONArray parseKugouPlaylists(JSONObject root) {
+        return parseKugouPlaylists(root, "");
+    }
+
+    private JSONArray parseKugouPlaylists(JSONObject root, String currentUserId) {
         JSONArray out = new JSONArray();
         JSONArray list = findFirstArray(root, "info", "lists", "special_list");
         if (list == null) return out;
@@ -2467,16 +2554,22 @@ final class ExtraPlatformAuth {
             JSONObject row = list.optJSONObject(i);
             if (row == null) continue;
             String id = firstNonEmpty(row.optString("global_collection_id"), row.optString("specialid"), row.optString("listid"));
+            String listId = row.optString("listid", "");
             String name = firstNonEmpty(row.optString("specialname"), row.optString("name"));
             if (id.isEmpty() || name.isEmpty()) continue;
             try {
                 JSONObject p = new JSONObject();
                 p.put("id", id);
+                if (!listId.isEmpty()) p.put("listId", listId);
                 p.put("platform", "kugou");
                 p.put("name", name);
                 p.put("coverUrl", firstNonEmpty(row.optString("imgurl"), row.optString("pic")).replace("{size}", "300"));
                 p.put("trackCount", row.optInt("songcount", row.optInt("count", 0)));
-                p.put("owned", row.optInt("is_edit", 1) == 1);
+                String createUid = row.optString("list_create_userid", "");
+                boolean owned = row.optInt("is_edit", 1) == 1
+                    || row.optInt("source", 0) == 1
+                    || (!currentUserId.isEmpty() && currentUserId.equals(createUid));
+                p.put("owned", owned);
                 out.put(p);
             } catch (Exception ignored) {}
         }

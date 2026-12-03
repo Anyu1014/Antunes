@@ -12,15 +12,36 @@ final class ExploreViewModel: ObservableObject {
         "学习", "工作", "运动", "驾车", "夜晚",
     ]
 
+    static let extraCategories: [String] = [
+        "推荐歌单", "排行榜",
+    ]
+
     @Published var selectedCategory = "全部"
     @Published var playlists: [PlaylistSummary] = []
     @Published var toplists: [ToplistItem] = []
     @Published var isLoading = false
     @Published var hasMore = true
+    private(set) var loadedScope: String?
     private var offset = 0
     private var highQualityBefore = 0
     private var loadTask: Task<Void, Never>?
     private var loadVersion = 0
+
+    func syncScope(_ scope: String?, isExtra: Bool) async {
+        if loadedScope == scope && (!playlists.isEmpty || !toplists.isEmpty) { return }
+        loadedScope = scope
+        let targetCat = isExtra ? "推荐歌单" : (Self.categories.contains(selectedCategory) ? selectedCategory : "全部")
+        selectedCategory = targetCat
+        playlists = []
+        toplists = []
+        offset = 0
+        highQualityBefore = 0
+        hasMore = true
+        loadTask?.cancel()
+        loadVersion += 1
+        isLoading = false
+        await loadMore()
+    }
 
     func select(_ category: String) {
         guard category != selectedCategory || playlists.isEmpty else { return }
@@ -85,6 +106,7 @@ struct ExploreView: View {
     @EnvironmentObject private var player: PlayerService
     @EnvironmentObject private var account: AccountStore
     @ObservedObject private var qqAuth = QQMusicAuth.shared
+    @ObservedObject private var extraAuth = ExtraPlatformAuthStore.shared
 
     var body: some View {
         if qqAuth.isLoggedIn && !account.hasAuthCookie {
@@ -136,19 +158,18 @@ struct ExploreView: View {
             }
         }
         .navigationTitle("精选")
-        .task {
-            if model.playlists.isEmpty, model.toplists.isEmpty {
-                await model.loadMore()
-            }
+        .task(id: account.offlineScope) {
+            await model.syncScope(account.offlineScope, isExtra: extraAuth.isLoggedIn)
         }
         }
     }
 
     private var categoryChips: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
+        let activeCategories = extraAuth.isLoggedIn ? ExploreViewModel.extraCategories : ExploreViewModel.categories
+        return ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
                 Spacer().frame(width: Theme.Layout.contentInset - 8)
-                ForEach(ExploreViewModel.categories, id: \.self) { category in
+                ForEach(activeCategories, id: \.self) { category in
                     Button {
                         model.select(category)
                     } label: {

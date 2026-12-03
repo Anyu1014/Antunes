@@ -38,16 +38,19 @@ final class HomeViewModel: ObservableObject {
     @Published var dailyFirstCover: String?
 
     private(set) var loadedAccountID: Int?
+    private(set) var loadedScope: String?
     private var loadGeneration = 0
     private var didFinishLoad = false
 
-    func load(accountID: Int?, force: Bool = false) async {
-        guard !Task.isCancelled, accountID == AccountStore.shared.authenticatedAccountID else { return }
-        if !force, loadedAccountID == accountID, didFinishLoad { return }
+    func load(accountID: Int?, scope: String? = nil, force: Bool = false) async {
+        let scope = scope ?? AccountStore.shared.offlineScope
+        guard !Task.isCancelled, accountID == AccountStore.shared.authenticatedAccountID,
+              scope == AccountStore.shared.offlineScope else { return }
+        if !force, loadedAccountID == accountID, loadedScope == scope, didFinishLoad { return }
         didFinishLoad = false
         loadGeneration += 1
         let generation = loadGeneration
-        if loadedAccountID != accountID {
+        if loadedAccountID != accountID || loadedScope != scope {
             state = .loading
             recommendPlaylists = []
             radarPlaylists = []
@@ -58,16 +61,82 @@ final class HomeViewModel: ObservableObject {
             dailyFirstCover = nil
         }
         loadedAccountID = accountID
+        loadedScope = scope
         if case .loaded = state {} else { state = .loading }
         func isCurrent() -> Bool {
             generation == loadGeneration && accountID == AccountStore.shared.authenticatedAccountID
-                && !Task.isCancelled
+                && scope == AccountStore.shared.offlineScope && !Task.isCancelled
+        }
+
+        let extraPlatform = ExtraPlatformAuthStore.shared.activePlatform
+        if let extraPlatform {
+            async let playlistsTask = try? MusicAPI.personalizedPlaylists(limit: 20)
+            async let toplistsTask = try? MusicAPI.toplists()
+            async let songsTask: [Track]? = extraPlatform == .qishui ? nil : (try? await MusicAPI.hotChartSongs(limit: 12))
+            async let albumsTask: [AlbumSummary]? = extraPlatform == .kugou ? (try? await MusicAPI.newAlbums(limit: 20)) : nil
+            async let artistsTask: [ArtistSummary]? = extraPlatform == .kugou ? (try? await MusicAPI.topArtists()) : nil
+            async let dailyTask: String? = extraPlatform == .qishui ? nil : (try? await MusicAPI.dailyRecommendSongs())?.first?.album.picUrl
+
+            let (playlistsOpt, listsOpt, songsOpt, albumsOpt, artistsOpt) =
+                await (playlistsTask, toplistsTask, songsTask, albumsTask, artistsTask)
+            guard isCurrent() else { return }
+
+            let playlists = playlistsOpt ?? []
+            let visibleToplists = Array((listsOpt ?? []).prefix(12))
+            let dailySongs = Array((songsOpt ?? []).prefix(12))
+
+            let (recTitle, songTitle, chartTitle): (String, String, String) = {
+                switch extraPlatform {
+                case .kugou: return ("酷狗推荐歌单", "酷狗每日推荐", "酷狗排行榜")
+                case .qishui: return ("汽水推荐歌单", "", "汽水排行榜")
+                case .bodian: return ("波点推荐歌单", "潮趣日推", "波波排行榜")
+                case .netease, .qq: return ("推荐歌单", "每日推荐", "排行榜")
+                }
+            }()
+
+            var extraSections: [HomeFeedSection] = []
+            if !playlists.isEmpty {
+                extraSections.append(HomeFeedSection(
+                    slot: .recommendedPlaylists,
+                    title: recTitle,
+                    content: .playlists(playlists.prefix(12).map(HomeFeedPlaylist.init))
+                ))
+            }
+            if extraPlatform != .qishui && !dailySongs.isEmpty {
+                extraSections.append(HomeFeedSection(
+                    slot: .regionalHits,
+                    title: songTitle,
+                    content: .songs(dailySongs)
+                ))
+            }
+            if !visibleToplists.isEmpty {
+                extraSections.append(HomeFeedSection(
+                    slot: .charts,
+                    title: chartTitle,
+                    content: .playlists(visibleToplists.map(HomeFeedPlaylist.init))
+                ))
+            }
+
+            recommendPlaylists = playlists
+            sections = extraSections
+            toplists = visibleToplists
+            newAlbums = albumsOpt ?? []
+            topArtists = Array((artistsOpt ?? []).shuffled().prefix(6))
+            radarPlaylists = []
+            state = playlists.isEmpty && visibleToplists.isEmpty && dailySongs.isEmpty && newAlbums.isEmpty
+                ? .error(String(localized: "网络连接失败")) : .loaded
+            let dailyCover = await dailyTask
+            if isCurrent() {
+                dailyFirstCover = dailyCover
+                if case .loaded = state { didFinishLoad = true }
+            }
+            return
         }
 
         async let blocksTask = try? MusicAPI.homepageBlocks()
         async let albumsTask = try? MusicAPI.newAlbums(limit: 20)
         async let artistsTask = try? MusicAPI.topArtists()
-        async let dailyTask = accountID == nil ? nil : (try? await MusicAPI.dailyRecommendSongs())?.first?.album.picUrl
+        async let dailyTask: String? = accountID == nil ? nil : (try? await MusicAPI.dailyRecommendSongs())?.first?.album.picUrl
 
         let primary = HomeFeed.sections(from: await blocksTask ?? [])
         guard isCurrent() else { return }
@@ -98,11 +167,10 @@ final class HomeViewModel: ObservableObject {
 
         recommendPlaylists = playlists
         let hot = topSongs ?? []
+        let visibleToplists = (lists ?? []).filter { Self.featuredToplistIDs.contains($0.id) }
         let fallbacks = HomeFeedFallbacks(
             recommendedPlaylists: playlists.prefix(12).map(HomeFeedPlaylist.init),
-            charts: (lists ?? []).filter {
-                Self.featuredToplistIDs.contains($0.id)
-            }.prefix(12).map(HomeFeedPlaylist.init),
+            charts: visibleToplists.prefix(12).map(HomeFeedPlaylist.init),
             radarPlaylists: radar.map(HomeFeedPlaylist.init),
             personalPlaylists: mine.prefix(12).map(HomeFeedPlaylist.init),
             recentlyTrending: Array(hot.prefix(12)),
@@ -112,7 +180,7 @@ final class HomeViewModel: ObservableObject {
             similar: Array(similar.prefix(12))
         )
         sections = HomeFeed.filling(primary, with: fallbacks)
-        toplists = (lists ?? []).filter { Self.featuredToplistIDs.contains($0.id) }
+        toplists = visibleToplists
         newAlbums = albums ?? []
         topArtists = Array((artists ?? []).shuffled().prefix(6))
         radarPlaylists = radar
@@ -182,6 +250,7 @@ struct HomeView: View {
     @EnvironmentObject private var account: AccountStore
     @EnvironmentObject private var player: PlayerService
     @ObservedObject private var qqAuth = QQMusicAuth.shared
+    @ObservedObject private var extraAuth = ExtraPlatformAuthStore.shared
     @StateObject private var model = HomeViewModel.shared
     @AppStorage(HomeFeed.hiddenSectionsKey) private var hiddenHomeSections = ""
 
@@ -192,6 +261,7 @@ struct HomeView: View {
         GeometryReader { geometry in
             #if os(iOS)
             if model.loadedAccountID == account.authenticatedAccountID,
+               model.loadedScope == account.offlineScope,
                case .loaded = model.state, HomeView.splitsLandscape(geometry.size) {
                 // 横屏：两栏各是独立的 ScrollView，竖滑和横划都只作用于手指所在的
                 // 半屏；文字用设计字号，只让卡片和间距适应半宽，不整体等比缩小。
@@ -207,15 +277,15 @@ struct HomeView: View {
             #endif
         }
         .navigationTitle("推荐")
-        .task(id: account.authenticatedAccountID) {
-            await model.load(accountID: account.authenticatedAccountID)
+        .task(id: "\(account.authenticatedAccountID ?? -1)|\(account.offlineScope ?? "")") {
+            await model.load(accountID: account.authenticatedAccountID, scope: account.offlineScope)
         }
         }
     }
 
     @ViewBuilder
     private func stateBody(_ size: CGSize) -> some View {
-        if model.loadedAccountID != account.authenticatedAccountID {
+        if model.loadedAccountID != account.authenticatedAccountID || model.loadedScope != account.offlineScope {
             loadingBody
         } else {
             switch model.state {
@@ -223,7 +293,7 @@ struct HomeView: View {
                 loadingBody
             case .error(let message):
                 ErrorStateView(message: message) {
-                    Task { await model.load(accountID: account.authenticatedAccountID, force: true) }
+                    Task { await model.load(accountID: account.authenticatedAccountID, scope: account.offlineScope, force: true) }
                 }
                 .frame(minHeight: 400)
             case .loaded:
@@ -304,7 +374,14 @@ struct HomeView: View {
         let artistRowHeight = Theme.Layout.artistShelfHeight
         #endif
         let visibleSections = model.sections.filter { showsHomeSection($0.slot.rawValue) }
-        let showsFeatureCards = HomeSupplement.shortcuts.contains {
+        let activeShortcuts: [HomeSupplement] = {
+            switch account.activePlatform {
+            case .qishui: return [.privateFM]
+            case .kugou, .bodian: return [.daily, .privateFM]
+            case .netease, .qq: return HomeSupplement.shortcuts
+            }
+        }()
+        let showsFeatureCards = activeShortcuts.contains {
             showsHomeSection($0.rawValue)
         }
         return LazyVStack(alignment: .leading, spacing: Theme.Layout.sectionSpacing) {
@@ -375,7 +452,7 @@ struct HomeView: View {
             }
 
             if columns != .left, showsHomeSection(HomeSupplement.topArtists.rawValue), !model.topArtists.isEmpty {
-                Shelf(title: "推荐歌手", rowHeight: artistRowHeight) {
+                Shelf(title: account.activePlatform == .kugou ? "热门歌手" : "推荐歌手", rowHeight: artistRowHeight) {
                     ForEach(model.topArtists) { artist in
                         artistCard(artist, size: artistSize)
                     }

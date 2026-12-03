@@ -119,6 +119,36 @@ final class QQMusicAuth: ObservableObject {
     private let defaults = UserDefaults.standard
     private static let guidKey = "antunes.qqmusic.guid.v1"
 
+    // MARK: - Official QR Login State
+    enum QRChannel: String, CaseIterable, Identifiable {
+        case qq = "QQ 扫码"
+        case wechat = "微信扫码"
+        var id: String { rawValue }
+    }
+
+    enum QRScanState: Equatable {
+        case waiting
+        case scanned
+        case success
+        case expired
+        case error(String)
+    }
+
+    private let qrNoRedirectDelegate = QQNoRedirectDelegate()
+    private lazy var qrURLSession: URLSession = {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.httpShouldSetCookies = false
+        cfg.httpCookieAcceptPolicy = .never
+        cfg.timeoutIntervalForRequest = 20
+        return URLSession(configuration: cfg, delegate: qrNoRedirectDelegate, delegateQueue: nil)
+    }()
+    private var qrGeneration = UUID()
+    private var qrSig = ""
+    private var qrCookies: [String: String] = [:]
+    private var qrHandshakeCookies: [HTTPCookie] = []
+    private var wxUUID = ""
+    private var wxScanned = false
+
     func trackMeta(for id: Int) -> TrackMeta? {
         trackRegistry[id]
     }
@@ -2460,5 +2490,499 @@ final class QQMusicAuth: ObservableObject {
             kSecAttrAccount as String: legacyCookiesKeychainAccount,
         ]
         SecItemDelete(query as CFDictionary)
+    }
+
+    // MARK: - Official QR Login (QQ ptlogin2 + WeChat qrconnect)
+
+    func cancelQRLogin() {
+        qrGeneration = UUID()
+        qrSig = ""
+        qrCookies = [:]
+        qrHandshakeCookies = []
+        wxUUID = ""
+        wxScanned = false
+    }
+
+    func startQRLogin(channel: QRChannel) async throws -> Data {
+        cancelQRLogin()
+        let generation = qrGeneration
+        switch channel {
+        case .qq:
+            return try await fetchQQQRCode(generation: generation)
+        case .wechat:
+            return try await fetchWeChatQRCode(generation: generation)
+        }
+    }
+
+    func pollQRLogin(channel: QRChannel) async throws -> QRScanState {
+        let generation = qrGeneration
+        switch channel {
+        case .qq:
+            return try await pollQQQR(generation: generation)
+        case .wechat:
+            return try await pollWeChatQR(generation: generation)
+        }
+    }
+
+    private func checkQRGeneration(_ generation: UUID) throws {
+        try Task.checkCancellation()
+        guard generation == qrGeneration else { throw CancellationError() }
+    }
+
+    private func fetchQQQRCode(generation: UUID) async throws -> Data {
+        var comps = URLComponents(string: "https://ssl.ptlogin2.qq.com/ptqrshow")!
+        comps.queryItems = [
+            URLQueryItem(name: "appid", value: "716027609"),
+            URLQueryItem(name: "e", value: "2"),
+            URLQueryItem(name: "l", value: "M"),
+            URLQueryItem(name: "s", value: "3"),
+            URLQueryItem(name: "d", value: "72"),
+            URLQueryItem(name: "v", value: "4"),
+            URLQueryItem(name: "t", value: String(format: "%.6f", Double.random(in: 0...1))),
+            URLQueryItem(name: "daid", value: "383"),
+            URLQueryItem(name: "pt_3rd_aid", value: "100497308"),
+        ]
+        var request = URLRequest(url: comps.url!)
+        request.setValue(Self.apiUserAgent, forHTTPHeaderField: "User-Agent")
+        request.setValue("https://xui.ptlogin2.qq.com/", forHTTPHeaderField: "Referer")
+        let (data, response) = try await qrURLSession.data(for: request)
+        try checkQRGeneration(generation)
+        collectQRCookies(from: response)
+        guard let sig = qrCookies["qrsig"], !sig.isEmpty, !data.isEmpty else {
+            throw NSError(domain: "QQMusicAuth", code: -1, userInfo: [NSLocalizedDescriptionKey: "获取 QQ 二维码失败，请检查网络后重试"])
+        }
+        qrSig = sig
+        return data
+    }
+
+    private func pollQQQR(generation: UUID) async throws -> QRScanState {
+        guard !qrSig.isEmpty else { return .expired }
+        var comps = URLComponents(string: "https://ssl.ptlogin2.qq.com/ptqrlogin")!
+        comps.queryItems = [
+            URLQueryItem(name: "u1", value: "https://graph.qq.com/oauth2.0/login_jump"),
+            URLQueryItem(name: "ptqrtoken", value: "\(Self.hash33(qrSig))"),
+            URLQueryItem(name: "ptredirect", value: "0"),
+            URLQueryItem(name: "h", value: "1"),
+            URLQueryItem(name: "t", value: "1"),
+            URLQueryItem(name: "g", value: "1"),
+            URLQueryItem(name: "from_ui", value: "1"),
+            URLQueryItem(name: "ptlang", value: "2052"),
+            URLQueryItem(name: "action", value: "0-0-\(Int(Date().timeIntervalSince1970 * 1000))"),
+            URLQueryItem(name: "js_ver", value: "22080914"),
+            URLQueryItem(name: "js_type", value: "1"),
+            URLQueryItem(name: "login_sig", value: ""),
+            URLQueryItem(name: "pt_uistyle", value: "40"),
+            URLQueryItem(name: "aid", value: "716027609"),
+            URLQueryItem(name: "daid", value: "383"),
+            URLQueryItem(name: "pt_3rd_aid", value: "100497308"),
+            URLQueryItem(name: "o1vId", value: "49283d5cbb01a744d46314da4608d929"),
+        ]
+        var request = URLRequest(url: comps.url!)
+        request.setValue(Self.apiUserAgent, forHTTPHeaderField: "User-Agent")
+        request.setValue("https://xui.ptlogin2.qq.com/", forHTTPHeaderField: "Referer")
+        request.setValue("qrsig=\(qrSig)", forHTTPHeaderField: "Cookie")
+        let (data, response) = try await qrURLSession.data(for: request)
+        try checkQRGeneration(generation)
+        collectQRCookies(from: response)
+        guard let text = String(data: data, encoding: .utf8),
+              let parsed = Self.parsePTUI(text) else {
+            return .error("QQ 登录接口异常，请重试")
+        }
+        switch parsed.code {
+        case "0":
+            guard let url = parsed.url else { return .error("登录成功但凭证获取失败") }
+            do {
+                let creds = try await completeQQOAuth(redirectURL: url, generation: generation)
+                try checkQRGeneration(generation)
+                try await completeLogin(rawCookies: creds, fromWeb: false)
+                return .success
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                return .error(error.localizedDescription)
+            }
+        case "65", "68":
+            return .expired
+        case "67":
+            return .scanned
+        case "66":
+            return .waiting
+        default:
+            return .waiting
+        }
+    }
+
+    private func completeQQOAuth(redirectURL: String, generation: UUID) async throws -> [String: String] {
+        try checkQRGeneration(generation)
+        var current = redirectURL
+        for _ in 0..<6 {
+            try checkQRGeneration(generation)
+            guard let url = URL(string: current), Self.isQQHostURL(url) else {
+                throw NSError(domain: "QQMusicAuth", code: -1, userInfo: [NSLocalizedDescriptionKey: "QQ 登录跳转地址无效，请重新扫码"])
+            }
+            var request = URLRequest(url: url)
+            request.setValue(Self.apiUserAgent, forHTTPHeaderField: "User-Agent")
+            request.setValue("https://xui.ptlogin2.qq.com/", forHTTPHeaderField: "Referer")
+            request.setValue(qrHandshakeCookieHeader(for: url, includeQRSignature: url.path == "/check_sig"), forHTTPHeaderField: "Cookie")
+            let (_, response) = try await qrURLSession.data(for: request)
+            try checkQRGeneration(generation)
+            collectQRCookies(from: response)
+            guard let http = response as? HTTPURLResponse, http.statusCode < 400 else {
+                throw NSError(domain: "QQMusicAuth", code: -1, userInfo: [NSLocalizedDescriptionKey: "QQ 扫码已确认，但登录会话建立失败，请重新扫码"])
+            }
+            guard (300...399).contains(http.statusCode),
+                  let location = http.value(forHTTPHeaderField: "Location"),
+                  let next = URL(string: location, relativeTo: url)?.absoluteURL else { break }
+            current = next.absoluteString
+        }
+
+        let authURL = URL(string: "https://graph.qq.com/oauth2.0/authorize")!
+        let graphCookies = qrHandshakeCookies(for: authURL)
+        let graphKey = graphCookies.first(where: { $0.name == "p_skey" })?.value
+            ?? graphCookies.first(where: { $0.name == "skey" })?.value ?? ""
+        guard !graphKey.isEmpty else {
+            throw NSError(domain: "QQMusicAuth", code: -1, userInfo: [NSLocalizedDescriptionKey: "QQ 扫码已确认，但未取得授权会话，请重新扫码"])
+        }
+        let fields: [String: String] = [
+            "response_type": "code",
+            "client_id": "100497308",
+            "redirect_uri": "https://y.qq.com/portal/wx_redirect.html?login_type=1&surl=https://y.qq.com/",
+            "scope": "all", "state": "state", "switch": "", "from_ptlogin": "1",
+            "src": "1", "update_auth": "1", "openapi": "80901010_1030",
+            "g_tk": "\(Self.hash5381(graphKey))",
+            "auth_time": "\(Int(Date().timeIntervalSince1970 * 1000))",
+            "ui": "DFEC5395-9E69-4D3E-96A6-300BB770874D",
+        ]
+        var authRequest = URLRequest(url: authURL)
+        authRequest.httpMethod = "POST"
+        authRequest.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        authRequest.setValue(Self.apiUserAgent, forHTTPHeaderField: "User-Agent")
+        authRequest.setValue("https://graph.qq.com/", forHTTPHeaderField: "Referer")
+        authRequest.setValue(qrHandshakeCookieHeader(for: authURL), forHTTPHeaderField: "Cookie")
+        authRequest.httpBody = Self.qrFormEncode(fields).data(using: .utf8)
+        let (_, authResponse) = try await qrURLSession.data(for: authRequest)
+        try checkQRGeneration(generation)
+        collectQRCookies(from: authResponse)
+        guard let http = authResponse as? HTTPURLResponse,
+              (300...399).contains(http.statusCode),
+              let location = http.value(forHTTPHeaderField: "Location"),
+              let callback = URL(string: location, relativeTo: authURL)?.absoluteURL,
+              Self.isQQHostURL(callback),
+              let code = Self.extractOAuthCode(from: callback.absoluteString), !code.isEmpty else {
+            let status = (authResponse as? HTTPURLResponse)?.statusCode ?? -1
+            throw NSError(domain: "QQMusicAuth", code: -1, userInfo: [NSLocalizedDescriptionKey: "QQ 授权未返回凭证（HTTP \(status)），请重新扫码"])
+        }
+
+        let loginURL = URL(string: "https://u.y.qq.com/cgi-bin/musicu.fcg")!
+        let body: [String: Any] = [
+            "comm": ["g_tk": 5381, "platform": "yqq", "ct": 24, "cv": 0],
+            "req": ["module": "QQConnectLogin.LoginServer", "method": "QQLogin", "param": ["code": code]],
+        ]
+        var loginRequest = URLRequest(url: loginURL)
+        loginRequest.httpMethod = "POST"
+        loginRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        loginRequest.setValue(Self.apiUserAgent, forHTTPHeaderField: "User-Agent")
+        loginRequest.setValue("https://y.qq.com/", forHTTPHeaderField: "Referer")
+        loginRequest.setValue(qrHandshakeCookieHeader(for: loginURL), forHTTPHeaderField: "Cookie")
+        loginRequest.httpBody = try JSONSerialization.data(withJSONObject: body)
+        let (loginData, loginResponse) = try await qrURLSession.data(for: loginRequest)
+        try checkQRGeneration(generation)
+        guard let loginHTTP = loginResponse as? HTTPURLResponse, (200..<300).contains(loginHTTP.statusCode) else {
+            throw NSError(domain: "QQMusicAuth", code: -1, userInfo: [NSLocalizedDescriptionKey: "QQ 授权已完成，但 QQ 音乐登录失败，请重试"])
+        }
+        let json = (try? JSONSerialization.jsonObject(with: loginData)) as? [String: Any]
+        let req = json?["req"] as? [String: Any]
+        if let ret = json?["code"] as? Int, ret != 0 {
+            throw NSError(domain: "QQMusicAuth", code: ret, userInfo: [NSLocalizedDescriptionKey: "QQ 音乐拒绝登录（\(ret)），请重新扫码"])
+        }
+        if let ret = req?["code"] as? Int, ret != 0 {
+            throw NSError(domain: "QQMusicAuth", code: ret, userInfo: [NSLocalizedDescriptionKey: "QQ 音乐凭证换取失败（\(ret)），请重新扫码"])
+        }
+        collectQRCookies(from: loginResponse)
+        var merged = qrCookies
+        if let data = req?["data"] as? [String: Any] {
+            Self.mergeLoginData(data, into: &merged, defaultLoginType: 2)
+        }
+        return merged
+    }
+
+    private func fetchWeChatQRCode(generation: UUID) async throws -> Data {
+        let appID = "wx48db31d50e334801"
+        let entry = "https://open.weixin.qq.com/connect/qrconnect"
+        var comps = URLComponents(string: entry)!
+        comps.queryItems = [
+            URLQueryItem(name: "appid", value: appID),
+            URLQueryItem(name: "redirect_uri", value: "https://y.qq.com/portal/wx_redirect.html?login_type=2&surl=https://y.qq.com/"),
+            URLQueryItem(name: "response_type", value: "code"),
+            URLQueryItem(name: "scope", value: "snsapi_login"),
+            URLQueryItem(name: "state", value: "STATE"),
+            URLQueryItem(name: "href", value: "https://y.qq.com/mediastyle/music_v17/src/css/popup_wechat.css#wechat_redirect"),
+        ]
+        var pageReq = URLRequest(url: comps.url!)
+        pageReq.setValue(Self.apiUserAgent, forHTTPHeaderField: "User-Agent")
+        let (pageData, pageResp) = try await qrURLSession.data(for: pageReq)
+        try checkQRGeneration(generation)
+        guard (pageResp as? HTTPURLResponse)?.statusCode == 200 else {
+            throw NSError(domain: "QQMusicAuth", code: -1, userInfo: [NSLocalizedDescriptionKey: "获取微信二维码失败，请检查网络后重试"])
+        }
+        let html = String(decoding: pageData, as: UTF8.self)
+        guard let uuid = Self.regexCaptures(#"uuid=([A-Za-z0-9_-]+)""#, in: html).first, !uuid.isEmpty else {
+            throw NSError(domain: "QQMusicAuth", code: -1, userInfo: [NSLocalizedDescriptionKey: "微信二维码参数解析失败，请重试"])
+        }
+        let imgURL = URL(string: "https://open.weixin.qq.com/connect/qrcode/\(uuid)")!
+        var imgReq = URLRequest(url: imgURL)
+        imgReq.setValue(Self.apiUserAgent, forHTTPHeaderField: "User-Agent")
+        imgReq.setValue(entry, forHTTPHeaderField: "Referer")
+        let (imgData, imgResp) = try await qrURLSession.data(for: imgReq)
+        try checkQRGeneration(generation)
+        guard (imgResp as? HTTPURLResponse)?.statusCode == 200, !imgData.isEmpty else {
+            throw NSError(domain: "QQMusicAuth", code: -1, userInfo: [NSLocalizedDescriptionKey: "微信二维码图片加载失败，请重试"])
+        }
+        wxUUID = uuid
+        wxScanned = false
+        return imgData
+    }
+
+    private func pollWeChatQR(generation: UUID) async throws -> QRScanState {
+        guard !wxUUID.isEmpty else { return .expired }
+        var poll = URLComponents(string: "https://lp.open.weixin.qq.com/connect/l/qrconnect")!
+        poll.queryItems = [
+            URLQueryItem(name: "uuid", value: wxUUID),
+            URLQueryItem(name: "_", value: "\(Int(Date().timeIntervalSince1970 * 1000))"),
+        ]
+        if wxScanned {
+            poll.queryItems?.append(URLQueryItem(name: "last", value: "404"))
+        }
+        var request = URLRequest(url: poll.url!, timeoutInterval: 25)
+        request.setValue(Self.apiUserAgent, forHTTPHeaderField: "User-Agent")
+        request.setValue("https://open.weixin.qq.com/", forHTTPHeaderField: "Referer")
+        let data: Data
+        do {
+            let (respData, resp) = try await qrURLSession.data(for: request)
+            try checkQRGeneration(generation)
+            guard (resp as? HTTPURLResponse)?.statusCode == 200 else { return .waiting }
+            data = respData
+        } catch let err as URLError where err.code == .timedOut {
+            return wxScanned ? .scanned : .waiting
+        }
+        let text = String(decoding: data, as: UTF8.self)
+        let fields = Self.regexCaptures(#"window\.wx_errcode\s*=\s*(\d+);\s*window\.wx_code\s*=\s*'([^']*)'"#, in: text)
+        guard fields.count == 2 else { return .waiting }
+        switch fields[0] {
+        case "408":
+            return wxScanned ? .scanned : .waiting
+        case "404":
+            wxScanned = true
+            return .scanned
+        case "405":
+            let code = fields[1]
+            guard !code.isEmpty else { return .error("微信授权码为空，请重新扫码") }
+            do {
+                let creds = try await exchangeWeChatCode(code, generation: generation)
+                try checkQRGeneration(generation)
+                try await completeLogin(rawCookies: creds, fromWeb: false)
+                return .success
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                return .error(error.localizedDescription)
+            }
+        case "402":
+            return .expired
+        case "403":
+            return .error("微信已取消登录")
+        default:
+            return .error("微信扫码失败（\(fields[0])）")
+        }
+    }
+
+    private func exchangeWeChatCode(_ code: String, generation: UUID) async throws -> [String: String] {
+        let loginURL = URL(string: "https://u.y.qq.com/cgi-bin/musicu.fcg")!
+        let body: [String: Any] = [
+            "comm": ["g_tk": 5381, "platform": "yqq", "ct": 24, "cv": 0, "tmeLoginType": 1],
+            "req": [
+                "module": "music.login.LoginServer",
+                "method": "Login",
+                "param": ["code": code, "strAppid": "wx48db31d50e334801"],
+            ],
+        ]
+        var request = URLRequest(url: loginURL)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue(Self.apiUserAgent, forHTTPHeaderField: "User-Agent")
+        request.setValue("https://y.qq.com/", forHTTPHeaderField: "Referer")
+        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        let (data, response) = try await qrURLSession.data(for: request)
+        try checkQRGeneration(generation)
+        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            throw NSError(domain: "QQMusicAuth", code: -1, userInfo: [NSLocalizedDescriptionKey: "微信授权已完成，但 QQ 音乐登录失败，请重试"])
+        }
+        let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        let req = json?["req"] as? [String: Any]
+        if let ret = json?["code"] as? Int, ret != 0 {
+            throw NSError(domain: "QQMusicAuth", code: ret, userInfo: [NSLocalizedDescriptionKey: "QQ 音乐拒绝登录（\(ret)），请重新扫码"])
+        }
+        if let ret = req?["code"] as? Int, ret != 0 {
+            throw NSError(domain: "QQMusicAuth", code: ret, userInfo: [NSLocalizedDescriptionKey: "微信凭证换取失败（\(ret)），请重新扫码"])
+        }
+        var merged: [String: String] = [:]
+        if let payload = req?["data"] as? [String: Any] {
+            Self.mergeLoginData(payload, into: &merged, defaultLoginType: 1)
+        }
+        return merged
+    }
+
+    private static func mergeLoginData(_ data: [String: Any], into cookies: inout [String: String], defaultLoginType: Int) {
+        if let musicKey = data["musickey"] as? String, !musicKey.isEmpty {
+            cookies["musickey"] = musicKey
+            cookies["qm_keyst"] = musicKey
+            cookies["qqmusic_key"] = musicKey
+        }
+        let exactID = (data["str_musicid"] as? String) ?? ""
+        if !exactID.isEmpty && exactID != "0" {
+            cookies["str_musicid"] = exactID
+            cookies["uin"] = exactID
+        } else if let musicID = data["musicid"] as? NSNumber, musicID.int64Value > 0 {
+            cookies["uin"] = musicID.stringValue
+            cookies["str_musicid"] = musicID.stringValue
+        } else if let musicID = data["musicid"] as? String, !musicID.isEmpty && musicID != "0" {
+            cookies["uin"] = musicID
+            cookies["str_musicid"] = musicID
+        }
+        let loginType = (data["loginType"] as? Int) ?? defaultLoginType
+        cookies["music_login_type"] = String(loginType)
+        cookies["login_type"] = String(loginType)
+        if loginType == 1, let uid = cookies["uin"], !uid.isEmpty {
+            cookies["wxuin"] = uid.hasPrefix("o") ? uid : "o\(uid)"
+        }
+        for key in ["encryptUin", "openid", "unionid", "refresh_token", "refresh_key", "musickeyCreateTime", "keyExpiresIn", "nick", "logo"] {
+            let value = (data[key] as? String) ?? (data[key] as? NSNumber)?.stringValue ?? ""
+            if !value.isEmpty { cookies[key] = value }
+        }
+        if loginType == 1, let openid = cookies["openid"], !openid.isEmpty {
+            cookies["wxopenid"] = openid
+        }
+        if let euin = cookies["encryptUin"], !euin.isEmpty {
+            cookies["euin"] = euin
+        }
+    }
+
+    private func qrHandshakeCookies(for url: URL) -> [HTTPCookie] {
+        guard let host = url.host?.lowercased() else { return [] }
+        let path = url.path.isEmpty ? "/" : url.path
+        return qrHandshakeCookies.filter { cookie in
+            let domain = cookie.domain.lowercased()
+            let bare = domain.hasPrefix(".") ? String(domain.dropFirst()) : domain
+            let matchesHost = host == bare || (domain.hasPrefix(".") && host.hasSuffix("." + bare))
+            let matchesPath = path == cookie.path || (path.hasPrefix(cookie.path) && (cookie.path.hasSuffix("/") || path.dropFirst(cookie.path.count).hasPrefix("/")))
+            return matchesHost && matchesPath && (!cookie.isSecure || url.scheme == "https")
+                && (cookie.expiresDate.map { $0 > Date() } ?? true)
+        }.sorted { $0.path.count > $1.path.count }
+    }
+
+    private func qrHandshakeCookieHeader(for url: URL, includeQRSignature: Bool = false) -> String {
+        var pairs = qrHandshakeCookies(for: url)
+            .filter { !includeQRSignature || $0.name != "qrsig" }
+            .map { "\($0.name)=\($0.value)" }
+        if includeQRSignature, !qrSig.isEmpty { pairs.append("qrsig=\(qrSig)") }
+        return pairs.joined(separator: "; ")
+    }
+
+    private func collectQRCookies(from response: URLResponse) {
+        guard let http = response as? HTTPURLResponse, let url = http.url else { return }
+        var headers: [String: String] = [:]
+        for (key, value) in http.allHeaderFields {
+            headers[String(describing: key)] = (value as? [String])?.joined(separator: ", ") ?? String(describing: value)
+        }
+        for cookie in HTTPCookie.cookies(withResponseHeaderFields: headers, for: url) where !cookie.name.isEmpty {
+            qrHandshakeCookies.removeAll { $0.name == cookie.name && $0.domain == cookie.domain && $0.path == cookie.path }
+            if let expires = cookie.expiresDate, expires <= Date() { continue }
+            qrHandshakeCookies.append(cookie)
+            qrCookies[cookie.name] = cookie.value
+        }
+    }
+
+    private static func isQQHostURL(_ url: URL) -> Bool {
+        guard url.scheme?.lowercased() == "https", let host = url.host?.lowercased() else { return false }
+        return host == "qq.com" || host.hasSuffix(".qq.com")
+    }
+
+    private static func parsePTUI(_ text: String) -> (code: String, url: String?, nickname: String)? {
+        guard let open = text.firstIndex(of: "("), let close = text.lastIndex(of: ")") else { return nil }
+        let inner = String(text[text.index(after: open)..<close])
+        let pattern = #"'((?:\\.|[^'\\])*)'|"((?:\\.|[^"\\])*)""#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
+        let parts = regex.matches(in: inner, range: NSRange(inner.startIndex..., in: inner)).compactMap { match -> String? in
+            let index = match.range(at: 1).location != NSNotFound ? 1 : 2
+            guard let range = Range(match.range(at: index), in: inner) else { return nil }
+            return String(inner[range])
+                .replacingOccurrences(of: "\\'", with: "'")
+                .replacingOccurrences(of: "\\\"", with: "\"")
+                .replacingOccurrences(of: "\\\\", with: "\\")
+        }
+        guard parts.count >= 5 else { return nil }
+        let url = parts.dropFirst().first { $0.hasPrefix("https://") || $0.hasPrefix("http://") }
+        return (parts[0], url, parts.last ?? "")
+    }
+
+    private static func extractOAuthCode(from urlString: String) -> String? {
+        guard let url = URL(string: urlString),
+              let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let items = comps.queryItems else { return nil }
+        return items.first(where: { $0.name == "code" })?.value
+    }
+
+    private static func qrFormEncode(_ fields: [String: String]) -> String {
+        let allowed = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
+        return fields.keys.sorted().map { key in
+            let k = key.addingPercentEncoding(withAllowedCharacters: allowed) ?? ""
+            let v = (fields[key] ?? "").addingPercentEncoding(withAllowedCharacters: allowed) ?? ""
+            return "\(k)=\(v)"
+        }.joined(separator: "&")
+    }
+
+    private static func regexCaptures(_ pattern: String, in text: String) -> [String] {
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) else { return [] }
+        return (1..<match.numberOfRanges).compactMap {
+            Range(match.range(at: $0), in: text).map { String(text[$0]) }
+        }
+    }
+
+    private static func hash33(_ t: String) -> Int {
+        var e: Double = 0
+        for unit in t.utf16 {
+            e = e + Double(toInt32Shift(e)) + Double(unit)
+        }
+        return Int(toInt32(e) & 0x7FFF_FFFF)
+    }
+
+    private static func hash5381(_ t: String) -> Int {
+        var e: Double = 5381
+        for unit in t.utf16 {
+            e = e + Double(toInt32Shift(e)) + Double(unit)
+        }
+        return Int(toInt32(e) & 0x7FFF_FFFF)
+    }
+
+    private static func toInt32Shift(_ d: Double) -> Int32 {
+        let u = toUInt32(d)
+        return Int32(bitPattern: u &* 32)
+    }
+
+    private static func toInt32(_ d: Double) -> Int32 {
+        Int32(bitPattern: toUInt32(d))
+    }
+
+    private static func toUInt32(_ d: Double) -> UInt32 {
+        var r = d.truncatingRemainder(dividingBy: 4294967296.0)
+        if r < 0 { r += 4294967296.0 }
+        return UInt32(r)
+    }
+}
+
+private final class QQNoRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil)
     }
 }

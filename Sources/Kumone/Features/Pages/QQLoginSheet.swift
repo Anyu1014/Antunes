@@ -1,5 +1,10 @@
 import SwiftUI
 import WebKit
+#if canImport(UIKit)
+import UIKit
+#elseif canImport(AppKit)
+import AppKit
+#endif
 
 struct QQLoginSheet: View {
     @Environment(\.dismiss) private var dismiss
@@ -27,6 +32,7 @@ struct QQLoginEmbeddedView: View {
     var onSuccess: () -> Void
 
     private enum Mode: String, CaseIterable, Identifiable {
+        case qr = "扫码登录"
         case web = "网页登录"
         case cookie = "Cookie 导入"
 
@@ -35,7 +41,15 @@ struct QQLoginEmbeddedView: View {
 
     @ObservedObject private var qqAuth = QQMusicAuth.shared
 
-    @State private var mode: Mode = .web
+    @State private var mode: Mode = .qr
+    @State private var qrChannel: QQMusicAuth.QRChannel = .qq
+    @State private var qrImageData: Data?
+    @State private var qrStatus = "正在获取二维码…"
+    @State private var qrExpired = false
+    @State private var qrLoading = false
+    @State private var qrError: String?
+    @State private var qrTask: Task<Void, Never>?
+
     @State private var isWebLoading = true
     @State private var isSyncing = false
     @State private var webError: String?
@@ -58,10 +72,216 @@ struct QQLoginEmbeddedView: View {
             .disabled(isSyncing || isImportingCookie)
 
             switch mode {
+            case .qr:
+                qrLoginPanel
             case .web:
                 webLoginPanel
             case .cookie:
                 cookieImportPanel
+            }
+        }
+        .onChange(of: mode) { next in
+            if next == .qr {
+                startQRFlow()
+            } else {
+                stopQRFlow()
+            }
+        }
+        .onChange(of: qrChannel) { _ in
+            if mode == .qr {
+                startQRFlow()
+            }
+        }
+        .onDisappear {
+            stopQRFlow()
+        }
+    }
+
+    // MARK: - Official QR Login
+
+    private var qrLoginPanel: some View {
+        ScrollView {
+            VStack(spacing: 16) {
+                HStack(spacing: 10) {
+                    ForEach(QQMusicAuth.QRChannel.allCases) { channel in
+                        let selected = qrChannel == channel
+                        Button {
+                            qrChannel = channel
+                        } label: {
+                            Text(channel.rawValue)
+                                .font(.subheadline.weight(.medium))
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 7)
+                                .background(
+                                    selected ? Theme.accent : Color.secondary.opacity(0.12),
+                                    in: Capsule()
+                                )
+                                .foregroundStyle(selected ? .white : .primary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.top, 8)
+
+                ZStack {
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .fill(Color.white)
+                        .shadow(color: .black.opacity(0.08), radius: 10, y: 3)
+
+                    if let qrImageData, let img = platformImage(from: qrImageData) {
+                        img
+                            .interpolation(.none)
+                            .resizable()
+                            .scaledToFit()
+                            .padding(14)
+                            .opacity(qrExpired ? 0.22 : 1)
+                    } else if qrLoading {
+                        ProgressView()
+                    } else {
+                        Image(systemName: "qrcode")
+                            .font(.system(size: 56))
+                            .foregroundStyle(.secondary)
+                    }
+
+                    if qrExpired {
+                        Button {
+                            startQRFlow()
+                        } label: {
+                            VStack(spacing: 6) {
+                                Image(systemName: "arrow.clockwise.circle.fill")
+                                    .font(.system(size: 32))
+                                Text("点击刷新")
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .foregroundStyle(.primary)
+                            .padding(14)
+                            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .frame(width: 210, height: 210)
+
+                Text(qrStatus)
+                    .font(.subheadline)
+                    .foregroundStyle(.primary)
+                    .multilineTextAlignment(.center)
+
+                if let qrError {
+                    Text(qrError)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                        .multilineTextAlignment(.center)
+                }
+
+                Text(qrChannel == .qq
+                     ? "使用手机 QQ 扫描上方二维码授权登录。单设备可截图后在手机 QQ 扫一扫相册识别。"
+                     : "使用手机微信扫描上方二维码授权登录。微信可能不支持本机相册识别，建议用另一台设备扫码。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 12)
+
+                Button {
+                    startQRFlow()
+                } label: {
+                    Label("刷新二维码", systemImage: "arrow.clockwise")
+                        .font(.subheadline.weight(.medium))
+                }
+                .buttonStyle(.bordered)
+                .tint(Theme.accent)
+                .disabled(qrLoading)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(20)
+        }
+        .onAppear {
+            if qrImageData == nil && qrTask == nil {
+                startQRFlow()
+            }
+        }
+    }
+
+    private func platformImage(from data: Data) -> Image? {
+        #if canImport(UIKit)
+        return UIImage(data: data).map { Image(uiImage: $0) }
+        #elseif canImport(AppKit)
+        return NSImage(data: data).map { Image(nsImage: $0) }
+        #else
+        return nil
+        #endif
+    }
+
+    private func stopQRFlow() {
+        qrTask?.cancel()
+        qrTask = nil
+        qqAuth.cancelQRLogin()
+    }
+
+    private func startQRFlow() {
+        stopQRFlow()
+        let channel = qrChannel
+        qrImageData = nil
+        qrExpired = false
+        qrError = nil
+        qrLoading = true
+        qrStatus = "正在获取二维码…"
+
+        qrTask = Task { @MainActor in
+            do {
+                let data = try await qqAuth.startQRLogin(channel: channel)
+                guard !Task.isCancelled else { return }
+                qrImageData = data
+                qrLoading = false
+                qrStatus = channel == .qq ? "请使用手机 QQ 扫码登录" : "请使用手机微信扫码登录"
+
+                var consecutiveErrors = 0
+                while !Task.isCancelled {
+                    if channel == .qq {
+                        try? await Task.sleep(for: .seconds(2))
+                    }
+                    guard !Task.isCancelled else { return }
+                    do {
+                        let state = try await qqAuth.pollQRLogin(channel: channel)
+                        guard !Task.isCancelled else { return }
+                        consecutiveErrors = 0
+                        switch state {
+                        case .waiting:
+                            qrStatus = channel == .qq ? "请使用手机 QQ 扫码登录" : "请使用手机微信扫码登录"
+                        case .scanned:
+                            qrStatus = "已扫码，请在手机上确认登录…"
+                        case .success:
+                            ToastCenter.shared.show("✓ QQ 音乐登录成功")
+                            onSuccess()
+                            return
+                        case .expired:
+                            qrExpired = true
+                            qrStatus = "二维码已过期，请点击刷新"
+                            return
+                        case .error(let msg):
+                            qrError = msg
+                            qrStatus = "登录未完成"
+                            return
+                        }
+                    } catch is CancellationError {
+                        return
+                    } catch {
+                        // 单设备切屏到 QQ/微信期间网络可能短暂中断，保留原二维码继续重试
+                        consecutiveErrors += 1
+                        if consecutiveErrors >= 15 {
+                            qrError = error.localizedDescription
+                            qrStatus = "网络异常，请刷新重试"
+                            return
+                        }
+                        try? await Task.sleep(for: .seconds(2))
+                    }
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                qrLoading = false
+                qrError = error.localizedDescription
+                qrStatus = "二维码获取失败"
             }
         }
     }

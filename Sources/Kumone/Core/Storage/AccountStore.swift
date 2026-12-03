@@ -83,6 +83,15 @@ final class AccountStore: ObservableObject {
             likedTrackIDs = snapshot.likedTrackIDs
             userPlaylists = snapshot.playlists
             profileBinding = snapshot.authenticationFingerprint
+        } else if ExtraPlatformAuthStore.shared.isLoggedIn {
+            let activeID = ExtraPlatformAuthStore.shared.activeAccountID
+            if !activeID.isEmpty,
+               let snapshot = AccountSnapshotStorage.forExtraAccount(activeID).load(fingerprint: "extra:\(activeID)") {
+                profile = snapshot.profile
+                likedTrackIDs = snapshot.likedTrackIDs
+                userPlaylists = snapshot.playlists
+                profileBinding = nil
+            }
         }
     }
 
@@ -286,7 +295,7 @@ final class AccountStore: ObservableObject {
 
     #if os(iOS)
     func switchSavedAccount(_ id: Int) async throws {
-        guard id != authenticatedAccountID else { return }
+        guard !(hasAuthCookie && id == authenticatedAccountID) else { return }
         guard let record = try SavedMusicAccounts.load().first(where: { $0.id == id }) else {
             throw MusicAPIError.needLogin
         }
@@ -295,7 +304,7 @@ final class AccountStore: ObservableObject {
     }
 
     func removeSavedAccount(_ id: Int) throws {
-        guard id != authenticatedAccountID else { return }
+        guard !(hasAuthCookie && id == authenticatedAccountID) else { return }
         let records = try SavedMusicAccounts.load().filter { $0.id != id }
         try SavedMusicAccounts.save(records)
         publishSavedAccounts(records)
@@ -317,7 +326,7 @@ final class AccountStore: ObservableObject {
     /// preserving the NetEase account in SavedMusicAccounts without revoking its server session.
     func deactivateForSwitch() {
         #if os(iOS)
-        if let current = profile, authenticatedAccountID == current.userId {
+        if hasAuthCookie, let current = profile, authenticatedAccountID == current.userId {
             try? saveActiveAccount(current)
         }
         #endif
@@ -337,7 +346,7 @@ final class AccountStore: ObservableObject {
         #if os(iOS)
         let previous = try SavedMusicAccounts.load()
         var records = previous
-        if let current = profile, authenticatedAccountID == current.userId {
+        if hasAuthCookie, let current = profile, authenticatedAccountID == current.userId {
             records = try SavedMusicAccounts.updating(records, profile: current,
                                                        cookies: MusicClient.shared.authenticationCookies(),
                                                        otherPlatformCount: QQMusicAuth.shared.savedAccounts.count + ExtraPlatformAuthStore.shared.savedAccounts.count)
@@ -367,12 +376,20 @@ final class AccountStore: ObservableObject {
         saveSnapshot()
     }
 
-    /// 酷狗 / 汽水 / 波点账号激活或退出时，同步合成 `UserProfile` 并刷新该账号的独立曲库。
+    /// 酷狗 / 汽水 / 波点账号激活或退出时，同步合成 `UserProfile` 并优先还原本地缓存曲库，再后台刷新。
     func activateExtraPlatformProfile(_ value: UserProfile?, refreshRemoteLibrary: Bool = true) async {
         bootstrapGeneration += 1
         applyProfile(value, binding: nil)
-        if value != nil && refreshRemoteLibrary {
-            await refreshLibrary()
+        if value != nil {
+            let activeID = ExtraPlatformAuthStore.shared.activeAccountID
+            if !activeID.isEmpty,
+               let snapshot = AccountSnapshotStorage.forExtraAccount(activeID).load(fingerprint: "extra:\(activeID)") {
+                userPlaylists = snapshot.playlists
+                likedTrackIDs = snapshot.likedTrackIDs
+            }
+            if refreshRemoteLibrary {
+                await refreshLibrary()
+            }
         }
     }
 
@@ -395,7 +412,17 @@ final class AccountStore: ObservableObject {
     }
 
     private func saveSnapshot() {
-        guard let profile, let binding = profileBinding, binding == MusicClient.shared.authenticationFingerprint else { return }
+        guard let profile else { return }
+        if ExtraPlatformAuthStore.shared.isLoggedIn {
+            let activeID = ExtraPlatformAuthStore.shared.activeAccountID
+            guard !activeID.isEmpty else { return }
+            try? AccountSnapshotStorage.forExtraAccount(activeID).save(
+                .init(authenticationFingerprint: "extra:\(activeID)", profile: profile,
+                      likedTrackIDs: likedTrackIDs, playlists: userPlaylists, savedAt: Date())
+            )
+            return
+        }
+        guard let binding = profileBinding, binding == MusicClient.shared.authenticationFingerprint else { return }
         try? AccountSnapshotStorage.shared.save(.init(authenticationFingerprint: binding, profile: profile,
                                                       likedTrackIDs: likedTrackIDs, playlists: userPlaylists, savedAt: Date()))
     }

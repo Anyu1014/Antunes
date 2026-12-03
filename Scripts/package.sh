@@ -46,7 +46,7 @@ build_ios() {
   local dd="$SRC/ios/DerivedData"
   ( cd "$SRC" && /Users/y/toolchains/bin/xcodebuild -project ios/Antunes.xcodeproj -scheme Antunes -configuration Release \
       -sdk iphoneos -destination 'generic/platform=iOS' \
-      DEVELOPMENT_TEAM="$KUMONE_TEAM_ID" CODE_SIGN_STYLE=Automatic \
+      DEVELOPMENT_TEAM="$KUMONE_TEAM_ID" CODE_SIGN_STYLE=Automatic -allowProvisioningUpdates \
       -derivedDataPath "$dd" -quiet build )
   local app="$dd/Build/Products/Release-iphoneos/Antunes.app"
   [ -d "$app" ] || { echo "iOS .app 不存在" >&2; exit 1; }

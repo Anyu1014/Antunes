@@ -1266,6 +1266,7 @@ struct IOSLibraryView: View {
     @AppStorage("librarySearchButton") private var librarySearchButton = true
     @Binding var showLogin: Bool
     @EnvironmentObject private var account: AccountStore
+    @ObservedObject private var extraAuth = ExtraPlatformAuthStore.shared
     @Environment(\.scenePhase) private var scenePhase
     @State private var hasUnreadMessages = false
     @State private var showQuickAccountPopover = false
@@ -1401,6 +1402,28 @@ struct IOSLibraryView: View {
                             try await qqAuth.switchAccount(saved.id)
                             await qqAuth.refreshLibrary()
                             ToastCenter.shared.show("已切换至 QQ 音乐")
+                        } catch {
+                            ToastCenter.shared.show("切换失败：\(error.localizedDescription)")
+                        }
+                    }
+                }
+            ))
+        }
+        for saved in extraAuth.savedAccounts {
+            let isActive = !account.hasAuthCookie && !qqAuth.isLoggedIn && extraAuth.isLoggedIn && extraAuth.activeAccountID == saved.id
+            items.append(QuickAccountItem(
+                id: "ex:\(saved.id)",
+                nickname: saved.nickname.isEmpty ? "\(saved.platform.displayName)用户" : saved.nickname,
+                platformLabel: saved.platform.displayName,
+                avatarURL: URL(string: saved.avatarURL),
+                isActive: isActive,
+                onSelect: {
+                    showQuickAccountPopover = false
+                    guard !isActive else { return }
+                    Task {
+                        do {
+                            try await extraAuth.switchAccount(saved.id)
+                            ToastCenter.shared.show("已切换至 \(saved.platform.displayName)")
                         } catch {
                             ToastCenter.shared.show("切换失败：\(error.localizedDescription)")
                         }
@@ -1799,7 +1822,7 @@ struct IOSLibraryView: View {
                 }
             }
 
-            if account.hasAuthCookie {
+            if account.hasAuthCookie || extraAuth.isLoggedIn {
                 if columns != .right {
                     Section("我的音乐") {
                         ForEach(libraryRowOrder, id: \.self) { key in
@@ -1809,7 +1832,7 @@ struct IOSLibraryView: View {
                 }
 
                 if columns != .left, libraryShowsCreatedPlaylists {
-                    if !account.createdPlaylists.isEmpty {
+                    if !account.createdPlaylists.isEmpty || extraAuth.isLoggedIn {
                         Section {
                             ForEach(account.createdPlaylists) { playlist in
                                 NavigationLink(value: Destination.playlist(playlist.id)) {

@@ -433,6 +433,9 @@ enum MusicAPI {
     }
 
     static func homepageBlocks() async throws -> [HomePageResponse.Block] {
+        if await ExtraPlatformRouter.shared.activePlatform != nil {
+            return []
+        }
         let response = try await eapi(HomePageResponse.self, "/homepage/block/page",
                                       ["refresh": false, "cursor": ""])
         return response.data?.blocks ?? []
@@ -564,7 +567,10 @@ enum MusicAPI {
     /// Lightweight name + cover fetch (used for the personalized radar playlists,
     /// whose title/artwork are generated per account).
     static func playlistBrief(id: Int) async throws -> PlaylistBrief.Body {
-        try await eapi(PlaylistBrief.self, "/v6/playlist/detail", ["id": id, "n": 1, "s": 0]).playlist
+        if await ExtraPlatformRouter.shared.activePlatform != nil {
+            throw MusicProviderError.unsupported
+        }
+        return try await eapi(PlaylistBrief.self, "/v6/playlist/detail", ["id": id, "n": 1, "s": 0]).playlist
     }
 
     struct SongDetailResponse: Decodable {
@@ -820,6 +826,9 @@ enum MusicAPI {
 
     /// 心动模式 — generates a heartbeat-mode queue from a seed song in a playlist.
     static func intelligenceList(songID: Int, playlistID: Int) async throws -> [Track] {
+        if await ExtraPlatformRouter.shared.activePlatform != nil {
+            return []
+        }
         let resp = try await eapi(IntelligenceResponse.self, "/playmode/intelligence/list",
                                   ["songId": songID, "type": "fromPlayOne",
                                    "playlistId": playlistID, "startMusicId": songID, "count": 1])
@@ -947,6 +956,9 @@ enum MusicAPI {
     /// Through the eapi, as the like above: the same radio endpoints, the
     /// same risk control.
     static func fmTrash(id: Int) async throws {
+        if await ExtraPlatformRouter.shared.activePlatform != nil {
+            return
+        }
         _ = try await eapi(CodeOnly.self, "/radio/trash/add",
                            ["alg": "RT", "songId": String(id), "time": "25"])
     }
@@ -1133,11 +1145,18 @@ enum MusicAPI {
     /// 「近期云村热播」「最近的热门歌曲」两个板块的兜底数据源；
     /// `/top/song` 在 eapi 下取不到（服务端回「接口未找到！」），所以走榜单详情。
     static func hotChartSongs(limit: Int = 24) async throws -> [Track] {
+        if let extra = await ExtraPlatformRouter.shared.activePlatform {
+            let tracks = try await ExtraPlatformRouter.shared.recommendations(fm: extra == .qishui)
+            return Array(tracks.prefix(limit))
+        }
         let response = try await playlistDetail(id: 3_778_678)
         return Array(response.playlist.tracks.prefix(limit))
     }
 
     static func personalizedNewSongs(limit: Int = 10) async throws -> [Track] {
+        if await ExtraPlatformRouter.shared.activePlatform != nil {
+            return []
+        }
         let resp = try await eapi(PersonalizedNewsongResponse.self, "/personalized/newsong",
                                   ["type": "recommend", "limit": limit, "areaId": 0])
         return resp.result.compactMap(\.song)

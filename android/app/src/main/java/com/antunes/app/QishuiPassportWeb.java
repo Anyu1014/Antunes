@@ -1,8 +1,11 @@
 package com.antunes.app;
 
 import android.app.Activity;
+import android.app.Dialog;
+import android.graphics.Color;
 import android.os.Handler;
 import android.os.Looper;
+import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.webkit.CookieManager;
@@ -10,21 +13,37 @@ import android.webkit.JavascriptInterface;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
+import android.widget.Button;
+import android.widget.FrameLayout;
+import android.widget.LinearLayout;
+import android.widget.TextView;
 import org.json.JSONObject;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
 import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * 汽水音乐扫码登录专用后台 WebView（1:1 复刻 Coda QishuiPassportSession）。
+ * 汽水音乐扫码登录专用 WebView（1:1 复刻 iOS QishuiPassportSession）。
  * 在 https://api.qishui.com/ 同源环境下加载字节官方 bdms.js 并签名请求
- * /passport/web/get_qrcode/ 与 /passport/web/check_qrconnect/，输出可直接扫码的二维码链接。
+ * /passport/web/get_qrcode/ 与 /passport/web/check_qrconnect/，
+ * 遇到 2046 安全验证时弹出可见 WebView 对话框完成官方二次验证。
  */
 final class QishuiPassportWeb {
     private static final String BASE64URL = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
@@ -32,9 +51,13 @@ final class QishuiPassportWeb {
     private final ViewGroup container;
     private final Handler ui = new Handler(Looper.getMainLooper());
     private WebView webView;
+    private Dialog verifyDialog;
     private boolean initialized = false;
     private final AtomicInteger seq = new AtomicInteger(0);
     private final Map<String, CompletableFuture<String>> pending = new ConcurrentHashMap<>();
+    private final String deviceId = String.valueOf(1_000_000_000_000_000L + Math.abs(new SecureRandom().nextLong() % 8_000_000_000_000_000L));
+    private final String installId = String.valueOf(1_000_000_000_000_000L + Math.abs(new SecureRandom().nextLong() % 8_000_000_000_000_000L));
+    private final String portraitId = UUID.randomUUID().toString().replace("-", "");
 
     QishuiPassportWeb(Activity activity, ViewGroup container) {
         this.activity = activity;
@@ -63,27 +86,72 @@ final class QishuiPassportWeb {
 
     JSONObject pollQR(String token, ExtraPlatformAuth extraAuth, int otherPlatformCount) throws Exception {
         ensureReady();
-        String url = "https://api.qishui.com/passport/web/check_qrconnect/"
+        String baseUrl = "https://api.qishui.com/passport/web/check_qrconnect/"
             + "?aid=386088&passport_jssdk_version=2.4.13&passport_jssdk_type=normal"
             + "&is_from_ttaccountsdk=1";
-        String form = "token=" + enc(token)
+        String baseForm = "token=" + enc(token)
             + "&need_logo=false&need_short_url=false&is_frontier=true&is_new_login=1"
             + "&next=" + enc("https://api.qishui.com");
-        JSONObject resp = sendInPage("POST", url, form);
+        JSONObject resp = sendInPage("POST", baseUrl, baseForm);
         JSONObject data = resp.optJSONObject("data");
         if (data == null) data = resp;
 
-        String status = data.optString("status", data.optString("qr_status", resp.optString("status", ""))).toLowerCase();
         int err = data.optInt("error_code", resp.optInt("error_code", 0));
+        if (err == 2046) {
+            JSONObject decision = new JSONObject();
+            copyAll(resp, decision);
+            copyAll(data, decision);
+            decision.remove("data");
+            if (decision.optString("verify_portrait_id", "").isEmpty()) {
+                decision.put("verify_portrait_id", portraitId);
+            }
+            JSONObject general = new JSONObject()
+                .put("device_id", deviceId)
+                .put("install_id", installId)
+                .put("did", deviceId)
+                .put("iid", installId)
+                .put("device_platform", "PC")
+                .put("version_code", "3.5.2");
 
+            if ("verify_center".equals(decision.optString("verify_from", ""))) {
+                Map<String, String> packMap = new LinkedHashMap<>();
+                flattenParams(decision, packMap);
+                packMap.put("aid", "386088");
+                packMap.remove("is_login");
+                flattenParams(general, packMap);
+                JSONObject expanded = sendInPage(
+                    "POST",
+                    "https://api.qishui.com/passport/safe/pack_verify_ways_data/?aid=386088",
+                    encodeForm(packMap)
+                );
+                JSONObject expData = expanded.optJSONObject("data");
+                copyAll(expData != null ? expData : expanded, decision);
+            }
+
+            Map<String, String> bizParams = parseBizParams(decision.opt("biz_params"));
+            boolean verified = runInteractiveVerification(decision, general);
+            if (!verified) {
+                JSONObject out = new JSONObject();
+                out.put("state", "expired");
+                out.put("message", "安全验证未完成，请刷新二维码后重试");
+                return out;
+            }
+
+            StringBuilder retryForm = new StringBuilder(baseForm);
+            for (Map.Entry<String, String> e : bizParams.entrySet()) {
+                if ("token".equals(e.getKey()) || "next".equals(e.getKey())) continue;
+                retryForm.append('&').append(enc(e.getKey())).append('=').append(enc(e.getValue()));
+            }
+            resp = sendInPage("POST", baseUrl + "&isResend=true", retryForm.toString());
+            data = resp.optJSONObject("data");
+            if (data == null) data = resp;
+            err = data.optInt("error_code", resp.optInt("error_code", 0));
+        }
+
+        String status = data.optString("status", data.optString("qr_status", resp.optString("status", ""))).toLowerCase(Locale.ROOT);
         JSONObject out = new JSONObject();
         if ("expired".equals(status) || "cancelled".equals(status) || "canceled".equals(status) || "timeout".equals(status) || "-1".equals(status) || err == 2 || err == 10001) {
             out.put("state", "expired");
-            return out;
-        }
-        if (err == 2046) {
-            out.put("state", "expired");
-            out.put("message", "触发汽水安全验证，请改用「Cookie 导入」登录");
             return out;
         }
         if ("1".equals(status) || "scanned".equals(status) || "scaned".equals(status)) {
@@ -91,16 +159,14 @@ final class QishuiPassportWeb {
             return out;
         }
         if ("confirmed".equals(status) || "3".equals(status) || "success".equals(status) || "confirm".equals(status)) {
-            CookieManager cm = CookieManager.getInstance();
-            cm.flush();
-            StringBuilder merged = new StringBuilder();
-            String c1 = cm.getCookie("https://api.qishui.com/");
-            String c2 = cm.getCookie("https://qishui.com/");
-            String sc = data.optString("session_cookie", "");
-            if (c1 != null && !c1.isEmpty()) merged.append(c1).append("; ");
-            if (c2 != null && !c2.isEmpty()) merged.append(c2).append("; ");
-            if (!sc.isEmpty()) merged.append(sc);
-            String cookieHeader = merged.toString();
+            String redirectUrl = data.optString("redirect_url", "");
+            String cookieHeader = collectQishuiCookies(data);
+            if (!cookieHeader.contains("sessionid=") && !redirectUrl.isEmpty() && redirectUrl.startsWith("https://")) {
+                try {
+                    touchRedirectInPage(redirectUrl);
+                    cookieHeader = collectQishuiCookies(data);
+                } catch (Exception ignored) {}
+            }
             if (!cookieHeader.contains("sessionid=")) {
                 out.put("state", "scanned");
                 return out;
@@ -115,12 +181,193 @@ final class QishuiPassportWeb {
         return out;
     }
 
+    private String collectQishuiCookies(JSONObject data) {
+        CookieManager cm = CookieManager.getInstance();
+        cm.flush();
+        StringBuilder merged = new StringBuilder();
+        String c1 = cm.getCookie("https://api.qishui.com/");
+        String c2 = cm.getCookie("https://qishui.com/");
+        String c3 = cm.getCookie("https://music.douyin.com/");
+        String sc = data != null ? data.optString("session_cookie", "") : "";
+        if (c1 != null && !c1.isEmpty()) merged.append(c1).append("; ");
+        if (c2 != null && !c2.isEmpty()) merged.append(c2).append("; ");
+        if (c3 != null && !c3.isEmpty()) merged.append(c3).append("; ");
+        if (!sc.isEmpty()) merged.append(sc);
+        return merged.toString();
+    }
+
+    private void touchRedirectInPage(String redirectUrl) throws Exception {
+        String id = String.valueOf(seq.incrementAndGet());
+        CompletableFuture<String> fut = new CompletableFuture<>();
+        pending.put(id, fut);
+        String js = "(async()=>{try{await fetch(" + JSONObject.quote(redirectUrl)
+            + ",{credentials:'include',mode:'no-cors'});AntunesQishuiBridge.resolve(" + JSONObject.quote(id) + ",'ok');"
+            + "}catch(e){AntunesQishuiBridge.resolve(" + JSONObject.quote(id) + ",'err');}})();";
+        ui.post(() -> { if (webView != null) webView.evaluateJavascript(js, null); });
+        fut.get(10, TimeUnit.SECONDS);
+    }
+
+    private boolean runInteractiveVerification(JSONObject decision, JSONObject general) throws Exception {
+        String verifyUrl = resolveVerificationUrl(decision.opt("url"));
+        if (verifyUrl == null || verifyUrl.isEmpty()) {
+            throw new IOException("汽水安全验证组件地址无效，请重试");
+        }
+        decision.put("url", verifyUrl);
+
+        String reactJs = readAssetText("qishui/react.production.min.js");
+        String reactDomJs = readAssetText("qishui/react-dom.production.min.js");
+
+        String id = String.valueOf(seq.incrementAndGet());
+        CompletableFuture<String> fut = new CompletableFuture<>();
+        pending.put(id, fut);
+
+        ui.post(() -> showVerificationDialog(id));
+
+        // 注入 React 17 UMD（若未注入）
+        String reactCheckId = String.valueOf(seq.incrementAndGet());
+        CompletableFuture<String> reactFut = new CompletableFuture<>();
+        pending.put(reactCheckId, reactFut);
+        String injectReact = "(() => { try { if (!window.React) { " + reactJs + " }\n if (!window.ReactDOM) { " + reactDomJs
+            + " }\n AntunesQishuiBridge.resolve(" + JSONObject.quote(reactCheckId) + ", (window.React && window.ReactDOM) ? 'ok' : 'missing'); } catch(e) { AntunesQishuiBridge.reject("
+            + JSONObject.quote(reactCheckId) + ", String(e?.message||e)); } })();";
+        ui.post(() -> { if (webView != null) webView.evaluateJavascript(injectReact, null); });
+        if (!"ok".equals(reactFut.get(15, TimeUnit.SECONDS))) {
+            dismissVerificationDialog();
+            throw new IOException("汽水安全验证组件初始化失败，请稍后重试");
+        }
+
+        String verifyJs = "(async()=>{"
+            + "try{"
+            + "const decision=" + decision.toString() + ";"
+            + "const general=" + general.toString() + ";"
+            + "window.codaVerificationCancelled=false;"
+            + "const setMeta=(sel,fn)=>{document.head.querySelectorAll(sel).forEach(n=>n.remove());document.head.prepend(fn());};"
+            + "setMeta('meta[name=\"viewport\"]',()=>Object.assign(document.createElement('meta'),{name:'viewport',content:'width=device-width,initial-scale=1,viewport-fit=cover'}));"
+            + "setMeta('meta[charset]',()=>{const m=document.createElement('meta');m.setAttribute('charset','utf-8');return m;});"
+            + "if(!document.getElementById('coda-verify-style')){const st=document.createElement('style');st.id='coda-verify-style';st.textContent='html,body{margin:0;padding:0;width:100%;height:100%;background:#fff;}';document.head.appendChild(st);}"
+            + "window.ucSecondVerifyReact=window.React;window.ucSecondVerifyReactDom=window.ReactDOM;"
+            + "const resource=new URL(decision.url);"
+            + "let event={};"
+            + "if(typeof decision.event_params==='string'){try{event=JSON.parse(decision.event_params);}catch(_){}}"
+            + "else if(decision.event_params&&typeof decision.event_params==='object')event=decision.event_params;"
+            + "resource.searchParams.set('aid','386088');"
+            + "resource.searchParams.set('verify_reason',String(event.verify_reason||''));"
+            + "resource.searchParams.set('verify_scene',String(event.verify_scene||''));"
+            + "window.$$account_verify_portrait_id=String(decision.verify_portrait_id||'');"
+            + "if(typeof window.ucWebSecondVerify!=='function'){"
+            + "await new Promise((res,rej)=>{const s=document.createElement('script');s.charset='utf-8';s.crossOrigin='anonymous';s.src=resource.href;"
+            + "const tm=setTimeout(()=>rej(new Error('component timeout')),15000);"
+            + "s.onload=()=>{clearTimeout(tm);res();};s.onerror=()=>{clearTimeout(tm);rej(new Error('component unavailable'));};"
+            + "document.head.appendChild(s);});"
+            + "}"
+            + "if(typeof window.ucWebSecondVerify!=='function')throw new Error('verification unavailable');"
+            + "document.body.replaceChildren();"
+            + "const result=await new Promise(resolve=>{"
+            + "let finished=false;"
+            + "const timer=setTimeout(()=>finish({status:false}),300000);"
+            + "const finish=r=>{if(finished)return;finished=true;clearTimeout(timer);window.codaCancelVerification=null;resolve(Boolean(r&&r.status===true));};"
+            + "window.codaCancelVerification=()=>finish({status:false});"
+            + "window.ucWebSecondVerify({...decision,aid:386088,isNewVerifyUI:true,event_params:event,generalParams:general,"
+            + "verifyFinishCallback:finish,"
+            + "newSecondVerifyWebOptions:{host:'https://api.qishui.com',verifyAppName:'汽水音乐移动端'},"
+            + "newSecondVerificationCall:{reportAppLog:()=>{}},"
+            + "fun:decision.verify_from==='verify_center'?'verify_center':'verify',uc_account_verify_version:'1.0.29',"
+            + "monitorTime:{startTime:Date.now(),fetchEndTime:Date.now(),scriptLoadStartTime:0,scriptLoadEndTime:Date.now(),renderStartTime:Date.now()}});"
+            + "});"
+            + "AntunesQishuiBridge.resolve(" + JSONObject.quote(id) + ", result ? 'ok' : 'cancel');"
+            + "}catch(e){AntunesQishuiBridge.reject(" + JSONObject.quote(id) + ", String(e?.message||e));}"
+            + "})();";
+        ui.post(() -> { if (webView != null) webView.evaluateJavascript(verifyJs, null); });
+
+        try {
+            String res = fut.get(310, TimeUnit.SECONDS);
+            return "ok".equals(res);
+        } finally {
+            dismissVerificationDialog();
+        }
+    }
+
+    private void showVerificationDialog(String pendingId) {
+        if (webView == null || activity.isFinishing()) return;
+        dismissVerificationDialog();
+        ViewGroup parent = (ViewGroup) webView.getParent();
+        if (parent != null) parent.removeView(webView);
+
+        LinearLayout root = new LinearLayout(activity);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackgroundColor(Color.WHITE);
+
+        LinearLayout topBar = new LinearLayout(activity);
+        topBar.setOrientation(LinearLayout.HORIZONTAL);
+        topBar.setGravity(Gravity.CENTER_VERTICAL);
+        int pad = (int) (12 * activity.getResources().getDisplayMetrics().density);
+        topBar.setPadding(pad, pad, pad, pad);
+        topBar.setBackgroundColor(Color.parseColor("#F5F5F7"));
+
+        TextView title = new TextView(activity);
+        title.setText("完成汽水音乐安全验证");
+        title.setTextSize(16);
+        title.setTextColor(Color.parseColor("#171719"));
+        LinearLayout.LayoutParams titleLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        topBar.addView(title, titleLp);
+
+        Button cancelBtn = new Button(activity);
+        cancelBtn.setText("取消");
+        cancelBtn.setOnClickListener(v -> {
+            if (webView != null) {
+                webView.evaluateJavascript("window.codaVerificationCancelled=true;window.codaCancelVerification?.();", null);
+            }
+            CompletableFuture<String> f = pending.remove(pendingId);
+            if (f != null) f.complete("cancel");
+        });
+        topBar.addView(cancelBtn);
+        root.addView(topBar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        webView.setVisibility(View.VISIBLE);
+        root.addView(webView, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        Dialog dlg = new Dialog(activity, android.R.style.Theme_DeviceDefault_Light_NoActionBar_Fullscreen);
+        dlg.setContentView(root);
+        dlg.setCancelable(true);
+        dlg.setOnCancelListener(d -> {
+            if (webView != null) {
+                webView.evaluateJavascript("window.codaVerificationCancelled=true;window.codaCancelVerification?.();", null);
+            }
+            CompletableFuture<String> f = pending.remove(pendingId);
+            if (f != null) f.complete("cancel");
+        });
+        verifyDialog = dlg;
+        dlg.show();
+    }
+
+    private void dismissVerificationDialog() {
+        ui.post(() -> {
+            Dialog dlg = verifyDialog;
+            verifyDialog = null;
+            if (webView != null) {
+                ViewGroup parent = (ViewGroup) webView.getParent();
+                if (parent != null && parent != container) {
+                    parent.removeView(webView);
+                }
+                webView.setVisibility(View.INVISIBLE);
+                if (container != null && webView.getParent() == null) {
+                    container.addView(webView, new ViewGroup.LayoutParams(1, 1));
+                }
+            }
+            if (dlg != null && dlg.isShowing()) {
+                try { dlg.dismiss(); } catch (Exception ignored) {}
+            }
+        });
+    }
+
     void close() {
+        dismissVerificationDialog();
         ui.post(() -> {
             initialized = false;
             if (webView != null) {
                 try {
-                    if (container != null) container.removeView(webView);
+                    ViewGroup parent = (ViewGroup) webView.getParent();
+                    if (parent != null) parent.removeView(webView);
                     webView.stopLoading();
                     webView.destroy();
                 } catch (Exception ignored) {}
@@ -135,7 +382,8 @@ final class QishuiPassportWeb {
         ui.post(() -> {
             try {
                 if (webView != null) {
-                    if (container != null) container.removeView(webView);
+                    ViewGroup parent = (ViewGroup) webView.getParent();
+                    if (parent != null) parent.removeView(webView);
                     webView.destroy();
                 }
                 WebView wv = new WebView(activity);
@@ -182,6 +430,32 @@ final class QishuiPassportWeb {
             + "browser:{t:String(Date.now()).split('').reverse().join(''),bit_protocol:'false',bit_helper:false}};"
             + "const bytes=new TextEncoder().encode(JSON.stringify(ctx));"
             + "window.__qsSourceInfo=Array.from(bytes,b=>(b^5).toString(16)).join('');"
+            + "const bridgeHosts=new Set(['auth.zijieapi.com','bff-pc.qishui.com']);"
+            + "const bridgeTarget=addr=>{try{const u=new URL(String(addr),location.href);return u.protocol==='https:'&&bridgeHosts.has(u.hostname)?u.href:null;}catch(_){return null;}};"
+            + "const origOpen=XMLHttpRequest.prototype.open,origHdr=XMLHttpRequest.prototype.setRequestHeader,origSend=XMLHttpRequest.prototype.send;"
+            + "XMLHttpRequest.prototype.open=function(m,u){this.__bt=bridgeTarget(u);this.__bm=String(m||'GET').toUpperCase();this.__bh={};return origOpen.apply(this,arguments);};"
+            + "XMLHttpRequest.prototype.setRequestHeader=function(k,v){if(this.__bt)this.__bh[String(k)]=String(v);return origHdr.apply(this,arguments);};"
+            + "XMLHttpRequest.prototype.send=function(body){"
+            + "if(!this.__bt)return origSend.apply(this,arguments);"
+            + "const x=this;const def=(k,v)=>{try{Object.defineProperty(x,k,{configurable:true,value:v});}catch(_){}};"
+            + "const emit=n=>{try{x.dispatchEvent(new Event(n));}catch(_){}};"
+            + "setTimeout(()=>{"
+            + "try{const raw=AntunesQishuiBridge.httpProxy(x.__bm,x.__bt,JSON.stringify(x.__bh||{}),body==null?'':String(body));"
+            + "const r=JSON.parse(raw);def('status',r.status||0);def('statusText','');def('responseURL',x.__bt);"
+            + "def('responseText',r.text||'');def('response',x.responseType==='json'?JSON.parse(r.text||'null'):(r.text||''));"
+            + "def('readyState',4);x.onreadystatechange?.();emit('readystatechange');x.onload?.();emit('load');x.onloadend?.();emit('loadend');"
+            + "}catch(e){def('readyState',4);x.onerror?.();emit('error');x.onloadend?.();emit('loadend');}"
+            + "},0);};"
+            + "const origFetch=window.fetch;"
+            + "window.fetch=function(input,init){"
+            + "const addr=typeof input==='string'?input:input?.url;"
+            + "const bt=bridgeTarget(addr);"
+            + "if(!bt)return origFetch.apply(this,arguments);"
+            + "const m=String(init?.method||(typeof input==='object'?input?.method:'GET')||'GET').toUpperCase();"
+            + "const h={};if(init?.headers){try{new Headers(init.headers).forEach((v,k)=>{h[k]=v;});}catch(_){}}"
+            + "const b=init?.body!=null?String(init.body):'';"
+            + "return new Promise((res,rej)=>{try{const r=JSON.parse(AntunesQishuiBridge.httpProxy(m,bt,JSON.stringify(h),b));"
+            + "res(new Response(r.text||'',{status:r.status||200}));}catch(e){rej(e);}});};"
             + "if(!window.bdms){"
             + "await new Promise((res,rej)=>{const s=document.createElement('script');s.charset='utf-8';"
             + "const tm=setTimeout(()=>rej(new Error('sdk timeout')),15000);"
@@ -228,6 +502,90 @@ final class QishuiPassportWeb {
         return new JSONObject(text);
     }
 
+    private String readAssetText(String path) throws IOException {
+        try (InputStream is = activity.getAssets().open(path)) {
+            ByteArrayOutputStream bos = new ByteArrayOutputStream();
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = is.read(buf)) >= 0) bos.write(buf, 0, n);
+            return new String(bos.toByteArray(), StandardCharsets.UTF_8);
+        }
+    }
+
+    private static String resolveVerificationUrl(Object raw) {
+        String address = "";
+        if (raw instanceof String) {
+            address = ((String) raw).trim();
+        } else if (raw instanceof JSONObject) {
+            JSONObject obj = (JSONObject) raw;
+            String host = obj.optString("host", "").trim();
+            if (host.toLowerCase(Locale.ROOT).startsWith("https://")) host = host.substring(8);
+            String path = obj.optString("path", "").trim();
+            if (!host.isEmpty()) {
+                if (!path.startsWith("/")) path = "/" + path;
+                address = "https://" + host + path;
+            }
+        }
+        if (address.isEmpty()) return null;
+        try {
+            URL u = new URL(new URL("https://api.qishui.com/"), address);
+            if (!"https".equalsIgnoreCase(u.getProtocol())) return null;
+            String h = u.getHost().toLowerCase(Locale.ROOT);
+            String[] allowed = {"qishui.com", "zijieapi.com", "yhgfb-cn-static.com", "bytetos.com", "bytegoofy.com", "bytegecko.com"};
+            for (String a : allowed) {
+                if (h.equals(a) || h.endsWith("." + a)) return u.toString();
+            }
+        } catch (Exception ignored) {}
+        return null;
+    }
+
+    private static void copyAll(JSONObject from, JSONObject to) {
+        if (from == null || to == null) return;
+        Iterator<String> it = from.keys();
+        while (it.hasNext()) {
+            String k = it.next();
+            try { to.put(k, from.get(k)); } catch (Exception ignored) {}
+        }
+    }
+
+    private static void flattenParams(JSONObject obj, Map<String, String> out) {
+        if (obj == null) return;
+        Iterator<String> it = obj.keys();
+        while (it.hasNext()) {
+            String k = it.next();
+            Object v = obj.opt(k);
+            if (v == null || v == JSONObject.NULL) continue;
+            out.put(k, String.valueOf(v));
+        }
+    }
+
+    private static Map<String, String> parseBizParams(Object raw) {
+        Map<String, String> out = new LinkedHashMap<>();
+        if (raw instanceof JSONObject) {
+            flattenParams((JSONObject) raw, out);
+        } else if (raw instanceof String) {
+            String s = ((String) raw).trim();
+            if (s.startsWith("{")) {
+                try { flattenParams(new JSONObject(s), out); } catch (Exception ignored) {}
+            } else if (s.contains("=")) {
+                for (String part : s.split("&")) {
+                    int eq = part.indexOf('=');
+                    if (eq > 0) out.put(part.substring(0, eq), part.substring(eq + 1));
+                }
+            }
+        }
+        return out;
+    }
+
+    private static String encodeForm(Map<String, String> map) {
+        StringBuilder sb = new StringBuilder();
+        for (Map.Entry<String, String> e : map.entrySet()) {
+            if (sb.length() > 0) sb.append('&');
+            sb.append(enc(e.getKey())).append('=').append(enc(e.getValue()));
+        }
+        return sb.toString();
+    }
+
     private String extractCsrf() {
         String c = CookieManager.getInstance().getCookie("https://api.qishui.com/");
         if (c == null) return "";
@@ -252,7 +610,7 @@ final class QishuiPassportWeb {
     }
 
     private static String enc(String s) {
-        try { return URLEncoder.encode(s, "UTF-8"); } catch (Exception e) { return ""; }
+        try { return URLEncoder.encode(s == null ? "" : s, "UTF-8"); } catch (Exception e) { return ""; }
     }
 
     final class Bridge {
@@ -266,6 +624,69 @@ final class QishuiPassportWeb {
         public void reject(String id, String err) {
             CompletableFuture<String> f = pending.remove(id);
             if (f != null) f.completeExceptionally(new IOException(err == null || err.isEmpty() ? "汽水安全组件请求失败" : err));
+        }
+
+        @JavascriptInterface
+        public String httpProxy(String method, String urlStr, String headersJson, String body) {
+            try {
+                URL url = new URL(urlStr);
+                String host = url.getHost().toLowerCase(Locale.ROOT);
+                if (!"https".equalsIgnoreCase(url.getProtocol()) || (!"auth.zijieapi.com".equals(host) && !"bff-pc.qishui.com".equals(host))) {
+                    return new JSONObject().put("status", 403).put("text", "").toString();
+                }
+                HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+                conn.setRequestMethod(method == null || method.isEmpty() ? "GET" : method);
+                conn.setConnectTimeout(15000);
+                conn.setReadTimeout(20000);
+                conn.setRequestProperty("User-Agent", ExtraPlatformAuth.BROWSER_UA);
+                String cookie = CookieManager.getInstance().getCookie("https://api.qishui.com/");
+                if (cookie != null && !cookie.isEmpty()) conn.setRequestProperty("Cookie", cookie);
+                if (headersJson != null && !headersJson.isEmpty()) {
+                    JSONObject hdrs = new JSONObject(headersJson);
+                    Iterator<String> it = hdrs.keys();
+                    while (it.hasNext()) {
+                        String k = it.next();
+                        if ("cookie".equalsIgnoreCase(k) || "host".equalsIgnoreCase(k)) continue;
+                        conn.setRequestProperty(k, hdrs.optString(k, ""));
+                    }
+                }
+                if (body != null && !body.isEmpty() && ("POST".equalsIgnoreCase(conn.getRequestMethod()) || "PUT".equalsIgnoreCase(conn.getRequestMethod()))) {
+                    conn.setDoOutput(true);
+                    try (OutputStream os = conn.getOutputStream()) {
+                        os.write(body.getBytes(StandardCharsets.UTF_8));
+                    }
+                }
+                int status = conn.getResponseCode();
+                Map<String, List<String>> respHdrs = conn.getHeaderFields();
+                if (respHdrs != null) {
+                    CookieManager cm = CookieManager.getInstance();
+                    for (Map.Entry<String, List<String>> e : respHdrs.entrySet()) {
+                        if (e.getKey() != null && "set-cookie".equalsIgnoreCase(e.getKey()) && e.getValue() != null) {
+                            for (String sc : e.getValue()) {
+                                cm.setCookie(urlStr, sc);
+                            }
+                        }
+                    }
+                }
+                InputStream is = status < 400 ? conn.getInputStream() : conn.getErrorStream();
+                ByteArrayOutputStream bos = new ByteArrayOutputStream();
+                if (is != null) {
+                    byte[] buf = new byte[8192];
+                    int n;
+                    while ((n = is.read(buf)) >= 0) bos.write(buf, 0, n);
+                }
+                conn.disconnect();
+                return new JSONObject()
+                    .put("status", status)
+                    .put("text", new String(bos.toByteArray(), StandardCharsets.UTF_8))
+                    .toString();
+            } catch (Exception e) {
+                try {
+                    return new JSONObject().put("status", 0).put("text", e.getMessage() != null ? e.getMessage() : "").toString();
+                } catch (Exception ignored) {
+                    return "{\"status\":0,\"text\":\"\"}";
+                }
+            }
         }
     }
 }

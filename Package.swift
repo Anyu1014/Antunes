@@ -69,7 +69,10 @@ let package = Package(
                 "KumoneAudioDSP",
             ],
             path: "Sources/Kumone",
-            exclude: ["Resources"],
+            exclude: ["Resources/PrivacyInfo.xcprivacy", "Resources/en.lproj", "Resources/zh-Hans.lproj"],
+            resources: [
+                .copy("Resources/QishuiVerificationAssets"),
+            ],
             swiftSettings: [
                 .swiftLanguageMode(.v5),
             ]
