@@ -25,7 +25,7 @@ struct AboutView: View {
 
                 Text("Antunes")
                     .font(.title3.weight(.semibold))
-                Text("随心而听的第三方网易云客户端")
+                Text("随心而听的第三方聚合音乐客户端")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
                     .padding(.top, 4)
