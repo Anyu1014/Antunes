@@ -92,6 +92,7 @@ final class MusicApi {
             JSONObject existing = accounts.getJSONObject(i);
             if (existing.getLong("id") == id) {
                 if (avatarUrl.isEmpty()) record.put("avatarUrl", existing.optString("avatarUrl", ""));
+                if (record.optString("nickname").trim().isEmpty()) record.put("nickname", existing.optString("nickname"));
                 return accounts.put(i, record);
             }
         }
@@ -508,8 +509,9 @@ final class MusicApi {
                         boolean loginChanged = !next.optString("MUSIC_U").equals(cookies.optString("MUSIC_U"));
                         if (profile != null && profile.optLong("userId") > 0 && !next.optString("MUSIC_U").isEmpty()) {
                             JSONArray saved = readAccounts();
+                            String previous = saved.toString();
                             JSONArray updated = updatingAccounts(saved, profile, next);
-                            if (changed || activeAccountId != profile.optLong("userId")
+                            if (changed || !previous.equals(updated.toString()) || activeAccountId != profile.optLong("userId")
                                     || !prefs.contains("saved-accounts")) {
                                 commitAccounts(updated, next, profile.getLong("userId"));
                             }

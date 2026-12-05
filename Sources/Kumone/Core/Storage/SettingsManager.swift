@@ -536,10 +536,14 @@ final class SettingsManager: ObservableObject {
         return custom.isEmpty ? profile.signature : custom
     }
 
+    func displayedMembershipProfileBio(forKey key: String, vipBadge: String) -> String {
+        let custom = customProfileBio(forKey: key)
+        return custom.isEmpty ? vipBadge : custom
+    }
+
     func displayedQQProfileBio(uin: String, vipBadge: String) -> String {
-        let custom = uin.isEmpty ? "" : customProfileBio(forKey: "qq:\(uin)")
-        if !custom.isEmpty { return custom }
-        return vipBadge.isEmpty ? "普通会员" : vipBadge
+        let fallback = vipBadge.isEmpty ? "普通会员" : vipBadge
+        return uin.isEmpty ? fallback : displayedMembershipProfileBio(forKey: "qq:\(uin)", vipBadge: fallback)
     }
 
     // MARK: - Per-Account Section Management Persistence

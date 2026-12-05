@@ -133,6 +133,7 @@ public class MainActivity extends Activity {
                     case "removeAccount":api.removeAccount(a.getLong("id"),requestSession);break;
                     case "logout":api.logout(requestSession);ui.post(()->resetPlaybackAfterAccountChange());break;
                     case "qqStatus":result=qqAuth.status();break;
+                    case "qqRefreshNickname":result=qqAuth.refreshActiveNickname(a.optString("uin"));break;
                     case "qqWebEmbed":ui.post(()->embedQQWebView(id,a));return;
                     case "qqWebSync":ui.post(()->syncQQWebView(id));return;
                     case "qqWebClose":ui.post(()->{closeQQWebView();reply(id,new JSONObject(),null);});return;
@@ -151,6 +152,8 @@ public class MainActivity extends Activity {
                     case "qqRemoveAccount":qqAuth.removeAccount(a.getString("uin"));break;
                     case "qqLogout":result=qqAuth.logout();ui.post(()->resetPlaybackAfterAccountChange());break;
                     case "extraStatus":result=extraAuth.status();break;
+                    case "extraRefreshProfile":result=extraAuth.refreshActiveProfile(a.optString("id"));break;
+                    case "extraRefreshMembership":result=extraAuth.refreshMembership();break;
                     case "extraQrStart": {
                         String p=a.getString("platform");
                         if("qishui".equals(p)){
@@ -531,6 +534,10 @@ public class MainActivity extends Activity {
     @Override public void onBackPressed(){
         if(qqEmbeddedWeb!=null&&qqEmbeddedWeb.canGoBack()){qqEmbeddedWeb.goBack();return;}
         if(web!=null)evaluate("window.dispatchEvent(new Event('android-back'));");else super.onBackPressed();
+    }
+    @Override protected void onResume(){
+        super.onResume();
+        evaluate("window.dispatchEvent(new Event('app-foreground'))");
     }
     @Override protected void onDestroy(){destroyed=true;ui.removeCallbacksAndMessages(null);network.shutdownNow();try{unregisterReceiver(playback);}catch(Exception ignored){}closeQQWebView();if(qishuiPassport!=null){qishuiPassport.close();qishuiPassport=null;}if(web!=null){web.removeJavascriptInterface("KumoneNative");web.destroy();}super.onDestroy();}
 }

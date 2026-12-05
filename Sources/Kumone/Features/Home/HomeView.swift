@@ -438,7 +438,7 @@ struct HomeView: View {
                 if columns != .left, showsHomeSection(HomeFeedSlot.charts.rawValue), !model.toplists.isEmpty {
                     Shelf(title: "排行榜", seeAll: nil, rowHeight: Theme.Layout.coverShelfHeight) {
                         ForEach(model.toplists) { toplist in
-                            NavigationLink(value: Destination.playlist(toplist.id)) {
+                            NavigationLink(value: Destination.chartPlaylist(toplist.id)) {
                                 toplistCard(toplist)
                             }
                             .buttonStyle(.plain)
@@ -490,8 +490,12 @@ struct HomeView: View {
             Shelf(title: LocalizedStringKey(section.title),
                   rowHeight: Theme.Layout.coverShelfHeight) {
                 ForEach(playlists) { playlist in
-                    NavigationLink(value: section.slot == .radarPlaylists
-                                   ? Destination.radarPlaylist(playlist.id) : .playlist(playlist.id)) {
+                    let destination: Destination = switch section.slot {
+                    case .charts: .chartPlaylist(playlist.id)
+                    case .radarPlaylists: .radarPlaylist(playlist.id)
+                    default: .playlist(playlist.id)
+                    }
+                    NavigationLink(value: destination) {
                         CoverCardBody(
                             coverURL: playlist.coverURL?.resizedImageURL(384),
                             title: playlist.name,

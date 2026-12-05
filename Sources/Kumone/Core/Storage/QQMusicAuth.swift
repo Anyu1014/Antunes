@@ -234,6 +234,21 @@ final class QQMusicAuth: ObservableObject {
         try await completeLogin(rawCookies: parsed, fromWeb: false)
     }
 
+    func refreshActiveNickname() async {
+        let id = activeUin
+        guard isLoggedIn, let rec = records.first(where: { $0.uin == id }) else { return }
+        let fresh = await Self.fetchProfile(uin: id, cookieHeader: Self.buildCookieHeader(rec.cookies),
+                                            cookies: rec.cookies, usesFallback: false)
+        guard !Task.isCancelled, activeUin == id, !fresh.nickname.isEmpty,
+              let idx = records.firstIndex(where: { $0.uin == id }),
+              records[idx].cookies == rec.cookies, records[idx].nickname != fresh.nickname else { return }
+        var next = records
+        next[idx].nickname = fresh.nickname
+        guard Self.saveRecordsToKeychain(next) else { return }
+        records = next
+        publishState()
+    }
+
     func switchAccount(_ targetUin: String) async throws {
         guard targetUin != activeUin else { return }
         guard let existing = records.first(where: { $0.uin == targetUin }) else {
@@ -1783,7 +1798,7 @@ final class QQMusicAuth: ObservableObject {
         }
     }
 
-    private static func fetchProfile(uin: String, cookieHeader: String, cookies: [String: String]) async -> ProfileResult {
+    private static func fetchProfile(uin: String, cookieHeader: String, cookies: [String: String], usesFallback: Bool = true) async -> ProfileResult {
         var fallbackNick = ""
         for k in ["ptnick", "nick", "nickname"] {
             if let raw = cookies[k]?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
@@ -1791,7 +1806,8 @@ final class QQMusicAuth: ObservableObject {
                 if !fallbackNick.isEmpty { break }
             }
         }
-        if fallbackNick.isEmpty { fallbackNick = defaultNickname(for: uin) }
+        if !usesFallback { fallbackNick = "" }
+        else if fallbackNick.isEmpty { fallbackNick = defaultNickname(for: uin) }
 
         guard !uin.isEmpty, uin.allSatisfy(\.isNumber),
               let url = URL(string: "https://c.y.qq.com/rsc/fcgi-bin/fcg_get_profile_homepage.fcg?cid=205360838&userid=\(uin)&reqfrom=1&g_tk=5381&loginUin=\(uin)&hostUin=0&format=json&inCharset=utf8&outCharset=utf-8&notice=0&platform=yqq.json&needNewCode=0")

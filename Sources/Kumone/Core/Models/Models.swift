@@ -4,7 +4,7 @@ import Foundation
 
 struct UserProfile: Codable, Hashable {
     let userId: Int
-    let nickname: String
+    var nickname: String
     let avatarUrl: String?
     let backgroundUrl: String?
     let signature: String?

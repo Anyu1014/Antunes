@@ -195,6 +195,165 @@ final class ExtraPlatformAuth {
         return out;
     }
 
+    private static String readAll(java.io.InputStream in) throws java.io.IOException {
+        java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+        byte[] buf = new byte[8192];
+        int n;
+        while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+        return out.toString("UTF-8");
+    }
+
+    JSONObject refreshActiveProfile(String expectedId) throws Exception {
+        JSONObject rec = activeRecord();
+        if (rec == null || !expectedId.equals(rec.optString("id"))) return new JSONObject();
+        JSONObject creds = rec.optJSONObject("credentials");
+        if (creds == null) return new JSONObject();
+        String uid = creds.optString("userid");
+        String nickname, avatar;
+        switch (rec.optString("platform")) {
+            case "kugou": {
+                if (!uid.matches("[0-9]+") || creds.optString("token").isEmpty()) return new JSONObject();
+                long now = System.currentTimeMillis() / 1000;
+                JSONObject envelope = new JSONObject().put("token", creds.optString("token")).put("clienttime", now);
+                byte[] key = rsaEncryptRaw(envelope.toString().getBytes(StandardCharsets.UTF_8), KG_RSA_PUBLIC_KEY);
+                if (key == null) return new JSONObject();
+                JSONObject payload = new JSONObject().put("visit_time", now).put("usertype", 1)
+                    .put("p", bytesToHex(key).toUpperCase(Locale.ROOT)).put("userid", Long.parseLong(uid));
+                Map<String, String> params = new LinkedHashMap<>();
+                params.put("plat", "1");
+                params.put("userid", uid);
+                params.put("token", creds.optString("token"));
+                JSONObject response = kugouRequest(KG_GATEWAY, "/v3/get_my_info", params, false, creds, payload, "usercenter.kugou.com");
+                JSONObject data = response.optJSONObject("data");
+                if (response.optInt("status") != 1 || data == null) return new JSONObject();
+                String owner = firstNonEmpty(data.optString("userid"), data.optString("user_id"));
+                if (!owner.isEmpty() && !uid.equals(owner)) return new JSONObject();
+                nickname = firstNonEmpty(data.optString("nickname"), data.optString("nick_name"), data.optString("nick"));
+                avatar = upgradeCoverUrl(firstNonEmpty(data.optString("pic"), data.optString("avatar"), data.optString("headpic")));
+                break;
+            }
+            case "qishui": {
+                JSONObject profile = refreshQishuiProfile(rec, creds.optString("cookie"));
+                return profile == null ? new JSONObject() : profile;
+            }
+            case "bodian": {
+                if (!uid.matches("[0-9]+")) return new JSONObject();
+                JSONObject data = bodianCall("/api/ucenter/users/pub/" + uid, Collections.emptyMap(),
+                    null, "GET", true, creds).optJSONObject("data");
+                if (data == null) return new JSONObject();
+                nickname = firstNonEmpty(data.optString("nickname"), data.optString("nickName"), data.optString("userName"));
+                avatar = upgradeCoverUrl(firstNonEmpty(data.optString("headImg"), data.optString("avatarUrl")));
+                break;
+            }
+            default:
+                return new JSONObject();
+        }
+        return applyProfile(rec, nickname, avatar);
+    }
+
+    private synchronized JSONObject applyProfile(JSONObject rec, String nickname, String avatarUrl) throws Exception {
+        if (rec != activeRecord()) return new JSONObject();
+        String name = nickname == null ? "" : nickname.trim();
+        boolean changed = false;
+        if (!name.isEmpty() && !name.equals(rec.optString("nickname"))) {
+            rec.put("nickname", name);
+            changed = true;
+        }
+        if (avatarUrl != null && !avatarUrl.isEmpty() && !avatarUrl.equals(rec.optString("avatarUrl"))) {
+            rec.put("avatarUrl", avatarUrl);
+            changed = true;
+        }
+        if (changed) persist();
+        return new JSONObject().put("nickname", rec.optString("nickname")).put("avatarUrl", rec.optString("avatarUrl"));
+    }
+
+    String refreshMembership() throws Exception {
+        JSONObject rec = activeRecord();
+        JSONObject creds = rec == null ? null : rec.optJSONObject("credentials");
+        if (creds == null) return "";
+        String badge = "";
+        switch (rec.optString("platform")) {
+            case "qishui": {
+                String value = fetchQishuiProfile(creds.optString("cookie")).optString("is_vip");
+                if ("true".equalsIgnoreCase(value) || "1".equals(value)) badge = "汽水会员";
+                else if ("false".equalsIgnoreCase(value) || "0".equals(value)) badge = "非会员";
+                break;
+            }
+            case "kugou": {
+                Map<String, String> params = new LinkedHashMap<>();
+                params.put("uuid", "-");
+                params.put("mid", firstNonEmpty(creds.optString("KUGOU_API_MID"), creds.optString("mid"), "-"));
+                params.put("dfid", firstNonEmpty(creds.optString("dfid"), "-"));
+                params.put("busi_type", "concept");
+                params.put("product_type", "svip");
+                params.put("opt_product_types", "dvip,qvip");
+                params.put("userid", creds.optString("userid"));
+                params.put("token", creds.optString("token"));
+                JSONObject response = kugouRequest("https://kugouvip.kugou.com", "/v1/get_union_vip", params, false, null);
+                JSONObject data = response.optJSONObject("data");
+                int type = data == null ? -1 : data.optInt("vip_type", -1);
+                if (response.optInt("status") == 1 && type >= 0) {
+                    long expiry = kugouMembershipExpiry(firstNonEmpty(data.optString("expire_time"), data.optString("vip_end_time")));
+                    String name = data.optString("vip_name");
+                    if (type == 0 || (expiry > 0 && expiry <= System.currentTimeMillis())) badge = "非会员";
+                    else if ("超级VIP".equals(name) || "豪华VIP".equals(name)) badge = name;
+                    else if (type == 6) badge = "超级VIP";
+                    else if (type == 11) badge = "豪华VIP";
+                    else badge = "VIP会员";
+                }
+                break;
+            }
+            case "bodian": {
+                String uid = creds.optString("userid");
+                if (!uid.matches("[0-9]+")) break;
+                JSONObject data = bodianCall("/api/ucenter/users/pub/" + uid, Collections.emptyMap(),
+                    null, "GET", true, creds).optJSONObject("data");
+                JSONObject pay = data == null ? null : data.optJSONObject("payInfo");
+                if (pay != null) {
+                    boolean member = pay.optInt("isVip") > 0 || pay.optInt("vipType") > 0
+                        || pay.optInt("payVipType") > 0 || pay.optInt("actVipType") > 0;
+                    for (String flag : new String[]{"isVipBoolean", "isPayVipBoolean", "isBigVipBoolean",
+                            "isActVipBoolean", "isBigPayVipBoolean", "isCtVipBoolean"}) member |= pay.optBoolean(flag);
+                    long latest = 0;
+                    for (String field : new String[]{"expireDate", "payExpireDate", "bigExpireDate",
+                            "bigPayExpireDate", "ctExpireDate", "ctPayExpireDate", "actExpireDate"}) {
+                        long date = pay.optLong(field);
+                        if (date > 0 && date < 4_102_444_800_000L) latest = Math.max(latest, date);
+                    }
+                    if (!member || (latest > 0 && latest <= System.currentTimeMillis())) badge = "非会员";
+                    else badge = pay.optInt("vipType") == 1 && pay.optInt("payVipType") == 2 ? "波点会员" : "波点大会员";
+                }
+                break;
+            }
+        }
+        synchronized (this) {
+            if (rec != activeRecord()) return "";
+            if (!badge.isEmpty() && !badge.equals(rec.optString("vipBadge"))) {
+                rec.put("vipBadge", badge);
+                persist();
+            }
+            return rec.optString("vipBadge");
+        }
+    }
+
+    private static long kugouMembershipExpiry(String value) {
+        if (value.length() != 8) {
+            try {
+                long timestamp = Long.parseLong(value);
+                return timestamp > 100_000_000_000L ? timestamp : timestamp * 1000L;
+            } catch (NumberFormatException ignored) {}
+        }
+        for (String pattern : new String[]{"yyyy-MM-dd HH:mm:ss", "yyyy-MM-dd", "yyyyMMdd"}) {
+            java.text.SimpleDateFormat format = new java.text.SimpleDateFormat(pattern, Locale.US);
+            format.setLenient(false);
+            format.setTimeZone(java.util.TimeZone.getTimeZone("Asia/Shanghai"));
+            java.text.ParsePosition pos = new java.text.ParsePosition(0);
+            java.util.Date date = format.parse(value, pos);
+            if (date != null && pos.getIndex() == value.length()) return date.getTime();
+        }
+        return 0;
+    }
+
     synchronized JSONArray listAccounts() {
         JSONArray out = new JSONArray();
         for (int i = 0; i < savedAccounts.length(); i++) {
@@ -552,7 +711,11 @@ final class ExtraPlatformAuth {
     private JSONObject bodianCall(String path, Map<String, String> params, JSONObject body,
                                   String method, boolean signed, boolean anonymous) throws Exception {
         JSONObject rec = anonymous ? null : activeRecord();
-        JSONObject creds = rec == null ? null : rec.optJSONObject("credentials");
+        return bodianCall(path, params, body, method, signed, rec == null ? null : rec.optJSONObject("credentials"));
+    }
+
+    private JSONObject bodianCall(String path, Map<String, String> params, JSONObject body,
+                                  String method, boolean signed, JSONObject creds) throws Exception {
         String uid = (creds != null && !creds.optString("userid").isEmpty()) ? creds.optString("userid") : "-1";
         String token = (creds != null) ? creds.optString("token", "") : "";
 
@@ -581,7 +744,7 @@ final class ExtraPlatformAuth {
         headers.put("devid", bdDevId);
         headers.put("qimei36", bdDevId);
         headers.put("Content-Type", "application/json");
-        if (!anonymous && !token.isEmpty()) {
+        if (!token.isEmpty()) {
             headers.put("uid", uid);
             headers.put("token", token);
         }
@@ -666,24 +829,10 @@ final class ExtraPlatformAuth {
 
     private JSONObject refreshQishuiProfile(JSONObject record, String cookie) throws Exception {
         JSONObject user = fetchQishuiProfile(cookie);
+        if (!user.optString("id").equals(record.optString("userId"))) return null;
         String nickname = firstNonEmpty(user.optString("nickname"), user.optString("name"));
         String avatar = qishuiProfileAvatar(user);
-        synchronized (this) {
-            // Preserve the record's scope: legacy IDs are used by downloads and local covers.
-            if (activeRecord() != record) return null;
-            boolean changed = false;
-            if (!nickname.isEmpty() && !nickname.equals(record.optString("nickname"))) {
-                record.put("nickname", nickname);
-                changed = true;
-            }
-            if (!avatar.isEmpty() && !avatar.equals(record.optString("avatarUrl"))) {
-                record.put("avatarUrl", avatar);
-                changed = true;
-            }
-            if (changed) persist();
-            return new JSONObject().put("nickname", record.optString("nickname"))
-                .put("avatarUrl", record.optString("avatarUrl"));
-        }
+        return applyProfile(record, nickname, avatar);
     }
 
     private JSONObject qishuiPcPost(String path, JSONObject payload, String cookieHeader) throws Exception {
@@ -2119,10 +2268,6 @@ final class ExtraPlatformAuth {
             } catch (Exception ignored) {}
             out.put("created", created);
             out.put("collected", collected);
-            try {
-                JSONObject profile = refreshQishuiProfile(rec, cookie);
-                if (profile != null) out.put("profile", profile);
-            } catch (Exception ignored) {}
         }
         applyLocalCoversToLibrary(p, out);
         return out;

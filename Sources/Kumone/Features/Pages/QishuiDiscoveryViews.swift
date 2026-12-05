@@ -271,7 +271,7 @@ struct QishuiHomeView: View {
                 ScrollView(.horizontal, showsIndicators: false) {
                     LazyHStack(alignment: .top, spacing: 14) {
                         ForEach(model.toplists) { item in
-                            NavigationLink(value: Destination.playlist(item.id)) {
+                            NavigationLink(value: Destination.chartPlaylist(item.id)) {
                                 ExtraCoverCard(
                                     coverURL: item.coverImgUrl?.resizedImageURL(640),
                                     title: item.name,
@@ -1201,7 +1201,7 @@ private struct ExtraToplistShelf: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(alignment: .top, spacing: 14) {
                     ForEach(toplists) { item in
-                        NavigationLink(value: Destination.playlist(item.id)) {
+                        NavigationLink(value: Destination.chartPlaylist(item.id)) {
                             ExtraCoverCard(
                                 coverURL: item.coverImgUrl?.resizedImageURL(640),
                                 title: item.name

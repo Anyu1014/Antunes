@@ -80,6 +80,10 @@ struct SettingsView: View {
     #else
     @State private var editingProfileBioFor: String?
     @State private var profileBioDraft = ""
+
+    private func profileBioPlatform(for key: String) -> MusicPlatform {
+        MusicPlatform.allCases.first { key.hasPrefix("\($0.scopePrefix):") } ?? .netease
+    }
     @State private var showAddAccount = false
     @State private var switchingAccount: String?
     @EnvironmentObject private var toasts: ToastCenter
@@ -850,13 +854,14 @@ struct SettingsView: View {
             get: { editingProfileBioFor != nil },
             set: { if !$0 { editingProfileBioFor = nil } }
         ), presenting: editingProfileBioFor) { bioKey in
-            TextField(bioKey.hasPrefix("qq:") ? "留空使用会员信息" : "留空使用网易云音乐简介", text: $profileBioDraft)
+            TextField(profileBioPlatform(for: bioKey) == .netease ? "留空使用网易云音乐简介" :
+                "留空使用会员信息", text: $profileBioDraft)
             Button("取消", role: .cancel) {}
             Button("保存") {
                 if bioKey.hasPrefix("qq:") {
                     guard qqAuth.isLoggedIn, "qq:\(qqAuth.uin)" == bioKey else { return }
                     settings.setCustomProfileBio(profileBioDraft, forKey: bioKey)
-                } else if bioKey.hasPrefix("kg:") || bioKey.hasPrefix("qs:") || bioKey.hasPrefix("bd:") {
+                } else if profileBioPlatform(for: bioKey).isExtraPlatform {
                     guard extraAuth.isLoggedIn, extraAuth.activeAccountID == bioKey else { return }
                     settings.setCustomProfileBio(profileBioDraft, forKey: bioKey)
                 } else if let userID = Int(bioKey), account.authenticatedAccountID == userID {
@@ -864,7 +869,7 @@ struct SettingsView: View {
                 }
             }
         } message: { bioKey in
-            Text(bioKey.hasPrefix("qq:") ? "仅修改本机显示，不会更新 QQ 音乐上的资料。" : "仅修改本机显示，不会更新网易云音乐上的简介。")
+            Text("仅修改当前账号在本机的简介，不会更新\(profileBioPlatform(for: bioKey).displayName)上的资料。")
         }
         #endif
         #if os(macOS)

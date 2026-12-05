@@ -265,6 +265,31 @@ final class QQMusicAuth {
         return status();
     }
 
+    String refreshActiveNickname(String expectedUin) throws Exception {
+        JSONObject rec, cookie;
+        String id;
+        synchronized (this) {
+            id = activeUin;
+            if (id.isEmpty() || !id.equals(expectedUin)) return "";
+            rec = findRecord(id);
+            cookie = rec == null ? null : rec.optJSONObject("cookies");
+            if (cookie == null || !hasCredential(cookie)) return "";
+        }
+        String nickname = fetchProfile(id, buildCookieHeader(cookie), cookie, false).nickname;
+        synchronized (this) {
+            if (!id.equals(activeUin) || rec != findRecord(id) || nickname.isEmpty()) return "";
+            if (!nickname.equals(rec.optString("nickname"))) {
+                JSONArray next = new JSONArray();
+                for (int i = 0; i < savedAccounts.length(); i++) {
+                    JSONObject record = savedAccounts.getJSONObject(i);
+                    next.put(record == rec ? new JSONObject(rec.toString()).put("nickname", nickname) : record);
+                }
+                commit(next, id);
+            }
+            return nickname;
+        }
+    }
+
     JSONObject switchAccount(String targetUin) throws Exception {
         JSONObject targetCookies;
         synchronized (this) {
@@ -428,6 +453,10 @@ final class QQMusicAuth {
     }
 
     private static ProfileResult fetchProfile(String uin, String cookieHeader, JSONObject cookiesObj) {
+        return fetchProfile(uin, cookieHeader, cookiesObj, true);
+    }
+
+    private static ProfileResult fetchProfile(String uin, String cookieHeader, JSONObject cookiesObj, boolean usesFallback) {
         String fallbackNick = "";
         for (String k : new String[]{"ptnick", "nick", "nickname"}) {
             String raw = cookiesObj.optString(k, "").trim();
@@ -440,7 +469,8 @@ final class QQMusicAuth {
                 if (!fallbackNick.isEmpty()) break;
             }
         }
-        if (fallbackNick.isEmpty()) fallbackNick = defaultNickname(uin);
+        if (!usesFallback) fallbackNick = "";
+        else if (fallbackNick.isEmpty()) fallbackNick = defaultNickname(uin);
 
         if (uin.isEmpty() || !uin.matches("[0-9]+")) {
             return new ProfileResult(fallbackNick, "");

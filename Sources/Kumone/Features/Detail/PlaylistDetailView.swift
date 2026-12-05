@@ -9,6 +9,7 @@ import UIKit
 
 struct PlaylistDetailView: View {
     let playlistID: Int
+    let openedFromChart: Bool
     var isLikedList = false
     var recommendationContext: RecommendationContext?
 
@@ -40,8 +41,10 @@ struct PlaylistDetailView: View {
     @State private var addSelectionToPlaylist = false
     #endif
 
-    init(playlistID: Int, isLikedList: Bool = false, recommendationContext: RecommendationContext? = nil) {
+    init(playlistID: Int, isLikedList: Bool = false, recommendationContext: RecommendationContext? = nil,
+         openedFromChart: Bool = false) {
         self.playlistID = playlistID
+        self.openedFromChart = openedFromChart
         self.isLikedList = isLikedList
         self.recommendationContext = recommendationContext
         #if os(iOS)
@@ -432,7 +435,7 @@ struct PlaylistDetailView: View {
     #endif
 
     private var isToplist: Bool {
-        !(model.detail?.toplistType ?? "").isEmpty || MusicAPI.knownToplistIDs.contains(playlistID)
+        openedFromChart || !(model.detail?.toplistType ?? "").isEmpty || MusicAPI.knownToplistIDs.contains(playlistID)
     }
 
     private func trackList(_ tracks: [Track], layout: TrackListView.Layout = .stack) -> some View {

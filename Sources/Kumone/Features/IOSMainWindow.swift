@@ -107,6 +107,13 @@ public struct IOSMainWindow: View {
                 await DownloadManager.shared.start()
                 await account.bootstrap()
             }
+            .task(id: scenePhase == .active ? account.offlineScope : nil) {
+                guard scenePhase == .active, let scope = account.offlineScope, scope != "guest" else { return }
+                while !Task.isCancelled {
+                    await account.refreshActiveNickname()
+                    try? await Task.sleep(for: .seconds(60))
+                }
+            }
             .onChange(of: scenePhase) { phase in
                 guard phase == .active else { return }
                 // 这里**不再**重写 window.backgroundColor：那会让整窗失效、底栏玻璃
@@ -1625,7 +1632,7 @@ struct IOSLibraryView: View {
             // Profile / Login header
             if columns != .right { Section {
                 SyncedLoginButtons()
-                if let profile = account.profile {
+                if let profile = extraAuth.syntheticProfile ?? account.profile {
                     HStack(spacing: 14) {
                         CachedAsyncImage(url: profile.avatarUrl?.resizedImageURL(128))
                             .frame(width: 52, height: 52)
@@ -1634,11 +1641,15 @@ struct IOSLibraryView: View {
                             HStack(spacing: 6) {
                                 Text(profile.nickname)
                                     .font(.headline)
-                                if profile.vipType > 0 {
+                                if !extraAuth.isLoggedIn && profile.vipType > 0 {
                                     VIPBadge()
                                 }
                             }
-                            if let bio = settings.displayedProfileBio(for: profile), !bio.isEmpty {
+                            let subtitle = extraAuth.activeOfflineScope.map {
+                                settings.displayedMembershipProfileBio(forKey: $0,
+                                    vipBadge: extraAuth.vipBadge.isEmpty ? "会员状态未知" : extraAuth.vipBadge)
+                            } ?? settings.displayedProfileBio(for: profile)
+                            if let bio = subtitle, !bio.isEmpty {
                                 Text(bio)
                                     .font(.caption)
                                     .foregroundStyle(.secondary)

@@ -79,7 +79,7 @@ final class ExtraPlatformAuthStore: ObservableObject {
             "userId": uid,
             "nickname": nickname.isEmpty ? "\(platform.displayName)用户" : nickname,
             "avatarUrl": avatarURL,
-            "signature": vipBadge,
+            "signature": records.first(where: { $0.id == activeAccountID })?.credentials["signature"] ?? "",
             "vipType": vip,
         ]
         return try? PlatformMusicAPI.decode(UserProfile.self, payload)
@@ -102,6 +102,8 @@ final class ExtraPlatformAuthStore: ObservableObject {
         }
         publishState()
         if isLoggedIn {
+            let membershipAccountID = activeAccountID
+            Task { await self.refreshMembership(for: membershipAccountID) }
             Task { @MainActor in
                 let scope = AccountStore.shared.offlineScope
                 DownloadManager.shared.activate(accountScope: scope)
@@ -286,6 +288,39 @@ final class ExtraPlatformAuthStore: ObservableObject {
         }
     }
 
+    func refreshActiveProfile() async {
+        let id = activeAccountID
+        guard let rec = records.first(where: { $0.id == id }) else { return }
+        let result: (nickname: String?, avatar: String?)
+        switch rec.platform {
+        case .kugou:
+            result = await KugouMusicAPI.shared.refreshedProfile(credentials: rec.credentials)
+        case .bodian:
+            result = await BodianMusicAPI.shared.refreshedProfile(credentials: rec.credentials)
+        case .qishui:
+            guard let info = try? await QishuiMusicAPI.shared.profile(credentials: rec.credentials),
+                  QishuiMusicAPI.string(info["id"]) == rec.userID else { return }
+            result = (QishuiMusicAPI.string(info["nickname"] ?? info["name"]), QishuiMusicAPI.profileAvatar(info))
+        case .netease, .qq:
+            return
+        }
+        guard !Task.isCancelled, id == activeAccountID,
+              let idx = records.firstIndex(where: { $0.id == id }),
+              records[idx].credentials == rec.credentials else { return }
+        let name = (result.nickname ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let avatar = result.avatar ?? ""
+        var next = records
+        if !name.isEmpty { next[idx].nickname = name }
+        if !avatar.isEmpty { next[idx].avatarURL = avatar }
+        guard next[idx].nickname != rec.nickname || next[idx].avatarURL != rec.avatarURL,
+              Self.saveRecordsToKeychain(next) else { return }
+        records = next
+        publishState()
+        if let updated = syntheticProfile, AccountStore.shared.profile?.userId == updated.userId {
+            AccountStore.shared.profile = updated
+        }
+    }
+
     private func refreshMembership(for id: String) async {
         guard let idx = records.firstIndex(where: { $0.id == id }) else { return }
         let rec = records[idx]
@@ -304,14 +339,17 @@ final class ExtraPlatformAuthStore: ObservableObject {
         } catch {
             return
         }
-        guard let currentIdx = records.firstIndex(where: { $0.id == id }) else { return }
-        let badge = membership.isMember ? membership.rawValue : ""
+        guard membership != .unknown,
+              let currentIdx = records.firstIndex(where: { $0.id == id }),
+              records[currentIdx].credentials == rec.credentials else { return }
+        let badge = membership.rawValue
         if records[currentIdx].vipBadge != badge {
             records[currentIdx].vipBadge = badge
             _ = Self.saveRecordsToKeychain(records)
             publishState()
-            if id == activeAccountID {
-                await AccountStore.shared.activateExtraPlatformProfile(syntheticProfile, refreshRemoteLibrary: false)
+            if id == activeAccountID, let updated = syntheticProfile,
+               AccountStore.shared.profile?.userId == updated.userId {
+                AccountStore.shared.profile = updated
             }
         }
     }

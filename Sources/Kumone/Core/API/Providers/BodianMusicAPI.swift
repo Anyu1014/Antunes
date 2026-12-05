@@ -325,6 +325,16 @@ final class BodianMusicAPI {
         return credentials
     }
 
+    /// 静默刷新当前登录用户的昵称与头像（波点用户主页接口，登录态内只读）。
+    func refreshedProfile(credentials account: [String: String]) async -> (nickname: String?, avatar: String?) {
+        guard Self.validSession(account), let uid = account["userid"], !uid.isEmpty else { return (nil, nil) }
+        guard let json = try? await call("/api/ucenter/users/pub/\(uid)", signed: true, account: account) else { return (nil, nil) }
+        let data = json["data"] as? [String: Any] ?? json
+        let name = Self.string(data["nickname"] ?? data["nickName"] ?? data["userName"])
+        let avatar = Self.coverURL(data["headImg"] ?? data["avatarUrl"])?.absoluteString ?? ""
+        return (name.isEmpty ? nil : name, avatar.isEmpty ? nil : avatar)
+    }
+
     /// The account's 「我喜欢」 list; an authenticated read that also proves the session.
     func favoritesPlaylist(account: [String: String]? = nil) async throws -> ProviderPlaylist? {
         let owner = account ?? credentials

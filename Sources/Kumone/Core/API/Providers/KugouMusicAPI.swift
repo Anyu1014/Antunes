@@ -195,6 +195,24 @@ final class KugouMusicAPI {
         }
     }
 
+    func refreshedProfile(credentials: [String: String]) async -> (nickname: String?, avatar: String?) {
+        guard let id = credentials["userid"], let uid = Int(id), uid > 0,
+              let token = credentials["token"], !token.isEmpty else { return (nil, nil) }
+        let now = Int(Date().timeIntervalSince1970)
+        guard let encrypted = try? JSONSerialization.data(withJSONObject: ["token": token, "clienttime": now]),
+              let key = Self.rsaEncryptRaw(encrypted, publicKeyBase64: rsaPublicKeyBase64),
+              let result = try? await gatewayRequest("/v3/get_my_info", method: "POST",
+                  params: ["plat": "1", "userid": id, "token": token],
+                  data: ["visit_time": now, "usertype": 1, "p": key.kgHexString.uppercased(), "userid": uid],
+                  headers: ["x-router": "usercenter.kugou.com"]),
+              Self.int(result.json["status"]) == 1, let data = result.json["data"] as? [String: Any]
+        else { return (nil, nil) }
+        let owner = Self.string(data["userid"] ?? data["user_id"])
+        guard owner.isEmpty || owner == id else { return (nil, nil) }
+        return (Self.string(data["nickname"] ?? data["nick_name"] ?? data["nick"]),
+                Self.normalizeURL(Self.string(data["pic"] ?? data["avatar"] ?? data["headpic"])))
+    }
+
     // Protocol reference: MakcRe/KuGouMusicApi module/playlist_{add,tracks_add,del}.js.
     static func validatePlaylistMutation(_ json: [String: Any]) throws {
         let code = int(json["error_code"] ?? json["errcode"] ?? json["code"])

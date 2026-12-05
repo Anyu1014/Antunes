@@ -133,6 +133,29 @@ final class AccountStore: ObservableObject {
         await refreshLibrary()
     }
 
+    func refreshActiveNickname() async {
+        switch activePlatform {
+        case .qq:
+            await QQMusicAuth.shared.refreshActiveNickname()
+        case .kugou, .qishui, .bodian:
+            await ExtraPlatformAuthStore.shared.refreshActiveProfile()
+        case .netease:
+            guard let old = profile, let binding = MusicClient.shared.authenticationFingerprint,
+                  binding == profileBinding, let fresh = try? await MusicAPI.userAccount(),
+                  fresh.userId == old.userId, !Task.isCancelled,
+                  MusicClient.shared.authenticationFingerprint == binding, profileBinding == binding,
+                  var current = profile, current.userId == old.userId else { return }
+            let name = fresh.nickname.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !name.isEmpty, name != current.nickname else { return }
+            current.nickname = name
+            #if os(iOS)
+            do { try saveActiveAccount(current) } catch { return }
+            #endif
+            profile = current
+            saveSnapshot()
+        }
+    }
+
     func refreshLibrary() async {
         guard let uid = authenticatedAccountID else { return }
         let generation = bootstrapGeneration
