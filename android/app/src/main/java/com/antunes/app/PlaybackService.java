@@ -279,10 +279,10 @@ public class PlaybackService extends Service {
                     ExtraPlatformAuth.ResolvedAudio ra = extraAuth.resolveAudio(track, q);
                     url = ra.url;
                     servedQuality = ra.quality;
-                    isLocal = false;
+                    isLocal = (url != null && url.startsWith("file://"));
                     mimeType = "flac".equalsIgnoreCase(ra.format) ? MimeTypes.AUDIO_FLAC : null;
                     referer = null;
-                    cacheKey = platform + "_" + id + "_" + (servedQuality == null || servedQuality.isEmpty() ? "lossless" : servedQuality);
+                    cacheKey = isLocal ? null : (platform + "_" + id + "_" + (servedQuality == null || servedQuality.isEmpty() ? "lossless" : servedQuality));
                 } else if (isQQ) {
                     String q = getSharedPreferences("player",MODE_PRIVATE).getString("quality","exhigh");
                     QQMusicAuth.ResolvedAudio ra = qqAuth.resolveAudio(track.optString("mid"), track.optString("mediaMid"), q);

@@ -333,10 +333,11 @@ private struct NativeGlassTabBarRepresentable: UIViewControllerRepresentable {
             }
         }
 
+        @MainActor
         private static func title(for tab: IOSTab) -> String {
             switch tab {
             case .home: return String(localized: "推荐")
-            case .explore: return String(localized: "精选")
+            case .explore: return AccountStore.shared.activePlatform.isExtraPlatform ? String(localized: "探索") : String(localized: "精选")
             case .fm: return String(localized: "漫游")
             case .search: return String(localized: "搜索")
             case .library: return String(localized: "我的")

@@ -200,7 +200,7 @@ struct SettingsView: View {
     private func tabTitle(_ key: String) -> String {
         switch key {
         case "home": return "推荐"
-        case "explore": return "精选"
+        case "explore": return account.activePlatform.isExtraPlatform ? "探索" : "精选"
         case "fm": return "漫游"
         case "library": return "我的"
         case "search": return "搜索"
@@ -460,21 +460,27 @@ struct SettingsView: View {
                     case .kugou:
                         homeSectionToggle(HomeSupplement.daily.title, key: HomeSupplement.daily.rawValue)
                         homeSectionToggle(HomeSupplement.privateFM.title, key: HomeSupplement.privateFM.rawValue)
-                        homeSectionToggle("酷狗推荐歌单", key: HomeFeedSlot.recommendedPlaylists.rawValue)
-                        homeSectionToggle("酷狗每日推荐", key: HomeFeedSlot.regionalHits.rawValue)
-                        homeSectionToggle("酷狗排行榜", key: HomeFeedSlot.charts.rawValue)
+                        homeSectionToggle("近期热播", key: ExtraHomeSectionKey.kugouTrending)
+                        homeSectionToggle("专属好歌", key: ExtraHomeSectionKey.kugouForYou)
+                        homeSectionToggle("新歌速递", key: ExtraHomeSectionKey.kugouNewSongs)
+                        homeSectionToggle("小众宝藏", key: ExtraHomeSectionKey.kugouHiddenGems)
+                        homeSectionToggle("排行榜", key: HomeFeedSlot.charts.rawValue)
+                        homeSectionToggle("推荐歌单", key: HomeFeedSlot.recommendedPlaylists.rawValue)
                         homeSectionToggle("新碟上架", key: HomeSupplement.newAlbums.rawValue)
-                        homeSectionToggle("热门歌手", key: HomeSupplement.topArtists.rawValue)
+                        homeSectionToggle("推荐歌手", key: HomeSupplement.topArtists.rawValue)
                     case .qishui:
-                        homeSectionToggle(HomeSupplement.privateFM.title, key: HomeSupplement.privateFM.rawValue)
-                        homeSectionToggle("汽水推荐歌单", key: HomeFeedSlot.recommendedPlaylists.rawValue)
-                        homeSectionToggle("汽水排行榜", key: HomeFeedSlot.charts.rawValue)
+                        homeSectionToggle("听歌模式", key: ExtraHomeSectionKey.qishuiListeningModes)
+                        homeSectionToggle("排行榜", key: HomeFeedSlot.charts.rawValue)
+                        homeSectionToggle("精选电台", key: ExtraHomeSectionKey.qishuiRadios)
                     case .bodian:
                         homeSectionToggle(HomeSupplement.daily.title, key: HomeSupplement.daily.rawValue)
                         homeSectionToggle(HomeSupplement.privateFM.title, key: HomeSupplement.privateFM.rawValue)
-                        homeSectionToggle("波点推荐歌单", key: HomeFeedSlot.recommendedPlaylists.rawValue)
-                        homeSectionToggle("潮趣日推", key: HomeFeedSlot.regionalHits.rawValue)
-                        homeSectionToggle("波波排行榜", key: HomeFeedSlot.charts.rawValue)
+                        homeSectionToggle("偶遇心动单曲", key: ExtraHomeSectionKey.bodianEncounterSongs)
+                        homeSectionToggle("心动收藏相似推荐", key: ExtraHomeSectionKey.bodianSimilarSongs)
+                        homeSectionToggle("排行榜", key: HomeFeedSlot.charts.rawValue)
+                        homeSectionToggle("个性化歌单", key: ExtraHomeSectionKey.bodianPersonalPlaylists)
+                        homeSectionToggle("宝藏歌单库", key: ExtraHomeSectionKey.bodianTreasurePlaylists)
+                        homeSectionToggle("你的主题歌单", key: ExtraHomeSectionKey.bodianThemePlaylists)
                     case .netease:
                         ForEach(HomeSupplement.shortcuts, id: \.self) { section in
                             homeSectionToggle(section.title, key: section.rawValue)

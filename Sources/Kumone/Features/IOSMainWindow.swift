@@ -322,7 +322,7 @@ public struct IOSMainWindow: View {
             }
 
             if settings.showExplore {
-                Tab("精选", systemImage: "square.grid.2x2", value: .explore) {
+                Tab(account.activePlatform.isExtraPlatform ? "探索" : "精选", systemImage: "square.grid.2x2", value: .explore) {
                     tabStack(.explore) { ExploreView() }.tint(Theme.accent)
                 }
             }

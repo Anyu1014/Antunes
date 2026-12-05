@@ -240,6 +240,7 @@ struct ProviderPlaylist: Identifiable, Hashable, Codable, Sendable {
     var ownerID: String? = nil
     var isOwned: Bool? = nil
     var isSubscribed: Bool? = nil
+    var playCount: Int? = nil
     let id: Int
     var name: String
     var coverURL: URL?

@@ -24,7 +24,7 @@ struct SidebarView: View {
                 }
                 row(.fm, title: "漫游", icon: "wave.3.right.circle.fill")
                 if settings.showExplore {
-                    row(.explore, title: "精选", icon: "square.grid.2x2.fill")
+                    row(.explore, title: account.activePlatform.isExtraPlatform ? "探索" : "精选", icon: "square.grid.2x2.fill")
                 }
             }
 

@@ -583,6 +583,9 @@ enum MusicAPI {
     /// subscribers, whom the eapi streams them to.
     static func songDetails(ids: [Int]) async throws -> SongDetailResponse {
         guard !ids.isEmpty else { return SongDetailResponse(songs: [], privileges: []) }
+        if await ExtraPlatformRouter.shared.activePlatform != nil {
+            return SongDetailResponse(songs: [], privileges: [])
+        }
         let c = "[" + ids.map { "{\"id\":\($0)}" }.joined(separator: ",") + "]"
         return try await eapi(SongDetailResponse.self, "/v3/song/detail", ["c": c])
     }
@@ -667,6 +670,9 @@ enum MusicAPI {
     }
 
     static func updatePlaylistDescription(id: Int, description: String, binding: String) async throws {
+        if await ExtraPlatformRouter.shared.activePlatform != nil {
+            throw MusicProviderError.unsupported
+        }
         guard id > 0, description.utf16.count <= 1000 else { throw MusicAPIError.decoding("Invalid playlist description") }
         _ = try await eapi(CodeOnly.self, "/playlist/desc/update", ["id": id, "desc": description],
                            requiringAuthentication: binding)
@@ -715,6 +721,9 @@ enum MusicAPI {
     }
 
     static func updatePlaylistCover(id: Int, jpeg: Data, binding: String) async throws -> String {
+        if await ExtraPlatformRouter.shared.activePlatform != nil {
+            throw MusicProviderError.unsupported
+        }
         guard id > 0, !jpeg.isEmpty, jpeg.count <= 768 * 1024 else { throw MusicAPIError.decoding("Invalid playlist cover") }
         let slotPayload: [String: Any] = [
             "bucket": "yyimgs", "ext": "jpg", "filename": "playlist.jpg", "local": false,
@@ -968,8 +977,11 @@ enum MusicAPI {
     }
 
     static func similarSongs(id: Int, limit: Int = 30) async throws -> [Track] {
-        try await eapi(SimiSongResponse.self, "/v1/discovery/simiSong",
-                       ["songid": id, "limit": limit, "offset": 0]).songs
+        if await ExtraPlatformRouter.shared.activePlatform != nil {
+            return []
+        }
+        return try await eapi(SimiSongResponse.self, "/v1/discovery/simiSong",
+                              ["songid": id, "limit": limit, "offset": 0]).songs
     }
 
     // MARK: - Albums
@@ -999,10 +1011,18 @@ enum MusicAPI {
     }
 
     static func albumDynamic(id: Int) async throws -> AlbumDynamicResponse {
-        try await eapi(AlbumDynamicResponse.self, "/album/detail/dynamic", ["id": id])
+        if await ExtraPlatformRouter.shared.activePlatform != nil {
+            let subscribed = await MainActor.run { AccountStore.shared.likedAlbums.contains { $0.id == id } }
+            return AlbumDynamicResponse(isSub: subscribed, subCount: nil)
+        }
+        return try await eapi(AlbumDynamicResponse.self, "/album/detail/dynamic", ["id": id])
     }
 
     static func subscribeAlbum(id: Int, subscribe: Bool) async throws {
+        if await ExtraPlatformRouter.shared.activePlatform != nil {
+            try await ExtraPlatformRouter.shared.subscribeAlbum(id: id, subscribe: subscribe)
+            return
+        }
         _ = try await eapi(CodeOnly.self, "/album/\(subscribe ? "sub" : "unsub")", ["id": id])
     }
 
@@ -1034,6 +1054,10 @@ enum MusicAPI {
     }
 
     static func subscribeArtist(id: Int, subscribe: Bool) async throws {
+        if await ExtraPlatformRouter.shared.activePlatform != nil {
+            try await ExtraPlatformRouter.shared.subscribeArtist(id: id, subscribe: subscribe)
+            return
+        }
         // Through the web API: through the eapi, following is refused with
         // -460, though unfollowing is not.
         let data = try await client.api("/artist/\(subscribe ? "sub" : "unsub")",
@@ -1062,7 +1086,10 @@ enum MusicAPI {
     }
 
     static func similarArtists(id: Int) async throws -> [ArtistSummary] {
-        try await eapi(SimiArtistResponse.self, "/discovery/simiArtist", ["artistid": id]).artists
+        if await ExtraPlatformRouter.shared.activePlatform != nil {
+            return []
+        }
+        return try await eapi(SimiArtistResponse.self, "/discovery/simiArtist", ["artistid": id]).artists
     }
 
     // MARK: - Search
@@ -1113,7 +1140,10 @@ enum MusicAPI {
     }
 
     static func searchSuggest(_ keywords: String) async throws -> SearchSuggestResponse.Body? {
-        try await eapi(SearchSuggestResponse.self, "/search/suggest/web", ["s": keywords]).result
+        if await ExtraPlatformRouter.shared.activePlatform != nil {
+            return nil
+        }
+        return try await eapi(SearchSuggestResponse.self, "/search/suggest/web", ["s": keywords]).result
     }
 
     struct SearchDefaultResponse: Decodable {
@@ -1126,7 +1156,10 @@ enum MusicAPI {
     }
 
     static func searchDefaultKeyword() async throws -> String? {
-        try await eapi(SearchDefaultResponse.self, "/search/defaultkeyword/get").data?.showKeyword
+        if await ExtraPlatformRouter.shared.activePlatform != nil {
+            return nil
+        }
+        return try await eapi(SearchDefaultResponse.self, "/search/defaultkeyword/get").data?.showKeyword
     }
 
     // MARK: - Personalized extras
@@ -1306,6 +1339,11 @@ private struct PrivateHistoryResponse: Decodable {
 
 extension MusicAPI {
     static func userPlayRecords(userID: Int, week: Bool) async throws -> [PlayRecord] {
+        if await ExtraPlatformRouter.shared.activePlatform != nil {
+            return try await ExtraPlatformRouter.shared.playRecords(week: week).map {
+                PlayRecord(song: $0.song, playCount: $0.playCount)
+            }
+        }
         let response = try await eapi(
             PlayRecordsResponse.self,
             "/v1/play/record",
@@ -1315,6 +1353,9 @@ extension MusicAPI {
     }
 
     static func privateConversations(binding: String) async throws -> [PrivateConversation] {
+        if await ExtraPlatformRouter.shared.activePlatform != nil {
+            return []
+        }
         let response = try await eapi(
             PrivateConversationsResponse.self,
             "/msg/private/users",
@@ -1324,6 +1365,9 @@ extension MusicAPI {
     }
 
     static func hasUnreadPrivateMessages(binding: String) async throws -> Bool {
+        if await ExtraPlatformRouter.shared.activePlatform != nil {
+            return false
+        }
         var offset = 0
         while true {
             try Task.checkCancellation()
@@ -1342,6 +1386,9 @@ extension MusicAPI {
     }
 
     static func privateHistory(userID: Int, before: Int64? = nil, binding: String) async throws -> [PrivateMessage] {
+        if await ExtraPlatformRouter.shared.activePlatform != nil {
+            return []
+        }
         // 首次加载传 time = -1：这个请求同时承担服务端已读上报（0 只会拿历史，不清未读）。
         let response = try await eapi(
             PrivateHistoryResponse.self,
@@ -1353,6 +1400,9 @@ extension MusicAPI {
     }
 
     static func sendPrivateText(_ text: String, to userID: Int, binding: String) async throws {
+        if await ExtraPlatformRouter.shared.activePlatform != nil {
+            throw MusicProviderError.unsupported
+        }
         _ = try await eapi(
             CodeOnly.self,
             "/msg/private/send",

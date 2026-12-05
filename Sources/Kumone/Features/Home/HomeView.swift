@@ -257,6 +257,12 @@ struct HomeView: View {
     var body: some View {
         if qqAuth.isLoggedIn && !account.hasAuthCookie {
             QQHomeView()
+        } else if extraAuth.activePlatform == .qishui && !account.hasAuthCookie {
+            QishuiHomeView()
+        } else if extraAuth.activePlatform == .kugou && !account.hasAuthCookie {
+            KugouHomeView()
+        } else if extraAuth.activePlatform == .bodian && !account.hasAuthCookie {
+            BodianHomeView()
         } else {
         GeometryReader { geometry in
             #if os(iOS)

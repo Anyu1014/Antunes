@@ -244,6 +244,7 @@ final class SettingsManager: ObservableObject {
         static let desktopLyricsCentered = "settings.desktopLyricsCentered"
         static let mainWindowAmbientBackground = "settings.showMainWindowAmbientBackground"
         static let mainWindowAmbientBackgroundOffMigrated = "settings.mainWindowAmbientBackgroundOffMigrated"
+        static let coverStyleGradientMigrated = "settings.coverStyleGradientMigrated"
         static let mainWindowAmbientBackgroundIntensity = "settings.mainWindowAmbientBackgroundIntensity"
         static let enableAudioCache = "settings.enableAudioCache"
         static let audioCacheSizeMB = "settings.audioCacheSizeMB"
@@ -793,6 +794,27 @@ final class SettingsManager: ObservableObject {
         }
         let vSearch = defaults.object(forKey: Keys.showSearch) as? Bool ?? false
         showSearch = vSearch
+        // 新默认：竖屏「渐变封面柔和」、横屏「渐变封面流光」。
+        // 老安装这两个键已有值（多为 classic），只改默认值不会生效，这里一次性摆正；
+        // 各账号的板块快照里也存着这两项，一并改写，否则切账号会被旧快照覆盖回去。
+        // 回滚：删掉 settings.coverStyleGradientMigrated 再在设置里手动选回经典封面。
+        if defaults.object(forKey: Keys.coverStyleGradientMigrated) == nil {
+            defaults.set("gradient", forKey: "collectionCoverStyle")
+            defaults.set("gradientFlow", forKey: "collectionCoverStyleLandscape")
+            if var all = defaults.dictionary(forKey: Self.accountSectionsKey) as? [String: [String: Any]] {
+                var changed = false
+                for (key, var snap) in all {
+                    if snap["collectionCoverStyle"] != nil || snap["collectionCoverStyleLandscape"] != nil {
+                        snap["collectionCoverStyle"] = "gradient"
+                        snap["collectionCoverStyleLandscape"] = "gradientFlow"
+                        all[key] = snap
+                        changed = true
+                    }
+                }
+                if changed { defaults.set(all, forKey: Self.accountSectionsKey) }
+            }
+            defaults.set(true, forKey: Keys.coverStyleGradientMigrated)
+        }
         // 新默认排布：推荐 · 精选 · 漫游 · 搜索 · 我的。老安装的键已经写过，
         // 只改默认值不会生效，所以这里一次性把顺序和「精选」摆正。
         if defaults.object(forKey: Keys.sectionLayoutMigrated) == nil {

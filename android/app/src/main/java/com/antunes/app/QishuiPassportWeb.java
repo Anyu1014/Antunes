@@ -56,8 +56,11 @@ final class QishuiPassportWeb {
     private final AtomicInteger seq = new AtomicInteger(0);
     private final Map<String, CompletableFuture<String>> pending = new ConcurrentHashMap<>();
     private final String deviceId = String.valueOf(1_000_000_000_000_000L + Math.abs(new SecureRandom().nextLong() % 8_000_000_000_000_000L));
-    private final String installId = String.valueOf(1_000_000_000_000_000L + Math.abs(new SecureRandom().nextLong() % 8_000_000_000_000_000L));
-    private final String portraitId = UUID.randomUUID().toString().replace("-", "");
+    private final String installId = String.valueOf(100_000_000_000_000L + Math.abs(new SecureRandom().nextLong() % 800_000_000_000_000L));
+    private final String portraitId = UUID.randomUUID().toString().toLowerCase(Locale.ROOT) + ".login";
+    private volatile long nextPollAtMs = 0L;
+    private volatile int transientFailures = 0;
+    private volatile boolean observedScan = false;
 
     QishuiPassportWeb(Activity activity, ViewGroup container) {
         this.activity = activity;
@@ -65,6 +68,10 @@ final class QishuiPassportWeb {
     }
 
     JSONObject startQR() throws Exception {
+        nextPollAtMs = 0L;
+        transientFailures = 0;
+        observedScan = false;
+        closeSync();
         ensureReady();
         String url = "https://api.qishui.com/passport/web/get_qrcode/"
             + "?aid=386088&passport_jssdk_version=2.4.13&passport_jssdk_type=normal"
@@ -78,14 +85,42 @@ final class QishuiPassportWeb {
         if (token.isEmpty() || indexUrl.isEmpty()) {
             throw new IOException("汽水二维码获取失败，请稍后重试");
         }
+        String scanUrl = rewriteScanLoginUrl(indexUrl);
         JSONObject out = new JSONObject();
         out.put("key", token);
-        out.put("url", indexUrl);
+        out.put("url", scanUrl);
         return out;
+    }
+
+    /**
+     * 与 iOS QishuiMusicAPI.scanLoginURL 完全一致：
+     * Passport 返回的 qrcode_index_url 指向已下线的 sdk-next 页面，汽水手机端扫码会报「系统繁忙」；
+     * 必须提取其中的 scan token，改写为 PC 端扫码路由 /light/invoke/scan_login。
+     */
+    private static String rewriteScanLoginUrl(String indexUrl) throws IOException {
+        try {
+            android.net.Uri src = android.net.Uri.parse(indexUrl);
+            String scheme = src.getScheme();
+            String host = src.getHost();
+            String scanToken = src.getQueryParameter("token");
+            if ("https".equalsIgnoreCase(scheme) && "bff-pc.qishui.com".equalsIgnoreCase(host)
+                && scanToken != null && !scanToken.isEmpty()) {
+                return "https://bff-pc.qishui.com/light/invoke/scan_login"
+                    + "?token=" + enc(scanToken)
+                    + "&os=Windows&computer_name=" + enc("Antunes");
+            }
+        } catch (Exception ignored) {}
+        return indexUrl;
     }
 
     JSONObject pollQR(String token, ExtraPlatformAuth extraAuth, int otherPlatformCount) throws Exception {
         ensureReady();
+        long nowMs = System.currentTimeMillis();
+        if (nowMs < nextPollAtMs) {
+            JSONObject out = new JSONObject();
+            out.put("state", observedScan ? "processing" : "waiting");
+            return out;
+        }
         String baseUrl = "https://api.qishui.com/passport/web/check_qrconnect/"
             + "?aid=386088&passport_jssdk_version=2.4.13&passport_jssdk_type=normal"
             + "&is_from_ttaccountsdk=1";
@@ -97,6 +132,8 @@ final class QishuiPassportWeb {
         if (data == null) data = resp;
 
         int err = data.optInt("error_code", resp.optInt("error_code", 0));
+        android.util.Log.i("QishuiQR", "poll err=" + err + " status=" + data.optString("status", resp.optString("status", ""))
+            + " desc=" + data.optString("description", resp.optString("description", "")));
         if (err == 2046) {
             JSONObject decision = new JSONObject();
             copyAll(resp, decision);
@@ -146,6 +183,8 @@ final class QishuiPassportWeb {
             data = resp.optJSONObject("data");
             if (data == null) data = resp;
             err = data.optInt("error_code", resp.optInt("error_code", 0));
+            android.util.Log.i("QishuiQR", "after2046 resend err=" + err + " status=" + data.optString("status", resp.optString("status", ""))
+                + " desc=" + data.optString("description", resp.optString("description", "")));
         }
 
         String status = data.optString("status", data.optString("qr_status", resp.optString("status", ""))).toLowerCase(Locale.ROOT);
@@ -155,20 +194,31 @@ final class QishuiPassportWeb {
             return out;
         }
         if ("1".equals(status) || "scanned".equals(status) || "scaned".equals(status)) {
+            observedScan = true;
+            transientFailures = 0;
+            nextPollAtMs = 0L;
             out.put("state", "scanned");
             return out;
         }
         if ("confirmed".equals(status) || "3".equals(status) || "success".equals(status) || "confirm".equals(status)) {
+            observedScan = true;
+            transientFailures = 0;
+            nextPollAtMs = 0L;
             String redirectUrl = data.optString("redirect_url", "");
             String cookieHeader = collectQishuiCookies(data);
-            if (!cookieHeader.contains("sessionid=") && !redirectUrl.isEmpty() && redirectUrl.startsWith("https://")) {
+            if (!hasQishuiSessionCookie(cookieHeader)) {
+                try { Thread.sleep(250); } catch (InterruptedException ignored) {}
+                cookieHeader = collectQishuiCookies(data);
+            }
+            if (!hasQishuiSessionCookie(cookieHeader) && !redirectUrl.isEmpty() && redirectUrl.startsWith("https://")) {
                 try {
                     touchRedirectInPage(redirectUrl);
+                    Thread.sleep(250);
                     cookieHeader = collectQishuiCookies(data);
                 } catch (Exception ignored) {}
             }
-            if (!cookieHeader.contains("sessionid=")) {
-                out.put("state", "scanned");
+            if (!hasQishuiSessionCookie(cookieHeader)) {
+                out.put("state", "processing");
                 return out;
             }
             JSONObject st = extraAuth.cookieLogin("qishui", cookieHeader, otherPlatformCount);
@@ -177,32 +227,79 @@ final class QishuiPassportWeb {
             out.put("status", st);
             return out;
         }
+        if (err != 0) {
+            if (err == 7 || (err == 1049 && observedScan)) {
+                transientFailures++;
+                if (transientFailures <= 4) {
+                    nextPollAtMs = System.currentTimeMillis() + 6000L;
+                    out.put("state", observedScan ? "processing" : "waiting");
+                    return out;
+                }
+            }
+            String desc = data.optString("description", resp.optString("description", ""));
+            out.put("state", "error");
+            out.put("message", desc.isEmpty() ? ("汽水登录异常 (" + err + ")") : desc);
+            return out;
+        }
+        transientFailures = 0;
+        nextPollAtMs = 0L;
         out.put("state", "waiting");
         return out;
+    }
+
+    private static boolean hasQishuiSessionCookie(String cookieHeader) {
+        if (cookieHeader == null || cookieHeader.isEmpty()) return false;
+        return cookieHeader.contains("sessionid=")
+            || cookieHeader.contains("sessionid_ss=")
+            || cookieHeader.contains("sid_tt=");
     }
 
     private String collectQishuiCookies(JSONObject data) {
         CookieManager cm = CookieManager.getInstance();
         cm.flush();
         StringBuilder merged = new StringBuilder();
-        String c1 = cm.getCookie("https://api.qishui.com/");
-        String c2 = cm.getCookie("https://qishui.com/");
-        String c3 = cm.getCookie("https://music.douyin.com/");
+        String[] domains = {
+            "https://api.qishui.com/",
+            "https://qishui.com/",
+            "https://music.douyin.com/",
+            "https://passport.qishui.com/"
+        };
+        for (String d : domains) {
+            String c = cm.getCookie(d);
+            if (c != null && !c.isEmpty()) merged.append(c).append("; ");
+        }
+        try {
+            String docCookie = readDocumentCookieInPage();
+            if (docCookie != null && !docCookie.isEmpty()) merged.append(docCookie).append("; ");
+        } catch (Exception ignored) {}
         String sc = data != null ? data.optString("session_cookie", "") : "";
-        if (c1 != null && !c1.isEmpty()) merged.append(c1).append("; ");
-        if (c2 != null && !c2.isEmpty()) merged.append(c2).append("; ");
-        if (c3 != null && !c3.isEmpty()) merged.append(c3).append("; ");
         if (!sc.isEmpty()) merged.append(sc);
         return merged.toString();
+    }
+
+    private String readDocumentCookieInPage() throws Exception {
+        if (webView == null) return "";
+        String id = String.valueOf(seq.incrementAndGet());
+        CompletableFuture<String> fut = new CompletableFuture<>();
+        pending.put(id, fut);
+        String js = "(()=>{try{AntunesQishuiBridge.resolve(" + JSONObject.quote(id)
+            + ",String(document.cookie||''));}catch(e){AntunesQishuiBridge.resolve(" + JSONObject.quote(id) + ",'');}})();";
+        ui.post(() -> { if (webView != null) webView.evaluateJavascript(js, null); });
+        return fut.get(5, TimeUnit.SECONDS);
     }
 
     private void touchRedirectInPage(String redirectUrl) throws Exception {
         String id = String.valueOf(seq.incrementAndGet());
         CompletableFuture<String> fut = new CompletableFuture<>();
         pending.put(id, fut);
+        boolean sameOrigin = redirectUrl.startsWith("https://api.qishui.com/");
+        String mode = sameOrigin ? "cors" : "no-cors";
         String js = "(async()=>{try{await fetch(" + JSONObject.quote(redirectUrl)
-            + ",{credentials:'include',mode:'no-cors'});AntunesQishuiBridge.resolve(" + JSONObject.quote(id) + ",'ok');"
-            + "}catch(e){AntunesQishuiBridge.resolve(" + JSONObject.quote(id) + ",'err');}})();";
+            + ",{credentials:'include',redirect:'follow',mode:" + JSONObject.quote(mode) + "});"
+            + "AntunesQishuiBridge.resolve(" + JSONObject.quote(id) + ",'ok');"
+            + "}catch(e){try{await fetch(" + JSONObject.quote(redirectUrl)
+            + ",{credentials:'include',mode:'no-cors'});}catch(_){}"
+            + "AntunesQishuiBridge.resolve(" + JSONObject.quote(id) + ",'err');}})();";
         ui.post(() -> { if (webView != null) webView.evaluateJavascript(js, null); });
         fut.get(10, TimeUnit.SECONDS);
     }
@@ -324,10 +421,15 @@ final class QishuiPassportWeb {
         root.addView(topBar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         webView.setVisibility(View.VISIBLE);
+        webView.setFocusable(true);
+        webView.setFocusableInTouchMode(true);
         root.addView(webView, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
         Dialog dlg = new Dialog(activity, android.R.style.Theme_DeviceDefault_Light_NoActionBar_Fullscreen);
         dlg.setContentView(root);
+        if (dlg.getWindow() != null) {
+            dlg.getWindow().setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
+        }
         dlg.setCancelable(true);
         dlg.setOnCancelListener(d -> {
             if (webView != null) {
@@ -351,7 +453,7 @@ final class QishuiPassportWeb {
                 }
                 webView.setVisibility(View.INVISIBLE);
                 if (container != null && webView.getParent() == null) {
-                    container.addView(webView, new ViewGroup.LayoutParams(1, 1));
+                    container.addView(webView, new ViewGroup.LayoutParams(900, 600));
                 }
             }
             if (dlg != null && dlg.isShowing()) {
@@ -376,6 +478,25 @@ final class QishuiPassportWeb {
         });
     }
 
+    private void closeSync() {
+        dismissVerificationDialog();
+        CompletableFuture<Void> done = new CompletableFuture<>();
+        ui.post(() -> {
+            initialized = false;
+            if (webView != null) {
+                try {
+                    ViewGroup parent = (ViewGroup) webView.getParent();
+                    if (parent != null) parent.removeView(webView);
+                    webView.stopLoading();
+                    webView.destroy();
+                } catch (Exception ignored) {}
+                webView = null;
+            }
+            done.complete(null);
+        });
+        try { done.get(3, TimeUnit.SECONDS); } catch (Exception ignored) {}
+    }
+
     private void ensureReady() throws Exception {
         if (initialized && webView != null) return;
         CompletableFuture<String> pageLoaded = new CompletableFuture<>();
@@ -392,7 +513,6 @@ final class QishuiPassportWeb {
                 ws.setJavaScriptEnabled(true);
                 ws.setDomStorageEnabled(true);
                 ws.setDatabaseEnabled(true);
-                ws.setUserAgentString(ExtraPlatformAuth.BROWSER_UA);
                 CookieManager cm = CookieManager.getInstance();
                 cm.setAcceptCookie(true);
                 cm.setAcceptThirdPartyCookies(wv, true);
@@ -406,7 +526,7 @@ final class QishuiPassportWeb {
                 });
                 webView = wv;
                 if (container != null) {
-                    container.addView(wv, new ViewGroup.LayoutParams(1, 1));
+                    container.addView(wv, new ViewGroup.LayoutParams(900, 600));
                 }
                 wv.loadUrl("https://api.qishui.com/");
             } catch (Exception e) {
@@ -424,8 +544,23 @@ final class QishuiPassportWeb {
             + "const seed=" + JSONObject.quote(seed) + ";"
             + "localStorage.setItem('xmst',seed);localStorage.setItem('xmsty',seed);"
             + "window.__qsToken=seed;"
-            + "const ctx={hardwareConcurrency:navigator.hardwareConcurrency||4,webdriver:false,plugins:0,"
-            + "innerHeight:800,innerWidth:400,outerHeight:800,outerWidth:400,"
+            + "let estimate={};try{estimate=await navigator.storage.estimate();}catch(_){}"
+            + "let storageSize=0;for(let i=0;i<localStorage.length;i++)storageSize+=(localStorage.getItem(localStorage.key(i))||'').length;"
+            + "let permissions=[];try{const p=await navigator.permissions.query({name:'notifications'});permissions=[{name:'notifications',state:p.state}];}catch(_){}"
+            + "let graphics={};try{const c=document.createElement('canvas');const gl=c.getContext('webgl');const ext=gl?.getExtension('WEBGL_debug_renderer_info');if(ext)graphics={vendor:gl.getParameter(ext.UNMASKED_VENDOR_WEBGL),renderer:gl.getParameter(ext.UNMASKED_RENDERER_WEBGL)};}catch(_){}"
+            + "const timing=performance.getEntriesByType('navigation')[0]||{};"
+            + "const ctx={hardwareConcurrency:navigator.hardwareConcurrency,webdriver:Boolean(navigator.webdriver),"
+            + "chromedriver:typeof window.chromedriver!=='undefined',shelldriver:typeof window.shelldriver!=='undefined',"
+            + "plugins:navigator.plugins?.length||0,permissions,"
+            + "innerHeight:window.innerHeight,innerWidth:window.innerWidth,outerHeight:window.outerHeight,outerWidth:window.outerWidth,"
+            + "stoargeStatus:{indexedDB:{idb:typeof indexedDB,open:typeof indexedDB?.open,indexedDB:typeof indexedDB,IDBKeyRange:typeof IDBKeyRange,"
+            + "openDatabase:typeof window.openDatabase,isSafari:/Safari/.test(navigator.userAgent)&&!/Chrome/.test(navigator.userAgent),hasFetch:typeof fetch==='function'},"
+            + "localStorage:{isSupportLStorage:true,size:storageSize,write:true},"
+            + "storageQuotaStatus:{usage:estimate.usage,quota:estimate.quota,isPrivate:Boolean(estimate.quota&&estimate.quota<120000000)}},"
+            + "webgl:graphics,notificationPermission:window.Notification?.permission||'none',"
+            + "performance:{timeOrigin:performance.timeOrigin,usedJSHeapSize:performance.memory?.usedJSHeapSize||'unsupport',"
+            + "navigationTiming:{decodedBodySize:timing.decodedBodySize,entryType:timing.entryType,initiatorType:timing.initiatorType,"
+            + "name:timing.name,renderBlockingStatus:timing.renderBlockingStatus,serverTiming:(timing.serverTiming||[]).map(t=>t.name).join(','),guleStart:'none',guleDuration:'none'}},"
             + "request_host:'resources',request_pathname:'/main.asar/main.html',"
             + "browser:{t:String(Date.now()).split('').reverse().join(''),bit_protocol:'false',bit_helper:false}};"
             + "const bytes=new TextEncoder().encode(JSON.stringify(ctx));"
@@ -455,7 +590,7 @@ final class QishuiPassportWeb {
             + "const h={};if(init?.headers){try{new Headers(init.headers).forEach((v,k)=>{h[k]=v;});}catch(_){}}"
             + "const b=init?.body!=null?String(init.body):'';"
             + "return new Promise((res,rej)=>{try{const r=JSON.parse(AntunesQishuiBridge.httpProxy(m,bt,JSON.stringify(h),b));"
-            + "res(new Response(r.text||'',{status:r.status||200}));}catch(e){rej(e);}});};"
+            + "res(new Response(r.text||'',{status:r.status||200,headers:r.contentType?{'content-type':r.contentType}:{}}));}catch(e){rej(e);}});};"
             + "if(!window.bdms){"
             + "await new Promise((res,rej)=>{const s=document.createElement('script');s.charset='utf-8';"
             + "const tm=setTimeout(()=>rej(new Error('sdk timeout')),15000);"
@@ -473,21 +608,71 @@ final class QishuiPassportWeb {
         initialized = true;
     }
 
+    private static String md5UpperHex(String text) {
+        try {
+            java.security.MessageDigest md = java.security.MessageDigest.getInstance("MD5");
+            byte[] digest = md.digest(text.getBytes(StandardCharsets.UTF_8));
+            StringBuilder sb = new StringBuilder(32);
+            for (byte b : digest) sb.append(String.format(Locale.ROOT, "%02X", b));
+            return sb.toString();
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
     private JSONObject sendInPage(String method, String address, String formBody) throws Exception {
         String id = String.valueOf(seq.incrementAndGet());
         CompletableFuture<String> fut = new CompletableFuture<>();
         pending.put(id, fut);
         String csrf = extractCsrf();
+        String trace = UUID.randomUUID().toString().replace("-", "").toLowerCase(Locale.ROOT);
+        String bizTrace = trace.substring(0, 8);
+        String traceParent = "00-" + trace + "-" + trace.substring(0, 16) + "-01";
+        String stub = formBody != null ? md5UpperHex(formBody) : "";
+
+        StringBuilder fullUrl = new StringBuilder(address);
+        String sep = address.contains("?") ? "&" : "?";
+        String[][] extraParams = {
+            {"language", "zh"},
+            {"account_sdk_source", "web"},
+            {"p_js_v", "2.4.13"},
+            {"p_js_t", "pro"},
+            {"p_zt", "3.3.5"},
+            {"p_ver", "1.0.29"},
+            {"p_bd", "1.0.0.41"},
+            {"is_from_iesaccountsaas", "1"},
+            {"request_host", "app://resources"},
+            {"is_new_login", "1"},
+            {"device_platform", "PC"},
+            {"version_code", "3.5.2"},
+            {"device_id", deviceId},
+            {"did", deviceId},
+            {"install_id", installId},
+            {"iid", installId},
+            {"biz_trace_id", bizTrace}
+        };
+        for (String[] kv : extraParams) {
+            if (!address.contains(kv[0] + "=")) {
+                fullUrl.append(sep).append(kv[0]).append('=').append(enc(kv[1]));
+                sep = "&";
+            }
+        }
+
         String js = "(async()=>{"
             + "try{"
-            + "const dest=new URL(" + JSONObject.quote(address) + ");"
+            + "const dest=new URL(" + JSONObject.quote(fullUrl.toString()) + ");"
             + "dest.searchParams.set('msToken',window.__qsToken);"
             + "dest.searchParams.set('account_sdk_source_info',window.__qsSourceInfo);"
             + "const res=await new Promise((resolve,reject)=>{"
             + "const x=new XMLHttpRequest();"
             + "x.open(" + JSONObject.quote(method) + ",dest.href,true);"
             + "x.withCredentials=true;x.timeout=20000;"
+            + "x.setRequestHeader('Accept','application/json, text/javascript');"
+            + "x.setRequestHeader('X-Tt-Passport-Verify-Portrait'," + JSONObject.quote(portraitId) + ");"
+            + "x.setRequestHeader('X-Tt-Passport-Trace-Id'," + JSONObject.quote(bizTrace) + ");"
+            + "x.setRequestHeader('X-Tt-Trace-Id'," + JSONObject.quote(traceParent) + ");"
             + (formBody != null ? "x.setRequestHeader('Content-Type','application/x-www-form-urlencoded');" : "")
+            + (!stub.isEmpty() ? "x.setRequestHeader('X-Ss-Stub'," + JSONObject.quote(stub) + ");" : "")
             + (!csrf.isEmpty() ? "x.setRequestHeader('X-Tt-Passport-Csrf-Token'," + JSONObject.quote(csrf) + ");" : "")
             + "x.onload=()=>resolve(x.responseText||'{}');"
             + "x.onerror=()=>reject(new Error('network'));"
@@ -570,7 +755,15 @@ final class QishuiPassportWeb {
             } else if (s.contains("=")) {
                 for (String part : s.split("&")) {
                     int eq = part.indexOf('=');
-                    if (eq > 0) out.put(part.substring(0, eq), part.substring(eq + 1));
+                    if (eq > 0) {
+                        try {
+                            String k = java.net.URLDecoder.decode(part.substring(0, eq), "UTF-8");
+                            String v = java.net.URLDecoder.decode(part.substring(eq + 1), "UTF-8");
+                            out.put(k, v);
+                        } catch (Exception ignored) {
+                            out.put(part.substring(0, eq), part.substring(eq + 1));
+                        }
+                    }
                 }
             }
         }
@@ -638,9 +831,17 @@ final class QishuiPassportWeb {
                 conn.setRequestMethod(method == null || method.isEmpty() ? "GET" : method);
                 conn.setConnectTimeout(15000);
                 conn.setReadTimeout(20000);
-                conn.setRequestProperty("User-Agent", ExtraPlatformAuth.BROWSER_UA);
-                String cookie = CookieManager.getInstance().getCookie("https://api.qishui.com/");
-                if (cookie != null && !cookie.isEmpty()) conn.setRequestProperty("Cookie", cookie);
+                conn.setRequestProperty("User-Agent", WebSettings.getDefaultUserAgent(activity));
+                CookieManager cm = CookieManager.getInstance();
+                String targetCookie = cm.getCookie(urlStr);
+                String apiCookie = cm.getCookie("https://api.qishui.com/");
+                StringBuilder cookieBuf = new StringBuilder();
+                if (targetCookie != null && !targetCookie.isEmpty()) cookieBuf.append(targetCookie);
+                if (apiCookie != null && !apiCookie.isEmpty()) {
+                    if (cookieBuf.length() > 0) cookieBuf.append("; ");
+                    cookieBuf.append(apiCookie);
+                }
+                if (cookieBuf.length() > 0) conn.setRequestProperty("Cookie", cookieBuf.toString());
                 if (headersJson != null && !headersJson.isEmpty()) {
                     JSONObject hdrs = new JSONObject(headersJson);
                     Iterator<String> it = hdrs.keys();
@@ -659,15 +860,17 @@ final class QishuiPassportWeb {
                 int status = conn.getResponseCode();
                 Map<String, List<String>> respHdrs = conn.getHeaderFields();
                 if (respHdrs != null) {
-                    CookieManager cm = CookieManager.getInstance();
                     for (Map.Entry<String, List<String>> e : respHdrs.entrySet()) {
                         if (e.getKey() != null && "set-cookie".equalsIgnoreCase(e.getKey()) && e.getValue() != null) {
                             for (String sc : e.getValue()) {
                                 cm.setCookie(urlStr, sc);
+                                cm.setCookie("https://api.qishui.com/", sc);
                             }
                         }
                     }
+                    cm.flush();
                 }
+                String contentType = conn.getContentType();
                 InputStream is = status < 400 ? conn.getInputStream() : conn.getErrorStream();
                 ByteArrayOutputStream bos = new ByteArrayOutputStream();
                 if (is != null) {
@@ -678,6 +881,7 @@ final class QishuiPassportWeb {
                 conn.disconnect();
                 return new JSONObject()
                     .put("status", status)
+                    .put("contentType", contentType != null ? contentType : "")
                     .put("text", new String(bos.toByteArray(), StandardCharsets.UTF_8))
                     .toString();
             } catch (Exception e) {

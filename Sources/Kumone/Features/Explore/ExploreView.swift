@@ -111,6 +111,12 @@ struct ExploreView: View {
     var body: some View {
         if qqAuth.isLoggedIn && !account.hasAuthCookie {
             QQExploreView()
+        } else if extraAuth.activePlatform == .qishui && !account.hasAuthCookie {
+            QishuiExploreView()
+        } else if extraAuth.activePlatform == .kugou && !account.hasAuthCookie {
+            KugouExploreView()
+        } else if extraAuth.activePlatform == .bodian && !account.hasAuthCookie {
+            BodianExploreView()
         } else {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 20) {

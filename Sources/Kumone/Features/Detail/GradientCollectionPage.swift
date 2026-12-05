@@ -3,8 +3,8 @@ import SwiftUI
 #if os(iOS)
 
 struct CollectionCoverPreference: DynamicProperty {
-    @AppStorage("collectionCoverStyle") private var portrait = "classic"
-    @AppStorage("collectionCoverStyleLandscape") private var landscape = ""
+    @AppStorage("collectionCoverStyle") private var portrait = "gradient"
+    @AppStorage("collectionCoverStyleLandscape") private var landscape = "gradientFlow"
 
     var portraitSelection: Binding<String> {
         Binding(get: { style(landscape: false) }, set: { value in

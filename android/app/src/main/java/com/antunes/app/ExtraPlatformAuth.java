@@ -22,11 +22,13 @@ import java.security.spec.X509EncodedKeySpec;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeMap;
 import java.util.UUID;
 import javax.crypto.Cipher;
@@ -316,16 +318,10 @@ final class ExtraPlatformAuth {
             String nick = "汽水音乐用户";
             String avatar = "";
             try {
-                JSONObject info = qishuiGet("/luna/pc/me", Collections.emptyMap(), cookieHeader);
-                JSONObject user = info.optJSONObject("user");
-                if (user == null) user = info;
+                JSONObject user = fetchQishuiProfile(cookieHeader);
                 uid = firstNonEmpty(user.optString("id"), uid);
-                nick = firstNonEmpty(user.optString("nickname"), nick);
-                JSONObject av = user.optJSONObject("medium_avatar_url");
-                if (av != null) {
-                    JSONArray urls = av.optJSONArray("urls");
-                    if (urls != null && urls.length() > 0) avatar = urls.optString(0, "");
-                }
+                nick = firstNonEmpty(user.optString("nickname"), user.optString("name"), nick);
+                avatar = qishuiProfileAvatar(user);
             } catch (Exception ignored) {}
             if (uid.isEmpty()) uid = String.valueOf(Math.abs(sessionId.hashCode()) + 100000L);
             creds.put("user_id", uid);
@@ -383,8 +379,8 @@ final class ExtraPlatformAuth {
         params.put("qrcode", key);
         JSONObject json = kugouRequest(KG_LOGIN, "/v2/get_userinfo_qrcode", params, true, null);
         int status = deepInt(json, "status");
-        String token = deepString(json, "token", "user_token", "access_token");
-        String uid = digitsOnly(deepString(json, "userid", "user_id", "uid"));
+        String token = deepString(json, "token", "user_token", "access_token", "key");
+        String uid = digitsOnly(deepString(json, "userid", "user_id", "uid", "kugooid", "kugouid"));
         JSONObject out = new JSONObject();
         if (token.isEmpty() || uid.isEmpty()) {
             if (status == 2) out.put("state", "scanned");
@@ -438,6 +434,7 @@ final class ExtraPlatformAuth {
         }
         Map<String, String> headers = new LinkedHashMap<>();
         headers.put("User-Agent", webSign ? BROWSER_UA : KG_UA);
+        if (KG_LOGIN.equals(baseUrl)) headers.put("x-router", "login-user.kugou.com");
         headers.put("dfid", sorted.get("dfid"));
         headers.put("mid", sorted.get("mid"));
         if (creds != null && !creds.optString("token").isEmpty()) {
@@ -611,6 +608,10 @@ final class ExtraPlatformAuth {
     // MARK: - Qishui Protocol
 
     private JSONObject qishuiGet(String path, Map<String, String> params, String cookieHeader) throws Exception {
+        return qishuiGet(path, params, cookieHeader, BROWSER_UA);
+    }
+
+    private JSONObject qishuiGet(String path, Map<String, String> params, String cookieHeader, String userAgent) throws Exception {
         StringBuilder url = new StringBuilder(QS_API).append(path);
         if (!params.isEmpty()) {
             url.append('?');
@@ -622,10 +623,67 @@ final class ExtraPlatformAuth {
             }
         }
         Map<String, String> headers = new LinkedHashMap<>();
-        headers.put("User-Agent", BROWSER_UA);
+        headers.put("User-Agent", userAgent);
+        headers.put("Accept", "application/json");
         headers.put("Referer", "https://music.douyin.com/");
         if (cookieHeader != null && !cookieHeader.isEmpty()) headers.put("Cookie", cookieHeader);
         return new JSONObject(httpGet(url.toString(), headers));
+    }
+
+    private JSONObject qishuiAccountGet(String path, Map<String, String> params, String cookie) throws Exception {
+        JSONObject result = qishuiGet(path, params, cookie, "LunaPC/3.0.0(290101097)");
+        if (result.optInt("status_code", 0) != 0) throw new IOException("汽水音乐账号请求失败");
+        return result;
+    }
+
+    private JSONObject fetchQishuiProfile(String cookie) throws Exception {
+        JSONObject body = qishuiAccountGet("/luna/pc/me", Collections.singletonMap("aid", "386088"), cookie);
+        JSONObject data = body.optJSONObject("data");
+        JSONObject user = body.optJSONObject("my_info");
+        if (user == null) user = body.optJSONObject("user");
+        if (user == null && data != null) user = data.optJSONObject("my_info");
+        if (user == null && data != null) user = data.optJSONObject("user");
+        if (user == null) user = data != null ? data : body;
+        if (user.optString("id").isEmpty()) throw new IOException("汽水音乐资料未返回账号标识");
+        return user;
+    }
+
+    private static String qishuiProfileAvatar(JSONObject user) {
+        String[] fields = {"medium_avatar_url", "large_avatar_url", "avatar_url", "avatar_medium",
+            "avatar_larger", "avatar_large", "thumb_avatar_url", "avatar_thumb", "url_avatar", "avatar"};
+        for (String key : fields) {
+            String avatar = qishuiImageUrl(user.opt(key));
+            if (!avatar.isEmpty()) return avatar;
+        }
+        for (java.util.Iterator<String> keys = user.keys(); keys.hasNext();) {
+            String key = keys.next();
+            if (!key.toLowerCase(Locale.ROOT).contains("avatar")) continue;
+            String avatar = qishuiImageUrl(user.opt(key));
+            if (!avatar.isEmpty()) return avatar;
+        }
+        return "";
+    }
+
+    private JSONObject refreshQishuiProfile(JSONObject record, String cookie) throws Exception {
+        JSONObject user = fetchQishuiProfile(cookie);
+        String nickname = firstNonEmpty(user.optString("nickname"), user.optString("name"));
+        String avatar = qishuiProfileAvatar(user);
+        synchronized (this) {
+            // Preserve the record's scope: legacy IDs are used by downloads and local covers.
+            if (activeRecord() != record) return null;
+            boolean changed = false;
+            if (!nickname.isEmpty() && !nickname.equals(record.optString("nickname"))) {
+                record.put("nickname", nickname);
+                changed = true;
+            }
+            if (!avatar.isEmpty() && !avatar.equals(record.optString("avatarUrl"))) {
+                record.put("avatarUrl", avatar);
+                changed = true;
+            }
+            if (changed) persist();
+            return new JSONObject().put("nickname", record.optString("nickname"))
+                .put("avatarUrl", record.optString("avatarUrl"));
+        }
     }
 
     private JSONObject qishuiPcPost(String path, JSONObject payload, String cookieHeader) throws Exception {
@@ -1021,7 +1079,7 @@ final class ExtraPlatformAuth {
                 Map<String, String> pr = new LinkedHashMap<>();
                 pr.put("category_id", "0");
                 pr.put("page", "1");
-                pr.put("pagesize", "16");
+                pr.put("pagesize", "24");
                 JSONObject resp = kugouRequest(KG_GATEWAY, "/v2/special_recommend", pr, false, creds);
                 JSONArray lists = parseKugouPlaylists(resp);
                 if (lists.length() == 0) lists = fetchKugouWebPlaylists(1);
@@ -1037,33 +1095,31 @@ final class ExtraPlatformAuth {
             } catch (Exception ignored) {
                 try { out.put("charts", fetchKugouWebCharts()); } catch (Exception ignored2) {}
             }
-            try { out.put("newSongs", fetchDaily()); } catch (Exception ignored) {}
+            try { out.put("trending", fetchKugouCardSongs(3, creds)); } catch (Exception ignored) {}
+            try { out.put("forYou", fetchKugouCardSongs(1, creds)); } catch (Exception ignored) {}
+            try { out.put("newSongs", fetchKugouNewSongs(creds)); } catch (Exception ignored) {}
+            try { out.put("hiddenGems", fetchKugouCardSongs(4, creds)); } catch (Exception ignored) {}
+            try { out.put("newAlbums", fetchKugouNewAlbums()); } catch (Exception ignored) {}
+            try { out.put("topArtists", fetchKugouTopArtists()); } catch (Exception ignored) {}
         } else if ("bodian".equals(p)) {
             try {
-                JSONObject resp = bodianCall("/api/service/playlist/recommend", Collections.emptyMap(), null, "GET", true, false);
-                out.put("playlists", parseBodianPlaylists(resp));
+                JSONObject resp = bodianCall("/api/service/home/bangNew", Collections.emptyMap(), null, "GET", false, false);
+                out.put("charts", parseBodianBangNew(resp));
             } catch (Exception ignored) {}
-            try {
-                JSONObject resp = bodianCall("/api/service/bang/list", Collections.emptyMap(), null, "GET", true, false);
-                out.put("charts", parseBodianCharts(resp));
-            } catch (Exception ignored) {}
-            try { out.put("newSongs", fetchDaily()); } catch (Exception ignored) {}
+            try { populateBodianHomeModules(out); } catch (Exception ignored) {}
         } else if ("qishui".equals(p)) {
-            String cookie = activeQishuiCookie();
+            try { out.put("scenes", fetchQishuiScenes()); } catch (Exception ignored) {}
             try {
-                JSONObject resp = qishuiGet("/luna/discover/mix", Collections.emptyMap(), cookie);
-                out.put("playlists", parseQishuiPlaylists(resp));
-            } catch (Exception ignored) {}
-            try {
-                JSONObject resp = qishuiGet("/luna/pc/discover", Collections.emptyMap(), cookie);
+                JSONObject resp = null;
+                try { resp = qishuiPcPost("/luna/pc/discover", new JSONObject(), ""); } catch (Exception ignored2) {}
                 out.put("charts", parseQishuiCharts(resp));
             } catch (Exception ignored) {}
-            try { out.put("newSongs", fetchFM()); } catch (Exception ignored) {}
+            try { out.put("radios", fetchQishuiRadios()); } catch (Exception ignored) {}
         }
         return out;
     }
 
-    JSONObject fetchExplore(String category, int offset) throws Exception {
+    JSONObject fetchExplore(String category, int offset, JSONArray exposureIds) throws Exception {
         String p = activePlatform();
         JSONObject out = new JSONObject();
         out.put("playlists", new JSONArray());
@@ -1081,44 +1137,498 @@ final class ExtraPlatformAuth {
                 if (charts.length() == 0) charts = fetchKugouWebCharts();
                 out.put("playlists", charts);
             } else {
-                int pageNum = Math.max(1, offset / 30 + 1);
+                int sortId = kugouSortId(category);
                 JSONArray list = new JSONArray();
-                try {
-                    Map<String, String> pr = new LinkedHashMap<>();
-                    pr.put("category_id", "0");
-                    pr.put("page", String.valueOf(pageNum));
-                    pr.put("pagesize", "30");
-                    JSONObject resp = kugouRequest(KG_GATEWAY, "/v2/special_recommend", pr, false, creds);
-                    list = parseKugouPlaylists(resp);
-                } catch (Exception ignored) {}
-                if (list.length() == 0) list = fetchKugouWebPlaylists(pageNum);
+                try { list = fetchKugouSortedPlaylists(sortId); } catch (Exception ignored) {}
+                if (list.length() == 0) {
+                    int pageNum = Math.max(1, offset / 30 + 1);
+                    try { list = fetchKugouWebPlaylists(pageNum); } catch (Exception ignored2) {}
+                }
                 out.put("playlists", list);
-                out.put("more", list.length() >= 20);
+                out.put("more", false);
             }
         } else if ("bodian".equals(p)) {
             if (isRank) {
-                JSONObject resp = bodianCall("/api/service/bang/list", Collections.emptyMap(), null, "GET", true, false);
-                out.put("playlists", parseBodianCharts(resp));
+                JSONObject resp = bodianCall("/api/service/home/bangNew", Collections.emptyMap(), null, "GET", false, false);
+                out.put("playlists", parseBodianBangNew(resp));
             } else {
-                Map<String, String> pr = new LinkedHashMap<>();
-                pr.put("pn", String.valueOf(Math.max(1, offset / 30 + 1)));
-                pr.put("rn", "30");
-                JSONObject resp = bodianCall("/api/service/playlist/recommend", pr, null, "GET", true, false);
-                JSONArray list = parseBodianPlaylists(resp);
-                out.put("playlists", list);
-                out.put("more", list.length() >= 30);
+                int catId = bodianCategoryId(category);
+                if (catId > 0) {
+                    Map<String, String> pr = new LinkedHashMap<>();
+                    pr.put("pn", String.valueOf(Math.max(1, offset / 30 + 1)));
+                    pr.put("rn", "30");
+                    JSONObject resp = bodianCall("/api/service/category/" + catId + "/playlist", pr, null, "GET", false, false);
+                    JSONArray list = parseBodianPlaylists(resp);
+                    out.put("playlists", list);
+                    JSONObject data = resp.optJSONObject("data");
+                    JSONArray rows = data == null ? null : data.optJSONArray("playLists");
+                    int total = data == null ? -1 : data.optInt("total", -1);
+                    out.put("more", rows != null && rows.length() > 0 &&
+                        (total >= 0 ? (offset / 30 + 1) * 30 < total : rows.length() == 30));
+                } else {
+                    JSONObject resp = bodianCall("/api/service/finds/playlist", Collections.emptyMap(), null, "GET", false, false);
+                    JSONArray list = parseBodianFindsPlaylists(resp);
+                    out.put("playlists", list);
+                    out.put("more", false);
+                }
             }
         } else if ("qishui".equals(p)) {
-            String cookie = activeQishuiCookie();
             if (isRank) {
-                JSONObject resp = qishuiGet("/luna/pc/discover", Collections.emptyMap(), cookie);
+                JSONObject resp = null;
+                try { resp = qishuiPcPost("/luna/pc/discover", new JSONObject(), ""); } catch (Exception ignored) {}
                 out.put("playlists", parseQishuiCharts(resp));
             } else {
-                JSONObject resp = qishuiGet("/luna/discover/mix", Collections.emptyMap(), cookie);
-                out.put("playlists", parseQishuiPlaylists(resp));
+                return fetchQishuiDiscoveryPlaylists(exposureIds);
             }
         }
         return out;
+    }
+
+    private static int kugouSortId(String category) {
+        if ("最热".equals(category)) return 6;
+        if ("最新".equals(category)) return 7;
+        if ("热藏".equals(category)) return 3;
+        if ("飙升".equals(category)) return 8;
+        return 5;
+    }
+
+    private static int bodianCategoryId(String category) {
+        if ("流行".equals(category)) return 88;
+        if ("网红".equals(category)) return 77;
+        if ("动漫".equals(category)) return 84;
+        if ("古风".equals(category)) return 79;
+        if ("金曲".equals(category)) return 86;
+        if ("民谣".equals(category)) return 90;
+        if ("摇滚".equals(category)) return 89;
+        if ("电音".equals(category)) return 122;
+        if ("嘻哈".equals(category)) return 91;
+        if ("老歌".equals(category)) return 85;
+        return 0;
+    }
+
+    private static final String KG_UPSTREAM_SALT = "OIlwieks28dk2k092lksi2UIkp";
+
+    private JSONObject kugouUpstreamRequest(String path, Map<String, String> extraParams, JSONObject body, JSONObject creds) throws Exception {
+        TreeMap<String, String> sorted = new TreeMap<>();
+        boolean chart = "/openapi/kmr/v2/rank/audio".equals(path);
+        String dfid = creds != null ? creds.optString("dfid", "-") : "-";
+        String mid = creds != null ? creds.optString("KUGOU_API_MID", kgMid) : kgMid;
+        sorted.put("dfid", dfid);
+        sorted.put("mid", mid);
+        sorted.put("uuid", "-");
+        sorted.put("appid", KG_UPSTREAM_APPID);
+        sorted.put("clientver", KG_UPSTREAM_VER);
+        sorted.put("clienttime", String.valueOf(System.currentTimeMillis() / 1000L));
+        if (creds != null && !creds.optString("token").isEmpty() && !creds.optString("userid").isEmpty()) {
+            sorted.put("token", creds.optString("token"));
+            sorted.put("userid", creds.optString("userid"));
+        }
+        if (extraParams != null) sorted.putAll(extraParams);
+        String bodyStr = body != null ? body.toString() : "";
+        StringBuilder sb = new StringBuilder(KG_UPSTREAM_SALT);
+        for (Map.Entry<String, String> e : sorted.entrySet()) sb.append(e.getKey()).append('=').append(e.getValue());
+        sb.append(bodyStr).append(KG_UPSTREAM_SALT);
+        sorted.put("signature", md5Hex(sb.toString()));
+
+        StringBuilder url = new StringBuilder(KG_GATEWAY).append(path).append('?');
+        boolean first = true;
+        for (Map.Entry<String, String> e : sorted.entrySet()) {
+            if (!first) url.append('&');
+            first = false;
+            url.append(urlEncode(e.getKey())).append('=').append(urlEncode(e.getValue()));
+        }
+        Map<String, String> headers = new LinkedHashMap<>();
+        headers.put("User-Agent", KG_UA);
+        headers.put("Content-Type", "application/json");
+        headers.put("kg-rc", "1");
+        headers.put("kg-thash", "5d816a0");
+        headers.put("kg-rec", "1");
+        headers.put("kg-rf", "B9EDA08A64250DEFFBCADDEE00F8F25F");
+        headers.put("dfid", dfid);
+        headers.put("mid", mid);
+        if (chart) headers.put("kg-tid", "369");
+        if ("/v3/get_list_info".equals(path)) headers.put("x-router", "pubsongs.kugou.com");
+        if (creds != null && !creds.optString("token").isEmpty()) {
+            headers.put("Cookie", "userid=" + creds.optString("userid") + "; token=" + creds.optString("token")
+                + "; KUGOU_API_MID=" + mid + "; dfid=" + dfid);
+        }
+        return new JSONObject(body == null ? httpGet(url.toString(), headers) : httpPost(url.toString(), bodyStr, headers));
+    }
+
+    private JSONArray fetchKugouCardSongs(int cardId, JSONObject creds) throws Exception {
+        long clientTime = System.currentTimeMillis();
+        String fakem = "60f7ebf1f812edbac3c63a7310001701760f";
+        String key = md5Hex(KG_UPSTREAM_APPID + KG_UPSTREAM_SALT + KG_UPSTREAM_VER + clientTime);
+        long uid = 0L;
+        if (creds != null) { try { uid = Long.parseLong(creds.optString("userid", "0")); } catch (Exception ignored) {} }
+        Map<String, String> pr = new LinkedHashMap<>();
+        pr.put("card_id", String.valueOf(cardId));
+        pr.put("fakem", fakem);
+        pr.put("area_code", "1");
+        pr.put("platform", "ios");
+        JSONObject data = new JSONObject();
+        data.put("appid", Integer.parseInt(KG_UPSTREAM_APPID));
+        data.put("clientver", Integer.parseInt(KG_UPSTREAM_VER));
+        data.put("platform", "android");
+        data.put("clienttime", clientTime);
+        data.put("userid", uid);
+        data.put("key", key);
+        data.put("fakem", fakem);
+        data.put("area_code", 1);
+        data.put("mid", creds != null ? creds.optString("KUGOU_API_MID", kgMid) : kgMid);
+        data.put("uuid", "-");
+        data.put("client_playlist", new JSONArray());
+        data.put("u_info", "a0c35cd40af564444b5584c2754dedec");
+        JSONObject resp = kugouUpstreamRequest("/singlecardrec.service/v1/single_card_recommend", pr, data, creds);
+        return parseKugouTracks(resp);
+    }
+
+    private JSONArray fetchKugouNewSongs(JSONObject creds) throws Exception {
+        long uid = 0L;
+        if (creds != null) { try { uid = Long.parseLong(creds.optString("userid", "0")); } catch (Exception ignored) {} }
+        JSONObject data = new JSONObject();
+        data.put("rank_id", 21608);
+        data.put("userid", uid);
+        data.put("page", 1);
+        data.put("pagesize", 24);
+        data.put("tags", new JSONArray());
+        JSONObject resp = kugouUpstreamRequest("/musicadservice/container/v1/newsong_publish", Collections.emptyMap(), data, creds);
+        return parseKugouTracks(resp);
+    }
+
+    private JSONArray fetchKugouNewAlbums() {
+        JSONArray out = new JSONArray();
+        try {
+            Map<String, String> hdrs = Collections.singletonMap("User-Agent", BROWSER_UA);
+            JSONObject root = new JSONObject(httpGet("http://mcdnbj.kugou.com/api/v3/album/new?version=9108&plat=0&pagesize=20&page=1", hdrs));
+            JSONObject data = root.optJSONObject("data");
+            JSONArray info = data != null ? data.optJSONArray("info") : null;
+            if (info != null) {
+                for (int i = 0; i < info.length(); i++) {
+                    JSONObject row = info.optJSONObject(i);
+                    if (row == null) continue;
+                    String id = row.optString("albumid", "");
+                    String name = row.optString("albumname", "");
+                    if (id.isEmpty() || name.isEmpty()) continue;
+                    JSONObject al = new JSONObject();
+                    al.put("id", id);
+                    al.put("platform", "kugou");
+                    al.put("name", name);
+                    al.put("picUrl", row.optString("imgurl", "").replace("{size}", "720"));
+                    al.put("artistName", row.optString("singername", ""));
+                    out.put(al);
+                }
+            }
+        } catch (Exception ignored) {}
+        return out;
+    }
+
+    private JSONArray fetchKugouTopArtists() {
+        JSONArray out = new JSONArray();
+        try {
+            Map<String, String> hdrs = Collections.singletonMap("User-Agent", BROWSER_UA);
+            JSONObject root = new JSONObject(httpGet("http://m.kugou.com/singer/list/88?json=true", hdrs));
+            JSONObject singers = root.optJSONObject("singers");
+            JSONObject list = singers != null ? singers.optJSONObject("list") : null;
+            JSONArray info = list != null ? list.optJSONArray("info") : null;
+            if (info != null) {
+                for (int i = 0; i < Math.min(info.length(), 18); i++) {
+                    JSONObject row = info.optJSONObject(i);
+                    if (row == null) continue;
+                    String id = row.optString("singerid", "");
+                    String name = row.optString("singername", "");
+                    if (id.isEmpty() || name.isEmpty()) continue;
+                    JSONObject ar = new JSONObject();
+                    ar.put("id", id);
+                    ar.put("platform", "kugou");
+                    ar.put("name", name);
+                    ar.put("picUrl", row.optString("imgurl", "").replace("{size}", "720"));
+                    out.put(ar);
+                }
+            }
+        } catch (Exception ignored) {}
+        return out;
+    }
+
+    private JSONArray fetchKugouSortedPlaylists(int sortId) throws Exception {
+        String html = httpGet("https://www.kugou.com/yy/special/index/1-" + sortId + "-0.html",
+            Collections.singletonMap("User-Agent", BROWSER_UA));
+        java.util.regex.Pattern pat = java.util.regex.Pattern.compile(
+            "<li class=\"s_(\\d+)\"[\\s\\S]*?<a[^>]+title=\"([^\"]+)\" href=\"https://www\\.kugou\\.com/songlist/(gcid_[^/]+)/\"[\\s\\S]*?_src=\"([^\"]+)\"");
+        java.util.regex.Matcher m = pat.matcher(html);
+        JSONArray out = new JSONArray();
+        Set<String> seen = new HashSet<>();
+        while (m.find()) {
+            String specialId = m.group(1);
+            String gcid = m.group(3);
+            String title = m.group(2).replace("&amp;", "&").replace("&quot;", "\"").trim();
+            String cover = upgradeCoverUrl(m.group(4));
+            if (gcid == null || gcid.isEmpty() || title.isEmpty() || !seen.add(gcid)) continue;
+            JSONObject p = new JSONObject();
+            p.put("id", gcid);
+            if (specialId != null && !specialId.isEmpty()) p.put("specialId", specialId);
+            p.put("platform", "kugou");
+            p.put("name", title);
+            p.put("coverUrl", cover);
+            p.put("trackCount", 0);
+            out.put(p);
+        }
+        return out;
+    }
+
+    private void populateBodianHomeModules(JSONObject out) throws Exception {
+        JSONObject idx = bodianCall("/api/service/home/index", Collections.emptyMap(), null, "GET", false, false);
+        JSONObject idxData = idx.optJSONObject("data");
+        JSONArray mods = idxData != null ? idxData.optJSONArray("moduleList") : null;
+        if (mods == null) return;
+        for (int i = 0; i < mods.length(); i++) {
+            JSONObject mod = mods.optJSONObject(i);
+            if (mod == null) continue;
+            int id = mod.optInt("id", 0);
+            int type = mod.optInt("type", 0);
+            if (id <= 0 || (type != 3 && type != 4 && type != 5 && type != 10 && type != 11)) continue;
+            // 先把「这个槽位是否已经有结果」判掉，避免为已填满的槽位白跑一次模块请求。
+            String slot = type == 3 ? "encounterSongs"
+                    : type == 10 ? "similarSongs"
+                    : type == 5 ? "treasurePlaylists"
+                    : type == 4 ? "personalPlaylists" : "themePlaylists";
+            if (out.has(slot)) continue;
+            try {
+                JSONObject mResp = bodianCall("/api/service/home/module", Collections.singletonMap("moduleId", String.valueOf(id)), null, "GET", false, false);
+                JSONObject mData = mResp.optJSONObject("data");
+                if (mData == null) continue;
+                if (type == 3 && !out.has("encounterSongs")) {
+                    out.put("encounterSongs", parseBodianTracks(mResp));
+                } else if (type == 10 && !out.has("similarSongs")) {
+                    out.put("similarSongs", parseBodianTracks(mResp));
+                } else if (type == 5 && !out.has("treasurePlaylists")) {
+                    out.put("treasurePlaylists", parseBodianPlaylists(mResp));
+                } else if ((type == 4 && !out.has("personalPlaylists")) || (type == 11 && !out.has("themePlaylists"))) {
+                    JSONArray groups = mData.optJSONArray("songList");
+                    JSONArray aiOut = new JSONArray();
+                    if (groups != null) {
+                        for (int g = 0; g < groups.length(); g++) {
+                            JSONObject grp = groups.optJSONObject(g);
+                            if (grp == null) continue;
+                            String pass = grp.optString("passRecName", "");
+                            String title = firstNonEmpty(grp.optString("title"), pass);
+                            JSONArray songs = grp.optJSONArray("songs");
+                            if (title.isEmpty() || songs == null || songs.length() == 0) continue;
+                            String cover = firstBodianTrackCover(parseBodianTracks(new JSONObject().put("list", songs)));
+                            JSONObject p = new JSONObject();
+                            p.put("id", "ai:" + g + ":" + pass);
+                            p.put("platform", "bodian");
+                            p.put("name", title);
+                            p.put("coverUrl", cover);
+                            p.put("trackCount", 30);
+                            aiOut.put(p);
+                        }
+                    }
+                    out.put(type == 4 ? "personalPlaylists" : "themePlaylists", aiOut);
+                }
+            } catch (Exception ignored) {}
+        }
+    }
+
+    JSONArray fetchQishuiScenes() {
+        JSONArray out = new JSONArray();
+        Set<String> seen = new HashSet<>();
+        String[][] defaults = new String[][]{
+            {"默认推荐", "default"},
+            {"熟悉模式", "familiar"},
+            {"新鲜模式", "fresh"}
+        };
+        for (String[] d : defaults) {
+            seen.add(d[1]);
+            try {
+                JSONObject s = new JSONObject();
+                s.put("title", d[0]);
+                s.put("mode", d[1]);
+                s.put("sceneId", -1);
+                out.put(s);
+            } catch (Exception ignored) {}
+        }
+        try {
+            String cookie = activeQishuiCookie();
+            if (cookie != null && !cookie.isEmpty()) {
+                JSONObject body = qishuiPcPost("/luna/pc/feed/mode", new JSONObject(), cookie);
+                JSONArray blocks = body.optJSONArray("feed_mode_block");
+                if (blocks != null) {
+                    for (int i = 0; i < blocks.length(); i++) {
+                        JSONObject block = blocks.optJSONObject(i);
+                        JSONArray modes = block != null ? block.optJSONArray("feed_mode") : null;
+                        if (modes == null) continue;
+                        for (int j = 0; j < modes.length(); j++) {
+                            JSONObject entry = modes.optJSONObject(j);
+                            if (entry == null) continue;
+                            JSONObject entity = entry.optJSONObject("entity");
+                            JSONObject scene = entity != null ? entity.optJSONObject("feed_scene_mode") : null;
+                            String mode = scene != null ? scene.optString("sub_queue_type", "") : "";
+                            String title = entry.optString("text", "");
+                            int sid = scene != null ? scene.optInt("scene_mode_id", -1) : -1;
+                            if (!mode.isEmpty() && !title.isEmpty() && sid >= 0 && seen.add(mode)) {
+                                JSONObject s = new JSONObject();
+                                s.put("title", title);
+                                s.put("mode", mode);
+                                s.put("sceneId", sid);
+                                out.put(s);
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (Exception ignored) {}
+        return out;
+    }
+
+    JSONArray fetchQishuiSceneFeed(String mode, int sceneId) throws Exception {
+        String cookie = activeQishuiCookie();
+        try {
+            JSONObject payload = new JSONObject();
+            payload.put("count", 20);
+            payload.put("sub_queue_type", (mode == null || mode.isEmpty()) ? "default" : mode);
+            if (sceneId >= 0) payload.put("scene_mode_id", sceneId);
+            JSONObject resp = qishuiPcPost("/luna/pc/feed", payload, cookie);
+            JSONArray tracks = parseQishuiTracks(resp);
+            if (tracks.length() > 0) return tracks;
+        } catch (Exception ignored) {}
+        JSONArray fm = fetchFM();
+        if (fm.length() > 0) return fm;
+        try {
+            JSONObject chart = qishuiGet("/luna/pc/charts/7036274230471712007", qishuiChartQuery(), "");
+            return parseQishuiTracks(chart);
+        } catch (Exception ignored) {}
+        return new JSONArray();
+    }
+
+    JSONArray fetchQishuiRadios() {
+        JSONArray out = new JSONArray();
+        Set<String> seen = new HashSet<>();
+        try {
+            JSONObject payload = new JSONObject();
+            payload.put("block_type", "discover_playlist_mix");
+            payload.put("sub_channel_id", -2);
+            payload.put("exposure_radio_list", new JSONArray());
+            JSONObject body = qishuiPcPost("/luna/pc/discover/mix", payload, "");
+            JSONArray blocks = body.optJSONArray("inner_block");
+            if (blocks != null) {
+                for (int i = 0; i < blocks.length(); i++) {
+                    JSONObject block = blocks.optJSONObject(i);
+                    JSONArray resources = block != null ? block.optJSONArray("resources") : null;
+                    if (resources == null) continue;
+                    for (int j = 0; j < resources.length(); j++) {
+                        JSONObject res = resources.optJSONObject(j);
+                        JSONObject ent = res != null ? res.optJSONObject("entity") : null;
+                        JSONObject radio = ent != null ? ent.optJSONObject("radio") : null;
+                        if (radio == null) radio = ent != null ? ent.optJSONObject("playlist") : null;
+                        if (radio == null) continue;
+                        String id = firstNonEmpty(radio.optString("radio_id"), radio.optString("id"));
+                        String name = firstNonEmpty(radio.optString("radio_name"), radio.optString("public_title"), radio.optString("title"), radio.optString("name"));
+                        if (id.isEmpty() || name.isEmpty() || !seen.add(id)) continue;
+                        JSONObject p = new JSONObject();
+                        p.put("id", id);
+                        p.put("platform", "qishui");
+                        p.put("name", name);
+                        p.put("coverUrl", qishuiCoverUrl(radio));
+                        p.put("subtitle", firstNonEmpty(radio.optString("sub_title"), radio.optString("desc")));
+                        p.put("trackCount", radio.optInt("count_tracks", 0));
+                        p.put("isRadio", true);
+                        out.put(p);
+                    }
+                }
+            }
+        } catch (Exception ignored) {}
+        return out;
+    }
+
+    /**
+     * 汽水「精选电台」取歌：电台不是普通歌单，先按 radio_id 请求电台详情；
+     * 拿不到曲目再退回歌单详情（部分电台在接口里以 playlist 形态出现）。
+     */
+    JSONObject fetchQishuiRadioTracks(String id) throws Exception {
+        JSONObject out = new JSONObject();
+        JSONArray tracks = new JSONArray();
+        String cookie = activeQishuiCookie();
+        if (id == null || id.isEmpty()) throw new IOException("电台标识为空");
+        try {
+            Map<String, String> pr = new LinkedHashMap<>();
+            pr.put("aid", "386088");
+            pr.put("radio_id", id);
+            pr.put("cursor", "");
+            pr.put("count", "50");
+            pr.put("app_name", "luna_pc");
+            pr.put("device_platform", "windows");
+            pr.put("version_code", "30030000");
+            JSONObject resp = qishuiGet("/luna/pc/radio/detail", pr, cookie);
+            JSONObject data = resp.optJSONObject("data");
+            if (data != null) {
+                JSONObject radio = data.optJSONObject("radio");
+                if (radio == null) radio = data.optJSONObject("playlist");
+                if (radio != null) {
+                    String name = firstNonEmpty(radio.optString("radio_name"), radio.optString("title"), radio.optString("name"));
+                    if (!name.isEmpty()) out.put("name", name);
+                    String cover = qishuiCoverUrl(radio);
+                    if (!cover.isEmpty()) out.put("coverUrl", cover);
+                }
+                tracks = parseQishuiTracks(data);
+            }
+        } catch (Exception ignored) {}
+
+        if (tracks.length() == 0) {
+            // 退回与「歌单/榜单」同一条取歌链路（电台在接口里常以 playlist 形态出现）。
+            try {
+                JSONObject fallback = fetchPlaylistDetail(id, true, "", "", 0);
+                JSONArray fbTracks = fallback.optJSONArray("tracks");
+                if (fbTracks != null) tracks = fbTracks;
+                for (String k : new String[]{"name", "coverUrl", "description"}) {
+                    String v = fallback.optString(k, "");
+                    if (!v.isEmpty() && !out.has(k)) out.put(k, v);
+                }
+            } catch (Exception ignored) {}
+        }
+        out.put("id", id);
+        out.put("platform", "qishui");
+        out.put("tracks", tracks);
+        if (tracks.length() == 0) throw new IOException("该电台暂无可用歌曲");
+        return out;
+    }
+
+    JSONObject fetchQishuiDiscoveryPlaylists(JSONArray exposureIds) throws Exception {
+        JSONArray exposure = new JSONArray();
+        if (exposureIds != null) {
+            for (int i = 0; i < exposureIds.length(); i++) {
+                String id = exposureIds.optString(i);
+                if (id.matches("[0-9]{1,20}")) exposure.put(new java.math.BigInteger(id));
+            }
+        }
+        JSONObject payload = new JSONObject();
+        payload.put("block_type", "discover_playlist_mix");
+        payload.put("sub_channel_id", 0);
+        payload.put("exposure_radio_list", exposure);
+        JSONObject body = qishuiPcPost("/luna/pc/discover/mix", payload, "");
+        JSONArray blocks = body.optJSONArray("inner_block");
+        if (blocks == null) throw new IOException("汽水探索数据格式异常");
+        JSONArray items = new JSONArray(), nextExposure = new JSONArray();
+        Set<String> seen = new HashSet<>();
+        for (int i = 0; i < blocks.length(); i++) {
+            JSONObject block = blocks.optJSONObject(i);
+            if (block == null) continue;
+            String blockId = block.optString("inner_block_id", "");
+            if (blockId.matches("[0-9]{1,20}")) nextExposure.put(blockId);
+            JSONArray resources = block.optJSONArray("resources");
+            for (int j = -1; j < (resources == null ? 0 : resources.length()); j++) {
+                JSONObject resource = j < 0 ? block : resources.optJSONObject(j);
+                JSONObject entity = resource == null ? null : resource.optJSONObject("entity");
+                JSONObject playlist = entity == null ? null : entity.optJSONObject("playlist");
+                if (playlist == null) continue;
+                String id = playlist.optString("id", "");
+                String name = firstNonEmpty(playlist.optString("public_title"), playlist.optString("title"), playlist.optString("name"));
+                if (id.isEmpty() || name.isEmpty() || !seen.add(id)) continue;
+                items.put(new JSONObject().put("id", id).put("platform", "qishui").put("name", name)
+                    .put("coverUrl", qishuiCoverUrl(playlist)).put("trackCount", playlist.optInt("count_tracks", playlist.optInt("track_count", 0))));
+            }
+        }
+        return new JSONObject().put("playlists", items).put("exposureIds", nextExposure).put("more", body.optBoolean("has_more"));
     }
 
     JSONArray fetchDaily() throws Exception {
@@ -1126,11 +1636,20 @@ final class ExtraPlatformAuth {
         if ("kugou".equals(p)) {
             JSONObject rec = activeRecord();
             JSONObject creds = rec != null ? rec.optJSONObject("credentials") : null;
-            Map<String, String> pr = new LinkedHashMap<>();
-            pr.put("page", "1");
-            pr.put("pagesize", "30");
-            JSONObject resp = kugouRequest(KG_GATEWAY, "/everydayrec.service/everyday_song_recommend", pr, false, creds);
-            return parseKugouTracks(resp);
+            try {
+                Map<String, String> pr = new LinkedHashMap<>();
+                pr.put("page", "1");
+                pr.put("pagesize", "30");
+                JSONObject resp = kugouRequest(KG_GATEWAY, "/everydayrec.service/everyday_song_recommend", pr, false, creds);
+                JSONArray tracks = parseKugouTracks(resp);
+                if (tracks.length() > 0) return tracks;
+            } catch (Exception ignored) {}
+            try {
+                JSONArray card1 = fetchKugouCardSongs(1, creds);
+                if (card1.length() > 0) return card1;
+            } catch (Exception ignored) {}
+            try { return fetchKugouCardSongs(3, creds); } catch (Exception ignored) {}
+            return new JSONArray();
         }
         if ("bodian".equals(p)) {
             try {
@@ -1152,11 +1671,20 @@ final class ExtraPlatformAuth {
         if ("kugou".equals(p)) {
             JSONObject rec = activeRecord();
             JSONObject creds = rec != null ? rec.optJSONObject("credentials") : null;
-            Map<String, String> pr = new LinkedHashMap<>();
-            pr.put("page", "1");
-            pr.put("pagesize", "20");
-            JSONObject resp = kugouRequest(KG_GATEWAY, "/everydayrec.service/everyday_song_recommend", pr, false, creds);
-            return parseKugouTracks(resp);
+            try {
+                Map<String, String> pr = new LinkedHashMap<>();
+                pr.put("page", "1");
+                pr.put("pagesize", "20");
+                JSONObject resp = kugouRequest(KG_GATEWAY, "/everydayrec.service/everyday_song_recommend", pr, false, creds);
+                JSONArray tracks = parseKugouTracks(resp);
+                if (tracks.length() > 0) return tracks;
+            } catch (Exception ignored) {}
+            try {
+                JSONArray card4 = fetchKugouCardSongs(4, creds);
+                if (card4.length() > 0) return card4;
+            } catch (Exception ignored) {}
+            try { return fetchKugouCardSongs(3, creds); } catch (Exception ignored) {}
+            return new JSONArray();
         }
         if ("bodian".equals(p)) {
             try {
@@ -1169,8 +1697,15 @@ final class ExtraPlatformAuth {
         }
         if ("qishui".equals(p)) {
             try {
-                JSONObject resp = qishuiGet("/luna/pc/feed", Collections.singletonMap("count", "20"), activeQishuiCookie());
-                return parseQishuiTracks(resp);
+                Map<String, String> pr = new LinkedHashMap<>(qishuiChartQuery());
+                pr.put("count", "20");
+                JSONObject resp = qishuiGet("/luna/pc/feed", pr, activeQishuiCookie());
+                JSONArray tracks = parseQishuiTracks(resp);
+                if (tracks.length() > 0) return tracks;
+            } catch (Exception ignored) {}
+            try {
+                JSONObject chart = qishuiGet("/luna/pc/charts/7036274230471712007", qishuiChartQuery(), "");
+                return parseQishuiTracks(chart);
             } catch (Exception ignored) {}
         }
         return new JSONArray();
@@ -1294,7 +1829,7 @@ final class ExtraPlatformAuth {
                 t.put("name", title);
                 t.put("artists", artist.isEmpty() ? "云盘音乐" : artist);
                 t.put("album", firstNonEmpty(row.optString("album_name"), "酷狗云盘"));
-                t.put("coverUrl", firstNonEmpty(row.optString("pic"), row.optString("sizable_cover")).replace("{size}", "300"));
+                t.put("coverUrl", firstNonEmpty(row.optString("pic"), row.optString("sizable_cover")).replace("{size}", "720"));
                 long dur = row.optLong("timelength", row.optLong("duration", 0));
                 t.put("duration", dur > 1000 ? dur : dur * 1000L);
                 t.put("kugouHash", hash);
@@ -1365,7 +1900,7 @@ final class ExtraPlatformAuth {
             t.put("name", title);
             t.put("artists", firstNonEmpty(row.optString("SingerName"), row.optString("singername"), row.optString("author_name"), "未知歌手"));
             t.put("album", firstNonEmpty(row.optString("AlbumName"), row.optString("album_name"), ""));
-            t.put("coverUrl", firstNonEmpty(row.optString("Image"), row.optString("pic"), row.optString("sizable_cover")).replace("{size}", "300"));
+            t.put("coverUrl", firstNonEmpty(row.optString("Image"), row.optString("pic"), row.optString("sizable_cover")).replace("{size}", "720"));
             long dur = row.optLong("Duration", row.optLong("timelength", 0));
             t.put("duration", dur > 1000 ? dur : dur * 1000L);
             t.put("kugouHash", hash);
@@ -1434,7 +1969,7 @@ final class ExtraPlatformAuth {
             JSONArray collected = new JSONArray();
             java.util.Set<String> ownIds = new java.util.HashSet<>();
             try {
-                JSONObject fondResp = bodianCall("/api/service/playlist/fond", userPr, null, "GET", true, false);
+                JSONObject fondResp = bodianCall("/api/service/playlist/fond", userPr, null, "GET", false, false);
                 JSONObject fondData = fondResp.optJSONObject("data");
                 if (fondData != null) {
                     String fid = firstNonEmpty(fondData.optString("id"), fondData.optString("playlistId"));
@@ -1443,17 +1978,23 @@ final class ExtraPlatformAuth {
                         likedPl.put("id", fid);
                         likedPl.put("platform", "bodian");
                         likedPl.put("name", "我喜欢的音乐");
-                        likedPl.put("coverUrl", firstNonEmpty(fondData.optString("pic"), fondData.optString("img")));
+                        likedPl.put("coverUrl", upgradeCoverUrl(firstNonEmpty(fondData.optString("pic"), fondData.optString("img"))));
                         likedPl.put("trackCount", fondData.optInt("musicNum", fondData.optInt("total", 0)));
                         likedPl.put("owned", true);
+                        likedPl.put("sourceType", 5);
                         out.put("likedPlaylist", likedPl);
                         ownIds.add(fid);
                     }
                 }
             } catch (Exception ignored) {}
             try {
-                JSONObject ownResp = bodianCall("/api/service/playlist/userCreate", userPr, null, "GET", true, false);
-                JSONArray lists = parseBodianPlaylists(ownResp);
+                JSONObject ownResp = bodianCall("/api/service/playlist/userCreate", userPr, null, "GET", false, false);
+                JSONObject ownData = ownResp.optJSONObject("data");
+                if (ownData == null || ownData.optJSONArray("playLists") == null) {
+                    throw new IOException("波点自建歌单数据格式异常");
+                }
+                JSONArray lists = parseBodianPlaylists(ownData);
+                out.put("createdLoaded", true);
                 for (int i = 0; i < lists.length(); i++) {
                     JSONObject pl = lists.optJSONObject(i);
                     if (pl == null) continue;
@@ -1465,6 +2006,7 @@ final class ExtraPlatformAuth {
                         ownIds.add(pid);
                     } else {
                         pl.put("owned", true);
+                        pl.put("sourceType", 5);
                         created.put(pl);
                         ownIds.add(pid);
                     }
@@ -1488,9 +2030,10 @@ final class ExtraPlatformAuth {
                         pl.put("id", pid);
                         pl.put("platform", "bodian");
                         pl.put("name", name);
-                        pl.put("coverUrl", firstNonEmpty(row.optString("pic"), row.optString("img"), row.optString("cover")));
-                        pl.put("trackCount", row.optInt("musicNum", row.optInt("total", 0)));
+                        pl.put("coverUrl", upgradeCoverUrl(firstNonEmpty(row.optString("pic700"), row.optString("pic500"), row.optString("pic300"), row.optString("pic"), row.optString("img"), row.optString("cover"))));
+                        pl.put("trackCount", row.optInt("musicNum", row.optInt("musicCount", row.optInt("total", 0))));
                         pl.put("owned", false);
+                        pl.put("sourceType", row.optInt("sourceType", 4));
                         collected.put(pl);
                         ownIds.add(pid);
                     }
@@ -1499,24 +2042,48 @@ final class ExtraPlatformAuth {
             out.put("created", created);
             out.put("collected", collected);
         } else if ("qishui".equals(p)) {
-            String cookie = activeQishuiCookie();
+            String cookie = creds == null ? "" : creds.optString("cookie");
             JSONArray created = new JSONArray();
             JSONArray collected = new JSONArray();
             java.util.Set<String> seenIds = new java.util.HashSet<>();
             try {
-                JSONObject resp = qishuiGet("/luna/pc/me/playlist", Collections.emptyMap(), cookie);
-                JSONArray lists = parseQishuiPlaylists(resp);
-                for (int i = 0; i < lists.length(); i++) {
-                    JSONObject pl = lists.optJSONObject(i);
-                    if (pl == null) continue;
-                    String pid = pl.optString("id");
-                    if (!seenIds.add(pid)) continue;
-                    if (("我喜欢的音乐".equals(pl.optString("name")) || pl.optBoolean("isLiked", false)) && out.isNull("likedPlaylist")) {
-                        pl.put("name", "我喜欢的音乐");
-                        out.put("likedPlaylist", pl);
-                    } else {
+                String cursor = "";
+                Set<String> cursors = new HashSet<>();
+                for (;;) {
+                    Map<String, String> qpr = new LinkedHashMap<>();
+                    qpr.put("aid", "386088");
+                    qpr.put("iid", "27960026095955");
+                    qpr.put("version_code", "30020100");
+                    qpr.put("cursor", cursor);
+                    qpr.put("count", "50");
+                    JSONObject resp = qishuiAccountGet("/luna/pc/me/playlist", qpr, cookie);
+                    JSONObject data = resp.optJSONObject("data");
+                    JSONObject pageBody = resp.has("playlists") || resp.has("has_more") || data == null ? resp : data;
+                    if (activeRecord() != rec || pageBody.optJSONArray("playlists") == null) {
+                        throw new IOException("汽水音乐自建歌单响应不完整");
+                    }
+                    JSONArray lists = parseQishuiPlaylists(pageBody);
+                    for (int i = 0; i < lists.length(); i++) {
+                        JSONObject pl = lists.optJSONObject(i);
+                        if (pl == null) continue;
+                        String pid = pl.optString("id");
+                        if (!seenIds.add(pid)) continue;
                         pl.put("owned", true);
-                        created.put(pl);
+                        if (("我喜欢的音乐".equals(pl.optString("name")) || pl.optBoolean("isLiked", false)) && out.isNull("likedPlaylist")) {
+                            pl.put("name", "我喜欢的音乐");
+                            out.put("likedPlaylist", pl);
+                        } else {
+                            created.put(pl);
+                        }
+                    }
+                    boolean hasMore = pageBody.optBoolean("has_more", pageBody.optInt("has_more", 0) == 1);
+                    if (!hasMore) {
+                        out.put("createdLoaded", true);
+                        break;
+                    }
+                    cursor = pageBody.optString("next_cursor", "");
+                    if (cursor.isEmpty() || !cursors.add(cursor) || cursors.size() >= 200) {
+                        throw new IOException("汽水音乐自建歌单游标异常");
                     }
                 }
             } catch (Exception ignored) {}
@@ -1539,17 +2106,11 @@ final class ExtraPlatformAuth {
                         String pid = item.optString("id", "");
                         String name = item.optString("title", item.optString("name", ""));
                         if (pid.isEmpty() || name.isEmpty() || !seenIds.add(pid)) continue;
-                        String cover = "";
-                        JSONObject urlCover = item.optJSONObject("url_cover");
-                        if (urlCover != null) {
-                            JSONArray urls = urlCover.optJSONArray("urls");
-                            if (urls != null && urls.length() > 0) cover = urls.optString(0, "");
-                        }
                         JSONObject pl = new JSONObject();
                         pl.put("id", pid);
                         pl.put("platform", "qishui");
                         pl.put("name", name);
-                        pl.put("coverUrl", cover);
+                        pl.put("coverUrl", qishuiCoverUrl(item));
                         pl.put("trackCount", item.optInt("count_tracks", item.optInt("track_count", 0)));
                         pl.put("owned", false);
                         collected.put(pl);
@@ -1558,6 +2119,10 @@ final class ExtraPlatformAuth {
             } catch (Exception ignored) {}
             out.put("created", created);
             out.put("collected", collected);
+            try {
+                JSONObject profile = refreshQishuiProfile(rec, cookie);
+                if (profile != null) out.put("profile", profile);
+            } catch (Exception ignored) {}
         }
         applyLocalCoversToLibrary(p, out);
         return out;
@@ -1638,60 +2203,232 @@ final class ExtraPlatformAuth {
         if (query == null || query.trim().isEmpty()) return out;
 
         if ("kugou".equals(p)) {
+            String kw = query.trim();
+            int ps = Math.max(10, limit);
             Map<String, String> pr = new LinkedHashMap<>();
-            pr.put("keyword", query.trim());
+            pr.put("keyword", kw);
             pr.put("page", "1");
-            pr.put("pagesize", String.valueOf(Math.max(10, limit)));
+            pr.put("pagesize", String.valueOf(ps));
             JSONObject rec = activeRecord();
             JSONObject creds = rec != null ? rec.optJSONObject("credentials") : null;
             if (type == 1) {
-                JSONObject resp = kugouRequest("https://complexsearch.kugou.com", "/v2/search/song", pr, true, creds);
-                out.put("songs", parseKugouTracks(resp));
+                JSONArray songs = new JSONArray();
+                try {
+                    JSONObject resp = kugouRequest("https://complexsearch.kugou.com", "/v2/search/song", pr, true, creds);
+                    songs = parseKugouTracks(resp);
+                } catch (Exception ignored) {}
+                if (songs.length() == 0) {
+                    try {
+                        String u = "https://songsearch.kugou.com/song_search_v2?keyword=" + urlEncode(kw) + "&page=1&pagesize=" + ps + "&platform=WebFilter";
+                        songs = parseKugouTracks(new JSONObject(httpGet(u, Collections.singletonMap("User-Agent", BROWSER_UA))));
+                    } catch (Exception ignored) {}
+                }
+                out.put("songs", songs);
             } else if (type == 1000) {
-                JSONObject resp = kugouRequest("https://complexsearch.kugou.com", "/v1/search/special", pr, true, creds);
-                out.put("playlists", parseKugouPlaylists(resp));
+                JSONArray pls = new JSONArray();
+                try {
+                    JSONObject resp = kugouRequest("https://complexsearch.kugou.com", "/v1/search/special", pr, true, creds);
+                    pls = parseKugouPlaylists(resp);
+                } catch (Exception ignored) {}
+                if (pls.length() == 0) {
+                    try {
+                        String u = "https://specialsearch.kugou.com/special_search?keyword=" + urlEncode(kw) + "&page=1&pagesize=" + ps + "&platform=WebFilter";
+                        pls = parseKugouPlaylists(new JSONObject(httpGet(u, Collections.singletonMap("User-Agent", BROWSER_UA))));
+                    } catch (Exception ignored) {}
+                }
+                out.put("playlists", pls);
             } else if (type == 10) {
-                JSONObject resp = kugouRequest("https://complexsearch.kugou.com", "/v1/search/album", pr, true, creds);
-                out.put("albums", parseKugouAlbums(resp));
+                try {
+                    JSONObject resp = kugouRequest("https://complexsearch.kugou.com", "/v1/search/album", pr, true, creds);
+                    out.put("albums", parseKugouAlbums(resp));
+                } catch (Exception ignored) {}
             } else if (type == 100) {
-                JSONObject resp = kugouRequest("https://complexsearch.kugou.com", "/v1/search/author", pr, true, creds);
-                out.put("artists", parseKugouArtists(resp));
+                try {
+                    JSONObject resp = kugouRequest("https://complexsearch.kugou.com", "/v1/search/author", pr, true, creds);
+                    out.put("artists", parseKugouArtists(resp));
+                } catch (Exception ignored) {}
             }
         } else if ("bodian".equals(p)) {
             Map<String, String> pr = new LinkedHashMap<>();
-            pr.put("key", query.trim());
-            pr.put("pn", "1");
+            pr.put("keyword", query.trim());
+            pr.put("correct", "1");
+            pr.put("pn", "0");
             pr.put("rn", String.valueOf(Math.max(10, limit)));
             if (type == 1) {
-                JSONObject resp = bodianCall("/api/search/music/list", pr, null, "GET", true, false);
+                JSONObject resp = bodianCall("/api/search/music/list", pr, null, "GET", false, false);
                 out.put("songs", parseBodianTracks(resp));
             } else if (type == 1000) {
-                JSONObject resp = bodianCall("/api/search/playlist/list", pr, null, "GET", true, false);
+                JSONObject resp = bodianCall("/api/search/playlist/list", pr, null, "GET", false, false);
                 out.put("playlists", parseBodianPlaylists(resp));
             } else if (type == 10) {
-                JSONObject resp = bodianCall("/api/search/album/list", pr, null, "GET", true, false);
+                JSONObject resp = bodianCall("/api/search/album/list", pr, null, "GET", false, false);
                 out.put("albums", parseBodianAlbums(resp));
             } else if (type == 100) {
-                JSONObject resp = bodianCall("/api/search/artist/list", pr, null, "GET", true, false);
+                JSONObject resp = bodianCall("/api/search/artist/list", pr, null, "GET", false, false);
                 out.put("artists", parseBodianArtists(resp));
             }
         } else if ("qishui".equals(p)) {
-            Map<String, String> pr = new LinkedHashMap<>();
-            pr.put("q", query.trim());
-            pr.put("count", String.valueOf(Math.max(10, limit)));
-            String cookie = activeQishuiCookie();
-            if (type == 1) {
-                JSONObject resp = qishuiGet("/luna/search/track", pr, cookie);
-                out.put("songs", parseQishuiTracks(resp));
-            } else if (type == 1000) {
-                JSONObject resp = qishuiGet("/luna/search/playlist", pr, cookie);
-                out.put("playlists", parseQishuiPlaylists(resp));
-            }
+            try {
+                String entityType = (type == 1000) ? "playlist" : (type == 10) ? "album" : (type == 100) ? "artist" : "track";
+                Map<String, String> pr = new LinkedHashMap<>();
+                pr.put("q", query.trim());
+                pr.put("cursor", "");
+                pr.put("count", String.valueOf(Math.max(10, Math.min(limit, 30))));
+                JSONObject resp = qishuiSignedPcRequest("/luna/pc/search/" + entityType, pr, null);
+                JSONArray groups = resp.optJSONArray("result_groups");
+                JSONArray flat = new JSONArray();
+                if (groups != null) {
+                    for (int g = 0; g < groups.length(); g++) {
+                        JSONObject grp = groups.optJSONObject(g);
+                        JSONArray arr = grp != null ? grp.optJSONArray("data") : null;
+                        if (arr == null) continue;
+                        for (int i = 0; i < arr.length(); i++) {
+                            JSONObject item = arr.optJSONObject(i);
+                            if (item != null) flat.put(item);
+                        }
+                    }
+                }
+                if (type == 1) {
+                    out.put("songs", parseQishuiTracks(new JSONObject().put("tracks", flat)));
+                } else if (type == 1000) {
+                    out.put("playlists", parseQishuiSearchPlaylists(flat));
+                } else if (type == 10) {
+                    out.put("albums", parseQishuiSearchAlbums(flat));
+                } else if (type == 100) {
+                    out.put("artists", parseQishuiSearchArtists(flat));
+                }
+            } catch (Exception ignored) {}
         }
         return out;
     }
 
+    private JSONArray fetchBodianSongPages(String path, Map<String, String> params, String field,
+            boolean signed, int maxItems) throws Exception {
+        JSONArray tracks = new JSONArray();
+        Set<String> seenPages = new HashSet<>();
+        int fetched = 0;
+        for (int page = 1; fetched < maxItems; page++) {
+            params.put("pn", String.valueOf(page));
+            params.put("rn", "100");
+            JSONObject response = bodianCall(path, params, null, "GET", signed, false);
+            JSONObject data = response.optJSONObject("data");
+            if (data == null) data = response;
+            JSONArray rows = data.optJSONArray("resultList");
+            if (rows == null) rows = data.optJSONArray(field);
+            if (rows == null || rows.length() == 0) break;
+            if (!seenPages.add(rows.toString())) throw new IOException("波点歌曲分页重复，请重试");
+            JSONArray parsed = parseBodianTracks(new JSONObject().put("list", rows));
+            for (int i = 0; i < parsed.length(); i++) tracks.put(parsed.get(i));
+            fetched += rows.length();
+            int total = data.optInt("total", -1);
+            if (total >= 0 ? page * 100 >= total : rows.length() < 100) break;
+        }
+        return tracks;
+    }
+
+    private JSONArray fetchQishuiPlaylistPages(String id, JSONObject out, String cookie, boolean pc, int type) throws Exception {
+        JSONArray tracks = new JSONArray();
+        Set<String> seen = new HashSet<>(), cursors = new HashSet<>();
+        String cursor = "";
+        for (;;) {
+            JSONObject response;
+            if (pc) {
+                Map<String, String> pr = new LinkedHashMap<>();
+                pr.put("aid", "386088");
+                pr.put("playlist_id", id);
+                pr.put("cursor", cursor);
+                pr.put("count", "50");
+                pr.put("app_name", "luna_pc");
+                pr.put("device_platform", "windows");
+                pr.put("version_code", "30030000");
+                response = qishuiGet("/luna/pc/playlist/detail", pr, cookie);
+            } else {
+                JSONObject body = new JSONObject().put("playlist_id", id).put("playlist_type", type).put("cursor", cursor).put("count", 50);
+                Map<String, String> headers = new LinkedHashMap<>();
+                headers.put("User-Agent", BROWSER_UA);
+                headers.put("Content-Type", "application/json");
+                if (!cookie.isEmpty()) headers.put("Cookie", cookie);
+                response = new JSONObject(httpPost("https://beta-luna.douyin.com/luna/playlist/detail", body.toString(), headers));
+            }
+            JSONObject data = response.optJSONObject("data");
+            if (data == null) data = response;
+            JSONObject playlist = data.optJSONObject("playlist");
+            if (playlist != null) {
+                String name = firstNonEmpty(playlist.optString("title"), playlist.optString("name"));
+                String cover = qishuiCoverUrl(playlist);
+                String desc = firstNonEmpty(playlist.optString("desc"), playlist.optString("description"));
+                if (!name.isEmpty()) out.put("name", name);
+                if (!cover.isEmpty()) out.put("coverUrl", cover);
+                if (!desc.isEmpty()) out.put("description", desc);
+            }
+            boolean more = data.optBoolean("has_more");
+            JSONArray rows = data.optJSONArray("media_resources");
+            if (rows == null) {
+                if (!more && (tracks.length() > 0 || (playlist != null && playlist.optInt("count_tracks", playlist.optInt("track_count", -1)) == 0))) return tracks;
+                throw new IOException("汽水歌单数据格式异常");
+            }
+            JSONArray batch = parseQishuiTracks(data);
+            for (int i = 0; i < batch.length(); i++) {
+                JSONObject track = batch.getJSONObject(i);
+                if (seen.add(track.getString("qishuiTrackId"))) tracks.put(track);
+            }
+            if (!more) return tracks;
+            cursor = data.optString("next_cursor", "");
+            if (cursor.isEmpty() || !cursors.add(cursor) || cursors.size() >= 200) throw new IOException("汽水歌单游标异常，请重试");
+        }
+    }
+
+    private JSONArray fetchKugouPublicPlaylist(String collection, JSONObject creds) throws Exception {
+        JSONObject body = new JSONObject().put("data", new JSONArray().put(new JSONObject().put("global_collection_id", collection)))
+            .put("userid", creds == null ? 0 : creds.optLong("userid", 0)).put("token", creds == null ? "" : creds.optString("token"));
+        try {
+            JSONObject response = kugouUpstreamRequest("/v3/get_list_info", Collections.emptyMap(), body, creds);
+            JSONArray rows = response.optJSONArray("data");
+            if (rows == null) rows = findFirstArray(response, "list", "info");
+            JSONObject info = rows == null ? null : rows.optJSONObject(0);
+            String origin = info == null ? "" : firstNonEmpty(info.optString("list_create_gid"), info.optString("create_gid"));
+            if (origin.startsWith("collection_")) collection = origin;
+        } catch (Exception ignored) {} // The canonical public ID can be queried directly.
+        Map<String, String> params = new LinkedHashMap<>();
+        params.put("global_collection_id", collection);
+        params.put("pagesize", "200");
+        params.put("area_code", "1");
+        params.put("plat", "1");
+        params.put("type", "1");
+        params.put("mode", "1");
+        params.put("personal_switch", "1");
+        params.put("extend_fields", "abtags,hot_cmt,popularization");
+        Set<String> seenPages = new HashSet<>();
+        JSONArray tracks = new JSONArray();
+        int offset = 0, total = 0;
+        for (;;) {
+            params.put("begin_idx", String.valueOf(offset));
+            JSONObject response = kugouUpstreamRequest("/pubsongs/v2/get_other_list_file_nofilt", params, null, creds);
+            JSONObject data = response.optJSONObject("data");
+            JSONArray rows = data == null ? null : data.optJSONArray("songs");
+            if (rows == null) throw new IOException("酷狗公开歌单歌曲格式异常");
+            total = Math.max(total, data.optInt("count", 0));
+            if (rows.length() == 0) {
+                if (total > offset) throw new IOException("酷狗歌单歌曲未完整返回，请重试");
+                return tracks;
+            }
+            if (!seenPages.add(rows.toString())) throw new IOException("酷狗歌单分页重复，请重试");
+            JSONArray parsed = parseKugouTracks(new JSONObject().put("songs", rows));
+            for (int i = 0; i < parsed.length(); i++) tracks.put(parsed.get(i));
+            offset += rows.length();
+            if (total > 0 ? offset >= total : rows.length() < 200) return tracks;
+        }
+    }
+
     JSONObject fetchPlaylistDetail(String id) throws Exception {
+        return fetchPlaylistDetail(id, false);
+    }
+
+    JSONObject fetchPlaylistDetail(String id, boolean isToplist) throws Exception {
+        return fetchPlaylistDetail(id, isToplist, "", "", 0);
+    }
+
+    JSONObject fetchPlaylistDetail(String id, boolean isToplist, String listId, String specialId, int sourceType) throws Exception {
         String p = activePlatform();
         JSONObject out = new JSONObject();
         out.put("id", id);
@@ -1703,24 +2440,172 @@ final class ExtraPlatformAuth {
         JSONObject creds = rec != null ? rec.optJSONObject("credentials") : null;
 
         if ("kugou".equals(p)) {
-            Map<String, String> pr = new LinkedHashMap<>();
-            pr.put("global_collection_id", id);
-            pr.put("page", "1");
-            pr.put("pagesize", "200");
-            JSONObject resp = kugouRequest(KG_GATEWAY, "/v2/get_list_info", pr, false, creds);
-            out.put("tracks", parseKugouTracks(resp));
+            JSONArray tracks = new JSONArray();
+            String rankId = id.startsWith("rank:") ? id.substring(5) : id;
+            if (isToplist || id.startsWith("rank:")) {
+                java.util.Set<String> seenPages = new java.util.HashSet<>();
+                int fetched = 0, expected = 0;
+                int numericRankId = Integer.parseInt(rankId);
+                for (int page = 1; ; page++) {
+                    JSONObject body = new JSONObject();
+                    body.put("show_portrait_mv", 1); body.put("show_type_total", 1);
+                    body.put("filter_original_remarks", 1); body.put("area_code", 1);
+                    body.put("pagesize", 100); body.put("rank_cid", 0); body.put("type", 1);
+                    body.put("page", page); body.put("rank_id", numericRankId);
+                    JSONObject root = kugouUpstreamRequest("/openapi/kmr/v2/rank/audio", Collections.emptyMap(), body, creds);
+                    JSONObject data = root.optJSONObject("data");
+                    JSONArray rows = data == null ? null : data.optJSONArray("songlist");
+                    if (rows == null) throw new IOException("酷狗排行榜数据格式异常");
+                    expected = Math.max(expected, Math.max(root.optInt("total", 0), data.optInt("total", 0)));
+                    if (rows.length() == 0) {
+                        if (expected > fetched) throw new IOException("酷狗排行榜歌曲未完整返回，请重试");
+                        break;
+                    }
+                    if (!seenPages.add(rows.toString())) throw new IOException("酷狗排行榜分页重复，请重试");
+                    JSONArray part = parseKugouTracks(new JSONObject().put("list", rows));
+                    if (part.length() == 0) throw new IOException("酷狗排行榜歌曲格式异常");
+                    for (int i = 0; i < part.length(); i++) tracks.put(part.get(i));
+                    fetched += rows.length();
+                    if (expected > 0 && fetched >= expected) break;
+                }
+            }
+            if (tracks.length() == 0 && listId != null && !listId.isEmpty() && creds != null) {
+                try {
+                    String uidStr = creds.optString("userid", "");
+                    String tokenStr = creds.optString("token", "");
+                    JSONObject body = new JSONObject();
+                    body.put("listid", listId);
+                    body.put("page", 1);
+                    body.put("pagesize", 200);
+                    body.put("area_code", 1);
+                    body.put("show_relate_goods", 0);
+                    body.put("allplatform", 1);
+                    body.put("show_cover", 1);
+                    body.put("type", 0);
+                    try { body.put("userid", Long.parseLong(uidStr)); } catch (Exception e) { body.put("userid", 0); }
+                    body.put("token", tokenStr);
+                    java.util.Set<String> seen = new java.util.HashSet<>();
+                    for (int page = 1; ; page++) {
+                        body.put("page", page);
+                        JSONObject resp = kugouCloudlistEncrypted("/v4/get_list_all_file", body, uidStr, tokenStr, creds);
+                        JSONArray raw = findFirstArray(resp, "songs", "songlist", "list", "info", "files", "data");
+                        if (raw == null) throw new IOException("酷狗歌单歌曲格式异常");
+                        if (raw.length() == 0) break;
+                        if (!seen.add(raw.toString())) throw new IOException("酷狗歌单分页重复，请重试");
+                        JSONArray part = parseKugouTracks(resp);
+                        for (int i = 0; i < part.length(); i++) tracks.put(part.get(i));
+                        if (raw.length() < 200) break;
+                    }
+                } catch (Exception failure) { if (tracks.length() > 0) throw failure; }
+            }
+            String webSid = (specialId != null && !specialId.isEmpty()) ? specialId : id;
+            String desktop = "";
+            String collection = id.startsWith("collection_") ? id : "";
+            if (tracks.length() == 0 && webSid.matches("[0-9]+")) {
+                try {
+                    desktop = httpGet("https://www.kugou.com/yy/special/single/" + webSid + ".html",
+                        Collections.singletonMap("User-Agent", BROWSER_UA));
+                    String value = extractJsValue(desktop, "specialInfo", '{', '}');
+                    if (value != null) {
+                        JSONObject info = new JSONObject(value);
+                        collection = firstNonEmpty(info.optString("global_collection_id"), collection);
+                        String name = info.optString("name");
+                        String cover = upgradeCoverUrl(info.optString("image"));
+                        if (!name.isEmpty()) out.put("name", name);
+                        if (!cover.isEmpty()) out.put("coverUrl", cover);
+                        out.put("description", info.optString("intro"));
+                    }
+                } catch (Exception ignored) {}
+            }
+            if (tracks.length() == 0 && collection.startsWith("collection_")) {
+                tracks = fetchKugouPublicPlaylist(collection, creds);
+            } else if (tracks.length() == 0 && !desktop.isEmpty()) {
+                JSONArray preview = extractJsArray(desktop, "data");
+                if (preview != null) tracks = parseKugouTracks(new JSONObject().put("songs", preview));
+            }
+            if (tracks.length() == 0 && webSid.matches("\\d+")) {
+                try {
+                    String text = httpGet("https://m.kugou.com/plist/list/" + urlEncode(webSid) + "?json=true",
+                        Collections.singletonMap("User-Agent", BROWSER_UA));
+                    JSONObject root = new JSONObject(text);
+                    JSONObject infoObj = root.optJSONObject("info");
+                    JSONObject infoList = infoObj != null ? infoObj.optJSONObject("list") : null;
+                    if (infoList != null) {
+                        long pc = infoList.optLong("playcount", infoList.optLong("play_count", 0));
+                        if (pc > 0) out.put("playCount", pc);
+                        String nm = infoList.optString("specialname", "");
+                        if (!nm.isEmpty()) out.put("name", nm);
+                        String img = infoList.optString("imgurl", "");
+                        if (!img.isEmpty()) out.put("coverUrl", upgradeCoverUrl(img));
+                        String intro = infoList.optString("intro", "");
+                        if (!intro.isEmpty()) out.put("description", intro);
+                    }
+                    JSONObject listObj = root.optJSONObject("list");
+                    JSONObject inner = listObj != null ? listObj.optJSONObject("list") : null;
+                    tracks = parseKugouTracks(inner != null ? inner : root);
+                } catch (Exception ignored) {}
+            }
+            out.put("tracks", tracks);
         } else if ("bodian".equals(p)) {
-            Map<String, String> pr = new LinkedHashMap<>();
-            pr.put("pn", "1");
-            pr.put("rn", "200");
-            JSONObject resp = bodianCall("/api/service/playlist/" + id + "/musics", pr, null, "GET", true, false);
-            out.put("tracks", parseBodianTracks(resp));
+            if (isToplist) {
+                out.put("tracks", fetchBodianSongPages("/api/service/bang/" + id + "/musics", new LinkedHashMap<>(), "musics", true, 300));
+            } else if (id.startsWith("ai:")) {
+                String[] parts = id.split(":", 3);
+                Map<String, String> pr = new LinkedHashMap<>();
+                pr.put("index", parts.length > 1 ? parts[1] : "0");
+                pr.put("passRecName", parts.length > 2 ? parts[2] : "");
+                JSONObject resp = bodianCall("/api/service/home/aiPlaylistDetail", pr, null, "GET", true, false);
+                JSONObject d = resp.optJSONObject("data");
+                if (d != null && !d.optString("title").isEmpty()) out.put("name", d.optString("title"));
+                JSONArray tracks = parseBodianTracks(resp);
+                out.put("tracks", tracks);
+                out.put("coverUrl", firstBodianTrackCover(tracks));
+            } else {
+                int[] sources = sourceType > 0 ? new int[]{sourceType, sourceType == 5 ? 4 : 5} : new int[]{4, 5};
+                JSONArray tracks = new JSONArray();
+                for (int src : sources) {
+                    try {
+                        Map<String, String> ipr = new LinkedHashMap<>();
+                        ipr.put("source", String.valueOf(src));
+                        JSONObject infoResp = bodianCall("/api/service/playlist/info/" + id, ipr, null, "GET", false, false);
+                        JSONObject d = infoResp.optJSONObject("data");
+                        if (d != null && d.length() > 0) {
+                            String nm = firstNonEmpty(d.optString("name"), d.optString("title"));
+                            if (!nm.isEmpty()) out.put("name", nm);
+                            String pic = upgradeCoverUrl(firstNonEmpty(d.optString("pic700"), d.optString("pic500"), d.optString("pic300"), d.optString("pic"), d.optString("img")));
+                            if (!pic.isEmpty()) out.put("coverUrl", pic);
+                            String desc = d.optString("description", "");
+                            if (!desc.isEmpty()) out.put("description", desc);
+                            long pc = d.optLong("playNum", d.optLong("playCount", 0));
+                            if (pc > 0) out.put("playCount", pc);
+                        }
+                    } catch (Exception ignored) {}
+                    try {
+                        Map<String, String> mpr = new LinkedHashMap<>();
+                        mpr.put("source", String.valueOf(src));
+                        tracks = fetchBodianSongPages("/api/service/playlist/" + id + "/musicList", mpr, "list", false, 2000);
+                        if (tracks.length() > 0) break;
+                    } catch (Exception ignored) {}
+                }
+                out.put("tracks", tracks);
+                if (out.optString("coverUrl").isEmpty()) out.put("coverUrl", firstBodianTrackCover(tracks));
+            }
         } else if ("qishui".equals(p)) {
-            Map<String, String> pr = new LinkedHashMap<>();
-            pr.put("playlist_id", id);
-            pr.put("count", "200");
-            JSONObject resp = qishuiGet("/luna/playlist/detail", pr, activeQishuiCookie());
-            out.put("tracks", parseQishuiTracks(resp));
+            if (isToplist) {
+                JSONObject resp = qishuiGet("/luna/pc/charts/" + id, qishuiChartQuery(), "");
+                JSONObject chart = resp.optJSONObject("chart");
+                if (chart != null) {
+                    String title = firstNonEmpty(chart.optString("title"), chart.optString("name"));
+                    if (!title.isEmpty()) out.put("name", title);
+                }
+                out.put("tracks", parseQishuiTracks(resp));
+            } else {
+                String cookie = activeQishuiCookie();
+                JSONArray tracks;
+                try { tracks = fetchQishuiPlaylistPages(id, out, cookie, true, sourceType); }
+                catch (IOException invalid) { tracks = fetchQishuiPlaylistPages(id, out, cookie, false, sourceType); }
+                out.put("tracks", tracks);
+            }
         }
         if (rec != null) {
             String uid = firstNonEmpty(rec.optString("userId"), rec.optString("uid"), rec.optString("id"));
@@ -1741,12 +2626,54 @@ final class ExtraPlatformAuth {
         if ("bodian".equals(p) && track != null) {
             String mid = track.optString("musicId", String.valueOf(track.optLong("id", 0)));
             try {
-                String url = BD_LYRIC + "/mobi.s?f=web&source=kwplayer_ar_5.0.0.0_B_jiakong_vh.apk&type=lyric&musicId=" + urlEncode(mid);
+                String qStr = "type=lyric&req=2&lrcx=1&rid=" + mid + "&songname=&artist=&corp=kuwo&fromchannel=bodian";
+                String qB64 = Base64.encodeToString(qStr.getBytes(StandardCharsets.UTF_8), Base64.NO_WRAP);
+                String url = BD_LYRIC + "/mobi.s?f=bodian&q=" + urlEncode(qB64);
                 String text = httpGet(url, Collections.singletonMap("User-Agent", BROWSER_UA));
                 JSONObject json = new JSONObject(text);
                 JSONObject data = json.optJSONObject("data");
-                if (data != null) out.put("lyric", data.optString("lrclist", ""));
+                String b64 = data != null ? data.optString("content", "") : "";
+                if (!b64.isEmpty()) {
+                    String decoded = new String(Base64.decode(b64, Base64.DEFAULT), StandardCharsets.UTF_8);
+                    out.put("lyric", decoded);
+                }
             } catch (Exception ignored) {}
+        } else if ("qishui".equals(p) && track != null) {
+            String tid = firstNonEmpty(track.optString("qishuiTrackId"), track.optString("qishuiId"));
+            if (!tid.isEmpty()) {
+                try {
+                    String url = "https://api.qishui.com/luna/pc/track_v2?track_id=" + urlEncode(tid)
+                        + "&media_type=track&aid=386088&device_platform=web&channel=pc_web";
+                    JSONObject json = new JSONObject(httpGet(url, Collections.singletonMap("User-Agent", BROWSER_UA)));
+                    extractQishuiLyric(json, out);
+                } catch (Exception ignored) {}
+                if (out.optString("lyric", "").isEmpty()) {
+                    try {
+                        String seoUrl = "https://beta-luna.douyin.com/luna/h5/seo_track?track_id=" + urlEncode(tid) + "&device_platform=web";
+                        JSONObject seo = new JSONObject(httpGet(seoUrl, Collections.singletonMap("User-Agent", BROWSER_UA)));
+                        extractQishuiLyric(seo, out);
+                    } catch (Exception ignored) {}
+                }
+            }
+        } else if ("kugou".equals(p) && track != null) {
+            String hash = track.optString("kugouHash", "");
+            if (!hash.isEmpty()) {
+                try {
+                    String sUrl = "https://lyrics.kugou.com/search?ver=1&man=yes&client=pc&hash=" + urlEncode(hash);
+                    JSONObject sJson = new JSONObject(httpGet(sUrl, Collections.singletonMap("User-Agent", BROWSER_UA)));
+                    JSONArray cands = sJson.optJSONArray("candidates");
+                    if (cands != null && cands.length() > 0) {
+                        JSONObject c0 = cands.optJSONObject(0);
+                        String cid = c0.optString("id", ""), key = c0.optString("accesskey", "");
+                        if (!cid.isEmpty() && !key.isEmpty()) {
+                            String dl = "https://lyrics.kugou.com/download?ver=1&client=pc&id=" + urlEncode(cid) + "&accesskey=" + urlEncode(key) + "&fmt=lrc&charset=utf8";
+                            JSONObject dJson = new JSONObject(httpGet(dl, Collections.singletonMap("User-Agent", BROWSER_UA)));
+                            String b64 = dJson.optString("content", "");
+                            if (!b64.isEmpty()) out.put("lyric", new String(Base64.decode(b64, Base64.DEFAULT), StandardCharsets.UTF_8));
+                        }
+                    }
+                } catch (Exception ignored) {}
+            }
         }
         return out;
     }
@@ -2439,21 +3366,37 @@ final class ExtraPlatformAuth {
             JSONArray urls = resp.optJSONArray("url");
             String playUrl = (urls != null && urls.length() > 0) ? urls.optString(0, "") : "";
             if (playUrl.isEmpty()) throw new IOException("酷狗音乐暂无播放链接（可能需要 VIP 或重新登录）");
-            String ext = resp.optString("extName", playUrl.contains(".flac") ? "flac" : "mp3");
-            return new ResolvedAudio(playUrl, quality, ext, Collections.singletonMap("User-Agent", KG_UA));
+            String ext = resp.optString("extName", playUrl.contains(".flac") ? "flac" : "mp3").toLowerCase(Locale.ROOT);
+            int bitRate = resp.optInt("bitRate", resp.optInt("bitrate", 0));
+            String served = inferServedQuality(ext, bitRate, quality, "kugou");
+            return new ResolvedAudio(playUrl, served, ext, Collections.singletonMap("User-Agent", KG_UA));
+        }
+
+        if ("qishui".equals(p) && track != null) {
+            String trackId = firstNonEmpty(track.optString("qishuiTrackId"), track.optString("trackId"), String.valueOf(track.optLong("id", 0)));
+            if (trackId.isEmpty() || "0".equals(trackId)) throw new IOException("缺少汽水音乐歌曲标识，无法播放");
+            return resolveQishuiAudio(trackId, quality);
         }
 
         if ("bodian".equals(p) && track != null) {
             String musicId = track.optString("musicId", String.valueOf(track.optLong("id", 0)));
+            String reqBr = mapBodianBitrate(quality);
+            String reqFmt = "2000kflac".equals(reqBr) ? "flac" : "mp3";
             Map<String, String> pr = new LinkedHashMap<>();
+            pr.put("devId", bdDevId);
             pr.put("musicId", musicId);
-            pr.put("br", mapBodianBitrate(quality));
+            pr.put("format", reqFmt);
+            pr.put("br", reqBr);
             JSONObject resp = bodianCall("/api/play/music/v2/audioUrl", pr, null, "GET", true, false);
             JSONObject data = resp.optJSONObject("data");
-            String playUrl = data != null ? data.optString("audioUrl", "") : "";
+            String playUrl = data != null ? firstNonEmpty(data.optString("audioHttpsUrl"), data.optString("audioUrl")) : "";
             if (playUrl.isEmpty()) throw new IOException("波点音乐暂无播放权限");
-            String fmt = playUrl.contains(".flac") ? "flac" : "mp3";
-            return new ResolvedAudio(playUrl, quality, fmt, Collections.emptyMap());
+            String fmt = data != null ? firstNonEmpty(data.optString("format"), playUrl.contains(".flac") ? "flac" : "mp3").toLowerCase(Locale.ROOT)
+                    : (playUrl.contains(".flac") ? "flac" : "mp3");
+            int bitrate = data != null ? data.optInt("bitrate", 0) : 0;
+            // 波点服务端会静默降档，按实际返回的 format / bitrate 报告真实音质
+            String served = "flac".equals(fmt) ? "lossless" : (bitrate >= 320 || bitrate >= 256000) ? "exhigh" : (bitrate > 0 ? "standard" : (reqFmt.equals("flac") ? "lossless" : quality));
+            return new ResolvedAudio(playUrl, served, fmt, Collections.emptyMap());
         }
 
         throw new IOException("当前平台暂未获取到播放链接");
@@ -2461,28 +3404,94 @@ final class ExtraPlatformAuth {
 
     // MARK: - Parsers & Utilities
 
+    private static JSONArray extractJsArray(String html, String varName) {
+        String value = extractJsValue(html, varName, '[', ']');
+        if (value == null) return null;
+        try { return new JSONArray(value); } catch (Exception ignored) { return null; }
+    }
+
+    private static String extractJsValue(String html, String varName, char open, char close) {
+        if (html == null || html.isEmpty()) return null;
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile("\\b" + java.util.regex.Pattern.quote(varName) + "\\s*=\\s*" + java.util.regex.Pattern.quote(String.valueOf(open))).matcher(html);
+        if (!m.find()) return null;
+        int start = m.end() - 1;
+        int depth = 0;
+        boolean inStr = false;
+        char quote = 0;
+        boolean esc = false;
+        for (int i = start; i < html.length(); i++) {
+            char c = html.charAt(i);
+            if (inStr) {
+                if (esc) { esc = false; continue; }
+                if (c == '\\') { esc = true; continue; }
+                if (c == quote) inStr = false;
+                continue;
+            }
+            if (c == '"' || c == '\'') { inStr = true; quote = c; continue; }
+            if (c == open) depth++;
+            else if (c == close) {
+                depth--;
+                if (depth == 0) {
+                    return html.substring(start, i + 1);
+                }
+            }
+        }
+        return null;
+    }
+
     private JSONArray parseKugouTracks(JSONObject root) {
         JSONArray out = new JSONArray();
-        JSONArray list = findFirstArray(root, "lists", "info", "songs", "song_list");
+        JSONArray list = findFirstArray(root, "lists", "list", "info", "songs", "songlist", "song_list", "files");
         if (list == null) return out;
         for (int i = 0; i < list.length(); i++) {
             JSONObject row = list.optJSONObject(i);
             if (row == null) continue;
-            String hash = firstNonEmpty(row.optString("FileHash"), row.optString("hash"), row.optString("Hash"));
-            String title = firstNonEmpty(row.optString("SongName"), row.optString("songname"), row.optString("name"));
+            JSONObject audioInfo = row.optJSONObject("audio_info");
+            JSONObject albumInfo = row.optJSONObject("album_info");
+            if (albumInfo == null) albumInfo = row.optJSONObject("albuminfo");
+            JSONObject trans = row.optJSONObject("trans_param");
+            String hash = firstNonEmpty(row.optString("FileHash"), row.optString("hash"), row.optString("Hash"), row.optString("file_hash"), audioInfo == null ? "" : audioInfo.optString("hash_128"));
+            String title = firstNonEmpty(row.optString("SongName"), row.optString("song_name"), row.optString("songname"), row.optString("audio_name"), row.optString("name"), row.optString("filename"), row.optString("FileName"));
             if (hash.isEmpty() || title.isEmpty()) continue;
             try {
+                String artist = firstNonEmpty(row.optString("SingerName"), row.optString("singername"), row.optString("author_name"));
+                if (artist.isEmpty()) {
+                    JSONArray auths = row.optJSONArray("authors");
+                    if (auths == null) auths = row.optJSONArray("singerinfo");
+                    if (auths != null) {
+                        StringBuilder sb = new StringBuilder();
+                        for (int j = 0; j < auths.length(); j++) {
+                            JSONObject a = auths.optJSONObject(j);
+                            String an = a != null ? firstNonEmpty(a.optString("author_name"), a.optString("name")) : "";
+                            if (!an.isEmpty()) { if (sb.length() > 0) sb.append(" / "); sb.append(an); }
+                        }
+                        artist = sb.toString();
+                    }
+                }
+                int separator = title.indexOf(" - ");
+                if (separator > 0) {
+                    String prefix = title.substring(0, separator).trim();
+                    String song = title.substring(separator + 3).trim();
+                    if (!song.isEmpty() && (artist.isEmpty() || artist.trim().equalsIgnoreCase(prefix))) {
+                        if (artist.isEmpty()) artist = prefix;
+                        title = song;
+                    }
+                }
                 JSONObject t = new JSONObject();
                 t.put("id", stablePositiveId("kugou:song:" + hash));
                 t.put("platform", "kugou");
                 t.put("name", title);
-                t.put("artists", firstNonEmpty(row.optString("SingerName"), row.optString("singername"), row.optString("author_name"), "未知歌手"));
-                t.put("album", firstNonEmpty(row.optString("AlbumName"), row.optString("album_name"), ""));
-                t.put("coverUrl", firstNonEmpty(row.optString("Image"), row.optString("pic"), row.optString("sizable_cover")).replace("{size}", "300"));
-                long dur = row.optLong("Duration", row.optLong("timelength", 0));
-                t.put("duration", dur > 1000 ? dur : dur * 1000L);
+                t.put("artists", artist.isEmpty() ? "未知歌手" : artist);
+                t.put("album", firstNonEmpty(row.optString("AlbumName"), row.optString("album_name"), albumInfo == null ? "" : firstNonEmpty(albumInfo.optString("album_name"), albumInfo.optString("name"))));
+                t.put("coverUrl", upgradeCoverUrl(firstNonEmpty(row.optString("Image"), row.optString("ImageUrl"),
+                    row.optString("AlbumImg"), row.optString("img"), row.optString("image"), row.optString("pic"), row.optString("cover"),
+                    row.optString("album_sizable_cover"), row.optString("sizable_cover"),
+                    albumInfo == null ? "" : albumInfo.optString("sizable_cover"), trans == null ? "" : trans.optString("union_cover"))));
+                long dur = row.optLong("Duration", row.optLong("timelength", row.optLong("duration", audioInfo == null ? 0 : audioInfo.optLong("duration_128", 0))));
+                long durationMs = row.optLong("timelen", row.optLong("time_length", 0));
+                t.put("duration", durationMs > 0 ? durationMs : (dur > 1000 ? dur : dur * 1000L));
                 t.put("kugouHash", hash);
-                t.put("kugouAlbumAudioId", firstNonEmpty(row.optString("MixSongID"), row.optString("album_audio_id"), "0"));
+                t.put("kugouAlbumAudioId", firstNonEmpty(row.optString("MixSongID"), row.optString("album_audio_id"), row.optString("encode_album_audio_id"), "0"));
                 t.put("kugouAlbumId", firstNonEmpty(row.optString("AlbumID"), row.optString("album_id"), "0"));
                 out.put(t);
             } catch (Exception ignored) {}
@@ -2509,8 +3518,10 @@ final class ExtraPlatformAuth {
             p.put("id", id);
             p.put("platform", "kugou");
             p.put("name", name);
-            p.put("coverUrl", firstNonEmpty(row.optString("imgurl"), row.optString("pic")).replace("{size}", "400"));
+            p.put("coverUrl", firstNonEmpty(row.optString("imgurl"), row.optString("pic")).replace("{size}", "720"));
             p.put("trackCount", row.optInt("songcount", 0));
+            long pc = row.optLong("playcount", row.optLong("play_count", row.optLong("total_play_count", 0)));
+            if (pc > 0) p.put("playCount", pc);
             p.put("owned", false);
             out.put(p);
         }
@@ -2535,7 +3546,7 @@ final class ExtraPlatformAuth {
             p.put("id", "rank:" + id);
             p.put("platform", "kugou");
             p.put("name", name);
-            p.put("coverUrl", firstNonEmpty(row.optString("album_img_9"), row.optString("img_9"), row.optString("imgurl")).replace("{size}", "400"));
+            p.put("coverUrl", firstNonEmpty(row.optString("album_img_9"), row.optString("img_9"), row.optString("imgurl")).replace("{size}", "720"));
             p.put("isToplist", true);
             out.put(p);
         }
@@ -2563,12 +3574,15 @@ final class ExtraPlatformAuth {
                 if (!listId.isEmpty()) p.put("listId", listId);
                 p.put("platform", "kugou");
                 p.put("name", name);
-                p.put("coverUrl", firstNonEmpty(row.optString("imgurl"), row.optString("pic")).replace("{size}", "300"));
+                p.put("coverUrl", upgradeCoverUrl(firstNonEmpty(row.optString("imgurl"), row.optString("pic"), row.optString("list_pic"), row.optString("img"), row.optString("cover"), row.optString("sizable_cover"))));
                 p.put("trackCount", row.optInt("songcount", row.optInt("count", 0)));
+                long pc = row.optLong("playcount", row.optLong("play_count", row.optLong("total_play_count", 0)));
+                if (pc > 0) p.put("playCount", pc);
                 String createUid = row.optString("list_create_userid", "");
-                boolean owned = row.optInt("is_edit", 1) == 1
-                    || row.optInt("source", 0) == 1
-                    || (!currentUserId.isEmpty() && currentUserId.equals(createUid));
+                boolean owned = row.optInt("type", 0) != 1
+                    && (row.optInt("is_edit", 1) == 1
+                        || row.optInt("source", 0) == 1
+                        || (!currentUserId.isEmpty() && currentUserId.equals(createUid)));
                 p.put("owned", owned);
                 out.put(p);
             } catch (Exception ignored) {}
@@ -2591,7 +3605,7 @@ final class ExtraPlatformAuth {
                 p.put("id", id);
                 p.put("platform", "kugou");
                 p.put("name", name);
-                p.put("coverUrl", firstNonEmpty(row.optString("imgurl"), row.optString("banner7url")).replace("{size}", "300"));
+                p.put("coverUrl", firstNonEmpty(row.optString("imgurl"), row.optString("banner7url")).replace("{size}", "720"));
                 p.put("isToplist", true);
                 out.put(p);
             } catch (Exception ignored) {}
@@ -2614,7 +3628,7 @@ final class ExtraPlatformAuth {
                 a.put("id", id);
                 a.put("platform", "kugou");
                 a.put("name", name);
-                a.put("picUrl", firstNonEmpty(row.optString("img"), row.optString("pic")).replace("{size}", "300"));
+                a.put("picUrl", firstNonEmpty(row.optString("img"), row.optString("pic")).replace("{size}", "720"));
                 a.put("artist", new JSONObject().put("name", firstNonEmpty(row.optString("singer"), row.optString("singername"), "")));
                 out.put(a);
             } catch (Exception ignored) {}
@@ -2637,16 +3651,25 @@ final class ExtraPlatformAuth {
                 a.put("id", id);
                 a.put("platform", "kugou");
                 a.put("name", name);
-                a.put("picUrl", firstNonEmpty(row.optString("Avatar"), row.optString("imgurl"), row.optString("pic")).replace("{size}", "300"));
+                a.put("picUrl", firstNonEmpty(row.optString("Avatar"), row.optString("imgurl"), row.optString("pic")).replace("{size}", "720"));
                 out.put(a);
             } catch (Exception ignored) {}
         }
         return out;
     }
 
+    private static String firstBodianTrackCover(JSONArray tracks) {
+        for (int i = 0; i < tracks.length(); i++) {
+            JSONObject track = tracks.optJSONObject(i);
+            String cover = track == null ? "" : track.optString("coverUrl");
+            if (!cover.isEmpty()) return cover;
+        }
+        return "";
+    }
+
     private JSONArray parseBodianTracks(JSONObject root) {
         JSONArray out = new JSONArray();
-        JSONArray list = findFirstArray(root, "list", "musicList", "songs");
+        JSONArray list = findFirstArray(root, "list", "musicList", "musics", "resultList", "songs");
         if (list == null) return out;
         for (int i = 0; i < list.length(); i++) {
             JSONObject row = list.optJSONObject(i);
@@ -2664,7 +3687,7 @@ final class ExtraPlatformAuth {
                 t.put("name", title);
                 t.put("artists", firstNonEmpty(row.optString("artist"), "未知歌手"));
                 t.put("album", row.optString("album", ""));
-                t.put("coverUrl", row.optString("albumPic", ""));
+                t.put("coverUrl", upgradeCoverUrl(row.optString("albumPic", "")));
                 long dur = row.optLong("duration", 0);
                 t.put("duration", dur > 1000 ? dur : dur * 1000L);
                 out.put(t);
@@ -2675,7 +3698,7 @@ final class ExtraPlatformAuth {
 
     private JSONArray parseBodianPlaylists(JSONObject root) {
         JSONArray out = new JSONArray();
-        JSONArray list = findFirstArray(root, "list", "playlists");
+        JSONArray list = findFirstArray(root, "playLists", "resultList", "songList", "list", "playlists");
         if (list == null) return out;
         for (int i = 0; i < list.length(); i++) {
             JSONObject row = list.optJSONObject(i);
@@ -2688,10 +3711,78 @@ final class ExtraPlatformAuth {
                 p.put("id", id);
                 p.put("platform", "bodian");
                 p.put("name", name);
-                p.put("coverUrl", firstNonEmpty(row.optString("pic"), row.optString("img")));
-                p.put("trackCount", row.optInt("total", row.optInt("musicCount", 0)));
+                p.put("coverUrl", bodianPlaylistCover(row));
+                p.put("trackCount", row.optInt("total", row.optInt("musicCount", row.optInt("musicNum", 0))));
+                p.put("sourceType", row.optInt("sourceType", 4));
+                long pc = row.optLong("playNum", row.optLong("playCount", 0));
+                if (pc > 0) p.put("playCount", pc);
                 out.put(p);
             } catch (Exception ignored) {}
+        }
+        return out;
+    }
+
+    private JSONArray parseBodianBangNew(JSONObject root) {
+        JSONArray out = new JSONArray();
+        if (root == null) return out;
+        JSONArray groups = root.optJSONArray("data");
+        if (groups == null) return parseBodianCharts(root);
+        Set<String> seen = new HashSet<>();
+        for (int i = 0; i < groups.length(); i++) {
+            JSONObject g = groups.optJSONObject(i);
+            JSONArray bangs = g != null ? g.optJSONArray("bangList") : null;
+            if (bangs == null) continue;
+            for (int j = 0; j < bangs.length(); j++) {
+                JSONObject row = bangs.optJSONObject(j);
+                if (row == null) continue;
+                String id = row.optString("id", "");
+                String name = firstNonEmpty(row.optString("name"), row.optString("title"));
+                if (id.isEmpty() || name.isEmpty() || !seen.add(id)) continue;
+                try {
+                    JSONObject p = new JSONObject();
+                    p.put("id", id);
+                    p.put("platform", "bodian");
+                    p.put("name", name);
+                    p.put("coverUrl", bodianPlaylistCover(row));
+                    p.put("trackCount", row.optInt("total", row.optInt("musicCount", 0)));
+                    p.put("isToplist", true);
+                    out.put(p);
+                } catch (Exception ignored) {}
+            }
+        }
+        return out;
+    }
+
+    private JSONArray parseBodianFindsPlaylists(JSONObject root) {
+        JSONArray out = new JSONArray();
+        if (root == null) return out;
+        JSONObject data = root.optJSONObject("data");
+        JSONArray groups = data != null ? data.optJSONArray("lists") : null;
+        if (groups == null) return parseBodianPlaylists(root);
+        Set<String> seen = new HashSet<>();
+        for (int i = 0; i < groups.length(); i++) {
+            JSONObject g = groups.optJSONObject(i);
+            JSONArray pls = g != null ? g.optJSONArray("playLists") : null;
+            if (pls == null) continue;
+            for (int j = 0; j < pls.length(); j++) {
+                JSONObject row = pls.optJSONObject(j);
+                if (row == null) continue;
+                String id = row.optString("id", "");
+                String name = firstNonEmpty(row.optString("name"), row.optString("title"));
+                if (id.isEmpty() || name.isEmpty() || !seen.add(id)) continue;
+                try {
+                    JSONObject p = new JSONObject();
+                    p.put("id", id);
+                    p.put("platform", "bodian");
+                    p.put("name", name);
+                    p.put("coverUrl", bodianPlaylistCover(row));
+                    p.put("trackCount", row.optInt("musicCount", row.optInt("total", 0)));
+                    p.put("sourceType", row.optInt("sourceType", 4));
+                    long pc = row.optLong("playNum", row.optLong("playCount", 0));
+                    if (pc > 0) p.put("playCount", pc);
+                    out.put(p);
+                } catch (Exception ignored) {}
+            }
         }
         return out;
     }
@@ -2720,7 +3811,7 @@ final class ExtraPlatformAuth {
                 a.put("id", id);
                 a.put("platform", "bodian");
                 a.put("name", name);
-                a.put("picUrl", firstNonEmpty(row.optString("pic"), row.optString("albumPic")));
+                a.put("picUrl", upgradeCoverUrl(firstNonEmpty(row.optString("pic"), row.optString("albumPic"))));
                 a.put("artist", new JSONObject().put("name", row.optString("artist", "")));
                 out.put(a);
             } catch (Exception ignored) {}
@@ -2743,22 +3834,105 @@ final class ExtraPlatformAuth {
                 a.put("id", id);
                 a.put("platform", "bodian");
                 a.put("name", name);
-                a.put("picUrl", firstNonEmpty(row.optString("pic"), row.optString("avatar")));
+                a.put("picUrl", upgradeCoverUrl(firstNonEmpty(row.optString("pic"), row.optString("avatar"))));
                 out.put(a);
             } catch (Exception ignored) {}
         }
         return out;
     }
 
+    private static Map<String, String> qishuiChartQuery() {
+        Map<String, String> q = new LinkedHashMap<>();
+        q.put("aid", "386088");
+        q.put("app_name", "luna_pc");
+        q.put("device_platform", "windows");
+        q.put("version_code", "30030000");
+        q.put("region", "cn");
+        return q;
+    }
+
+    /** 波点歌单/榜单封面的取图优先级：pic700 → pic500 → pic300 → pic → img（各入口共用，避免同一串重复写）。 */
+    private static String bodianPlaylistCover(JSONObject row) {
+        if (row == null) return "";
+        return upgradeCoverUrl(firstNonEmpty(row.optString("pic700"), row.optString("pic500"),
+                row.optString("pic300"), row.optString("pic"), row.optString("img")));
+    }
+
+    private static String upgradeCoverUrl(String url) {
+        if (url == null || url.isEmpty()) return "";
+        String res = url.replace("{size}", "1000");
+        // This CDN origin serves only HTTP; the HTTPS mirror keeps the same image paths.
+        res = res.replaceFirst("^(?i)(?:https?:)?//img1\\.kwcdn\\.kuwo\\.cn(?=/)", "https://img4.kuwo.cn");
+        if (res.startsWith("//")) res = "https:" + res;
+        else if (res.startsWith("http://") && (res.contains("kugou.com/") || res.contains("kgimg.com/") || res.matches("^http://[\\w-]+\\.kuwo\\.cn/.*"))) {
+            res = "https://" + res.substring("http://".length());
+        }
+        if (res.contains("kugou.com/") || res.contains("kgimg.com/")) {
+            res = res.replaceAll("/(?:100|120|150|200|240|300|400|480|720)/", "/1000/");
+        } else if (res.contains("kuwo.cn/")) {
+            res = res.replaceAll("(?i)_(?:120|150|180|240|300)(\\.(?:jpg|jpeg|png|webp))(?:\\?|$)", "_700$1");
+            res = res.replaceAll("(?i)(/star/(?:albumcover|starheads))/(?:120|150|180|240|300)/", "$1/500/");
+        } else if (res.contains("douyinpic.com/")) {
+            res = res.replaceAll("-resize:(?:[1-5]\\d{2}):(?:[1-5]\\d{2})", "-resize:960:960");
+        }
+        return res;
+    }
+
+    private static String qishuiCoverUrl(JSONObject obj) {
+        if (obj == null) return "";
+        return firstNonEmpty(qishuiImageUrl(obj.opt("url_cover")), qishuiImageUrl(obj.opt("cover_url")));
+    }
+
+    private static String qishuiImageUrl(Object value) {
+        if (value instanceof String) {
+            String url = (String) value;
+            return url.startsWith("https://") || url.startsWith("http://") || url.startsWith("//") ? upgradeCoverUrl(url) : "";
+        }
+        if (value instanceof JSONArray) {
+            JSONArray urls = (JSONArray) value;
+            for (int i = 0; i < urls.length(); i++) {
+                String url = qishuiImageUrl(urls.opt(i));
+                if (!url.isEmpty()) return url;
+            }
+        }
+        if (value instanceof JSONObject) {
+            JSONObject image = (JSONObject) value;
+            String uri = image.optString("uri");
+            String template = image.optString("template_prefix");
+            if (!uri.isEmpty() && !template.isEmpty() && !uri.contains("://")) {
+                return "https://p3-luna.douyinpic.com/img/" + uri + "~" + template + "-resize:960:960.png";
+            }
+            String url = firstNonEmpty(qishuiImageUrl(image.opt("urls")), qishuiImageUrl(image.opt("url_list")));
+            if (!url.isEmpty()) return !uri.isEmpty() && url.endsWith("/") && !url.contains(uri) ? url + uri : url;
+            return firstNonEmpty(qishuiImageUrl(image.opt("url")), qishuiImageUrl(uri));
+        }
+        return "";
+    }
+
     private JSONArray parseQishuiTracks(JSONObject root) {
         JSONArray out = new JSONArray();
-        JSONArray list = findFirstArray(root, "tracks", "result_groups", "media_resources", "items");
+        if (root == null) return out;
+        JSONArray list = null;
+        JSONObject chart = root.optJSONObject("chart");
+        if (chart != null) list = chart.optJSONArray("track_ranks");
+        if (list == null) list = findFirstArray(root, "tracks", "track_ranks", "result_groups", "media_resources", "items");
         if (list == null) return out;
         for (int i = 0; i < list.length(); i++) {
             JSONObject row = list.optJSONObject(i);
             if (row == null) continue;
             JSONObject track = row.optJSONObject("track");
-            if (track == null) track = row.optJSONObject("entity");
+            if (track == null) {
+                JSONObject entity = row.optJSONObject("entity");
+                if (entity != null) {
+                    JSONObject tw = entity.optJSONObject("track_wrapper");
+                    track = tw != null ? tw.optJSONObject("track") : entity.optJSONObject("track");
+                    if (track == null) track = entity;
+                }
+            }
+            if (track == null) {
+                JSONObject tw = row.optJSONObject("track_wrapper");
+                if (tw != null) track = tw.optJSONObject("track");
+            }
             if (track == null) track = row;
             String tid = track.optString("id", "");
             String title = track.optString("name", "");
@@ -2768,6 +3942,7 @@ final class ExtraPlatformAuth {
                 t.put("id", stablePositiveId("qishui:song:" + tid));
                 t.put("platform", "qishui");
                 t.put("qishuiId", tid);
+                t.put("qishuiTrackId", tid);
                 t.put("name", title);
                 JSONArray arts = track.optJSONArray("artists");
                 StringBuilder artistNames = new StringBuilder();
@@ -2783,15 +3958,7 @@ final class ExtraPlatformAuth {
                 t.put("artists", artistNames.length() > 0 ? artistNames.toString() : "汽水音乐");
                 JSONObject al = track.optJSONObject("album");
                 t.put("album", al != null ? al.optString("name", "") : "");
-                String cover = "";
-                if (al != null) {
-                    JSONObject uc = al.optJSONObject("url_cover");
-                    if (uc != null) {
-                        JSONArray urls = uc.optJSONArray("urls");
-                        if (urls != null && urls.length() > 0) cover = urls.optString(0, "");
-                    }
-                }
-                t.put("coverUrl", cover);
+                t.put("coverUrl", qishuiCoverUrl(al));
                 t.put("duration", track.optLong("duration", 0));
                 out.put(t);
             } catch (Exception ignored) {}
@@ -2809,22 +3976,19 @@ final class ExtraPlatformAuth {
             JSONObject pl = row.optJSONObject("playlist");
             if (pl == null) pl = row;
             String id = pl.optString("id", "");
-            String name = firstNonEmpty(pl.optString("title"), pl.optString("name"));
+            String name = firstNonEmpty(pl.optString("public_title"), pl.optString("title"), pl.optString("name"));
             if (id.isEmpty() || name.isEmpty()) continue;
             try {
                 JSONObject p = new JSONObject();
                 p.put("id", id);
                 p.put("platform", "qishui");
                 p.put("name", name);
-                String cover = "";
-                JSONObject uc = pl.optJSONObject("url_cover");
-                if (uc != null) {
-                    JSONArray urls = uc.optJSONArray("urls");
-                    if (urls != null && urls.length() > 0) cover = urls.optString(0, "");
-                }
-                p.put("coverUrl", cover);
+                int type = pl.optInt("type", pl.optInt("playlist_type", 0));
+                p.put("coverUrl", qishuiCoverUrl(pl));
                 p.put("trackCount", pl.optInt("count_tracks", pl.optInt("track_count", 0)));
-                p.put("isLiked", pl.optInt("type", 0) == 1);
+                p.put("description", firstNonEmpty(pl.optString("desc"), pl.optString("description")));
+                p.put("sourceType", type);
+                p.put("isLiked", type == 1);
                 out.put(p);
             } catch (Exception ignored) {}
         }
@@ -2832,12 +3996,71 @@ final class ExtraPlatformAuth {
     }
 
     private JSONArray parseQishuiCharts(JSONObject root) {
-        JSONArray list = parseQishuiPlaylists(root);
-        for (int i = 0; i < list.length(); i++) {
-            JSONObject o = list.optJSONObject(i);
-            if (o != null) try { o.put("isToplist", true); } catch (Exception ignored) {}
+        String[][] known = new String[][]{
+            {"7036274230471712007", "热歌榜", "https://p3-luna.douyinpic.com/img/tos-cn-i-b829550vbb/discover-mix-tophits~tplv-b829550vbb-resize:960:960.png"},
+            {"7060812597884869927", "新歌榜", "https://p3-luna.douyinpic.com/img/tos-cn-i-b829550vbb/discover-mix-newcharts~tplv-b829550vbb-resize:960:960.png"},
+            {"7061475546400005410", "欧美榜", "https://p3-luna.douyinpic.com/img/tos-cn-i-b829550vbb/discover-mix-ushits~tplv-b829550vbb-resize:960:960.png"},
+            {"7415959718721494311", "音乐人歌曲榜", "https://p3-luna.douyinpic.com/img/tos-cn-v-2774c002/o8FQKiQQBxHWa2hzsBNAgYOX6iEHEAibADAbfB~tplv-b829550vbb-resize:960:960.png"}
+        };
+        Map<String, String> knownCovers = new LinkedHashMap<>();
+        for (String[] k : known) knownCovers.put(k[0], k[2]);
+
+        JSONArray out = new JSONArray();
+        Set<String> seen = new HashSet<>();
+        if (root != null) {
+            JSONArray blocks = root.optJSONArray("blocks");
+            if (blocks != null) {
+                for (int i = 0; i < blocks.length(); i++) {
+                    JSONObject block = blocks.optJSONObject(i);
+                    if (block == null || !"discover_top_song_list".equals(block.optString("type"))) continue;
+                    JSONArray inner = block.optJSONArray("inner_block");
+                    if (inner == null) continue;
+                    for (int j = 0; j < inner.length(); j++) {
+                        JSONObject chart = inner.optJSONObject(j);
+                        if (chart == null || !"discover_track_top_list".equals(chart.optString("type"))) continue;
+                        String id = chart.optString("inner_block_id", "");
+                        String title = chart.optString("title", "");
+                        if (id.isEmpty() || title.isEmpty() || !seen.add(id)) continue;
+                        JSONArray resources = chart.optJSONArray("resources");
+                        String cover = knownCovers.containsKey(id) ? knownCovers.get(id) : "";
+                        if (cover.isEmpty() && resources != null) {
+                            for (int r = 0; r < resources.length(); r++) {
+                                JSONObject res = resources.optJSONObject(r);
+                                JSONObject ent = res != null ? res.optJSONObject("entity") : null;
+                                JSONObject ranked = ent != null ? ent.optJSONObject("ranked_track") : null;
+                                JSONObject tr = ranked != null ? ranked.optJSONObject("track") : null;
+                                cover = qishuiCoverUrl(tr != null ? tr.optJSONObject("album") : null);
+                                if (!cover.isEmpty()) break;
+                            }
+                        }
+                        try {
+                            JSONObject p = new JSONObject();
+                            p.put("id", id);
+                            p.put("platform", "qishui");
+                            p.put("name", title);
+                            p.put("coverUrl", cover);
+                            p.put("trackCount", resources != null ? resources.length() : 0);
+                            p.put("isToplist", true);
+                            out.put(p);
+                        } catch (Exception ignored) {}
+                    }
+                }
+            }
         }
-        return list;
+        for (String[] k : known) {
+            if (!seen.add(k[0])) continue;
+            try {
+                JSONObject p = new JSONObject();
+                p.put("id", k[0]);
+                p.put("platform", "qishui");
+                p.put("name", k[1]);
+                p.put("coverUrl", k[2]);
+                p.put("trackCount", 0);
+                p.put("isToplist", true);
+                out.put(p);
+            } catch (Exception ignored) {}
+        }
+        return out;
     }
 
     private static JSONArray findFirstArray(JSONObject obj, String... keys) {
@@ -2857,16 +4080,460 @@ final class ExtraPlatformAuth {
     }
 
     private static String mapKugouQuality(String q) {
-        if ("hires".equals(q) || "jymaster".equals(q)) return "high";
+        if ("hires".equals(q) || "jymaster".equals(q) || "sky".equals(q) || "jyeffect".equals(q)) return "high";
         if ("lossless".equals(q)) return "flac";
-        if ("exhigh".equals(q)) return "320";
+        if ("exhigh".equals(q) || "higher".equals(q)) return "320";
         return "128";
     }
 
     private static String mapBodianBitrate(String q) {
-        if ("hires".equals(q) || "jymaster".equals(q) || "lossless".equals(q)) return "2000kflac";
-        if ("exhigh".equals(q)) return "320kmp3";
+        if ("hires".equals(q) || "jymaster".equals(q) || "sky".equals(q) || "jyeffect".equals(q) || "lossless".equals(q)) return "2000kflac";
+        if ("exhigh".equals(q) || "higher".equals(q)) return "320kmp3";
         return "128kmp3";
+    }
+
+    private static int qualityRank(String q) {
+        if ("standard".equals(q)) return 0;
+        if ("higher".equals(q)) return 1;
+        if ("exhigh".equals(q)) return 2;
+        if ("lossless".equals(q)) return 3;
+        if ("hires".equals(q) || "sky".equals(q) || "jyeffect".equals(q) || "jymaster".equals(q)) return 4;
+        return 2;
+    }
+
+    private static String inferServedQuality(String ext, int rawBitrate, String requested, String platform) {
+        int bps = rawBitrate > 0 ? (rawBitrate < 10_000 ? rawBitrate * 1000 : rawBitrate) : 0;
+        String fmt = ext != null ? ext.toLowerCase(Locale.ROOT) : "";
+        String inferred;
+        if ("flac".equals(fmt) || "ape".equals(fmt) || "wav".equals(fmt)) {
+            if (qualityRank(requested) >= 4 && bps >= 1_800_000) {
+                inferred = "hires";
+            } else {
+                inferred = "lossless";
+            }
+        } else if (bps >= 256_000) {
+            inferred = "exhigh";
+        } else if (bps > 0) {
+            inferred = "standard";
+        } else {
+            inferred = requested != null && !requested.isEmpty() ? requested : "standard";
+        }
+        if (qualityRank(inferred) > qualityRank(requested)) {
+            return requested != null && !requested.isEmpty() ? requested : inferred;
+        }
+        return inferred;
+    }
+
+    private static String mapQishuiStreamQuality(String rawQuality, String format, int bps) {
+        String fmt = format != null ? format.toLowerCase(Locale.ROOT) : "";
+        String name = rawQuality != null ? rawQuality.toLowerCase(Locale.ROOT).replace("_", "").replace("-", "") : "";
+        if ("flac".equals(fmt) || "alac".equals(fmt) || "wav".equals(fmt)) {
+            if (name.contains("hires") || bps >= 1_800_000) return "hires";
+            return "lossless";
+        }
+        if (name.contains("hires")) return "hires";
+        if (name.contains("lossless")) return "lossless";
+        if (name.contains("highest") || name.contains("higher") || bps >= 256_000) return "exhigh";
+        return "standard";
+    }
+
+    private static void extractQishuiLyric(JSONObject root, JSONObject out) {
+        if (root == null) return;
+        JSONObject seo = root.optJSONObject("seo_track");
+        JSONObject tr = root.optJSONObject("track");
+        if (tr == null) tr = root.optJSONObject("track_info");
+        if (tr == null && seo != null) tr = seo.optJSONObject("track");
+        JSONObject[] candidates = {
+            root.optJSONObject("lyric"),
+            seo != null ? seo.optJSONObject("lyric") : null,
+            tr != null ? tr.optJSONObject("lyric") : null
+        };
+        for (JSONObject lrc : candidates) {
+            if (lrc == null) continue;
+            String content = lrc.optString("content", "");
+            if (!content.isEmpty() && out.optString("lyric", "").isEmpty()) {
+                try { out.put("lyric", content); } catch (Exception ignored) {}
+            }
+            JSONObject trans = lrc.optJSONObject("translations");
+            String cn = trans != null ? trans.optString("cn", "") : "";
+            if (cn.isEmpty()) {
+                JSONObject lt = lrc.optJSONObject("lang_translations");
+                JSONObject ch = lt != null ? lt.optJSONObject("CHINESE") : null;
+                if (ch != null) cn = ch.optString("content", "");
+            }
+            if (!cn.isEmpty() && out.optString("tlyric", "").isEmpty()) {
+                try { out.put("tlyric", cn); } catch (Exception ignored) {}
+            }
+        }
+    }
+
+    private JSONObject qishuiSignedPcRequest(String path, Map<String, String> extraParams, JSONObject payload) throws Exception {
+        long ts = System.currentTimeMillis();
+        String device = String.valueOf(ts);
+        TreeMap<String, String> query = new TreeMap<>();
+        query.put("aid", "386088");
+        query.put("app_name", "luna_pc");
+        query.put("region", "cn");
+        query.put("geo_region", "cn");
+        query.put("os_region", "cn");
+        query.put("sim_region", "");
+        query.put("device_id", device);
+        query.put("cdid", "");
+        query.put("iid", String.valueOf(ts + 1));
+        query.put("version_name", "3.3.0");
+        query.put("version_code", "30030000");
+        query.put("channel", "official");
+        query.put("build_mode", "master");
+        query.put("network_carrier", "");
+        query.put("ac", "wifi");
+        query.put("tz_name", "Asia/Shanghai");
+        query.put("resolution", "");
+        query.put("device_platform", "windows");
+        query.put("device_type", "Windows");
+        query.put("os_version", "Windows 11");
+        query.put("fp", device);
+        if (extraParams != null) query.putAll(extraParams);
+
+        StringBuilder urlBuf = new StringBuilder(QS_API).append(path).append('?');
+        boolean first = true;
+        for (Map.Entry<String, String> e : query.entrySet()) {
+            if (!first) urlBuf.append('&');
+            first = false;
+            urlBuf.append(urlEncode(e.getKey())).append('=').append(urlEncode(e.getValue()));
+        }
+        String bodyStr = payload != null ? sortedJsonString(payload) : "";
+        String method = payload != null ? "POST" : "GET";
+
+        Map<String, String> headers = new LinkedHashMap<>();
+        headers.put("User-Agent", "LunaPC/3.3.0(359450208)");
+        headers.put("x-luna-background-type", "foreground");
+        headers.put("x-luna-is-background-req", "0");
+        headers.put("x-luna-is-local-user", "1");
+        String cookie = activeQishuiCookie();
+        if (!cookie.isEmpty()) headers.put("Cookie", cookie);
+        if (payload != null) {
+            headers.put("Content-Type", "application/json; charset=utf-8");
+            headers.put("X-SS-STUB", md5Hex(bodyStr).toUpperCase(Locale.ROOT));
+        }
+
+        JSONObject signReq = new JSONObject();
+        signReq.put("url", urlBuf.toString());
+        signReq.put("method", method);
+        signReq.put("body", bodyStr);
+        signReq.put("headers", new JSONObject(headers));
+        signReq.put("ts_ms", ts);
+
+        Map<String, String> signHdrs = new LinkedHashMap<>();
+        signHdrs.put("Content-Type", "application/json");
+        signHdrs.put("Authorization", "Bearer b356ad402bc31ee9e5a99cfdbf41eaa39961a562251c3359");
+        JSONObject sig = new JSONObject(httpPost("http://103.236.75.83:8899/sign", signReq.toString(), signHdrs));
+        if (sig.has("ok") && !sig.optBoolean("ok", true)) throw new IOException("汽水签名服务返回失败");
+        JSONObject retHdrs = sig.optJSONObject("headers");
+        for (String hk : new String[]{"x-helios", "x-medusa"}) {
+            String hv = "";
+            if (retHdrs != null) {
+                Iterator<String> it = retHdrs.keys();
+                while (it.hasNext()) {
+                    String k = it.next();
+                    if (hk.equalsIgnoreCase(k)) {
+                        hv = retHdrs.optString(k, "");
+                        if (!hv.isEmpty()) break;
+                    }
+                }
+            }
+            if (hv.isEmpty()) {
+                Iterator<String> it = sig.keys();
+                while (it.hasNext()) {
+                    String k = it.next();
+                    if (hk.equalsIgnoreCase(k)) {
+                        hv = sig.optString(k, "");
+                        if (!hv.isEmpty()) break;
+                    }
+                }
+            }
+            if (hv.isEmpty()) throw new IOException("汽水签名缺少 " + hk);
+            headers.put(hk, hv);
+        }
+        String msToken = sig.optString("ms_token", "");
+        if (!msToken.isEmpty()) urlBuf.append("&msToken=").append(urlEncode(msToken));
+        String aBogus = sig.optString("a_bogus", "");
+        if (!aBogus.isEmpty()) urlBuf.append("&a_bogus=").append(urlEncode(aBogus));
+
+        String respText = payload != null
+            ? httpPost(urlBuf.toString(), bodyStr, headers)
+            : httpGet(urlBuf.toString(), headers);
+        if (respText == null || respText.trim().isEmpty()) throw new IOException("汽水接口返回空响应");
+        return new JSONObject(respText);
+    }
+
+    private JSONArray parseQishuiSearchPlaylists(JSONArray flat) {
+        JSONArray out = new JSONArray();
+        Set<String> seen = new HashSet<>();
+        for (int i = 0; i < flat.length(); i++) {
+            JSONObject row = flat.optJSONObject(i);
+            JSONObject ent = row != null ? row.optJSONObject("entity") : null;
+            JSONObject pl = ent != null ? ent.optJSONObject("playlist") : (row != null ? row.optJSONObject("playlist") : null);
+            if (pl == null) continue;
+            String id = pl.optString("id", "");
+            String name = firstNonEmpty(pl.optString("title"), pl.optString("name"));
+            if (id.isEmpty() || name.isEmpty() || !seen.add(id)) continue;
+            try {
+                JSONObject p = new JSONObject();
+                p.put("id", id);
+                p.put("platform", "qishui");
+                p.put("name", name);
+                p.put("coverUrl", qishuiCoverUrl(pl));
+                p.put("trackCount", pl.optInt("count_tracks", pl.optInt("track_count", 0)));
+                out.put(p);
+            } catch (Exception ignored) {}
+        }
+        return out;
+    }
+
+    private JSONArray parseQishuiSearchAlbums(JSONArray flat) {
+        JSONArray out = new JSONArray();
+        Set<String> seen = new HashSet<>();
+        for (int i = 0; i < flat.length(); i++) {
+            JSONObject row = flat.optJSONObject(i);
+            JSONObject ent = row != null ? row.optJSONObject("entity") : null;
+            JSONObject al = ent != null ? ent.optJSONObject("album") : (row != null ? row.optJSONObject("album") : null);
+            if (al == null) continue;
+            String id = al.optString("id", "");
+            String name = al.optString("name", "");
+            if (id.isEmpty() || name.isEmpty() || !seen.add(id)) continue;
+            try {
+                JSONObject a = new JSONObject();
+                a.put("id", id);
+                a.put("platform", "qishui");
+                a.put("name", name);
+                a.put("picUrl", qishuiCoverUrl(al));
+                JSONArray arts = al.optJSONArray("artists");
+                String artistName = (arts != null && arts.length() > 0 && arts.optJSONObject(0) != null)
+                    ? arts.optJSONObject(0).optString("name", "") : "";
+                a.put("artist", new JSONObject().put("name", artistName));
+                out.put(a);
+            } catch (Exception ignored) {}
+        }
+        return out;
+    }
+
+    private JSONArray parseQishuiSearchArtists(JSONArray flat) {
+        JSONArray out = new JSONArray();
+        Set<String> seen = new HashSet<>();
+        for (int i = 0; i < flat.length(); i++) {
+            JSONObject row = flat.optJSONObject(i);
+            JSONObject ent = row != null ? row.optJSONObject("entity") : null;
+            JSONObject ar = ent != null ? ent.optJSONObject("artist") : (row != null ? row.optJSONObject("artist") : null);
+            if (ar == null) continue;
+            String id = ar.optString("id", "");
+            String name = ar.optString("name", "");
+            if (id.isEmpty() || name.isEmpty() || !seen.add(id)) continue;
+            try {
+                JSONObject a = new JSONObject();
+                a.put("id", id);
+                a.put("platform", "qishui");
+                a.put("name", name);
+                Object av = ar.opt("url_avatar");
+                if (av == null) av = ar.opt("avatar_url");
+                JSONObject tmp = new JSONObject();
+                tmp.put("url_cover", av);
+                a.put("picUrl", qishuiCoverUrl(tmp));
+                out.put(a);
+            } catch (Exception ignored) {}
+        }
+        return out;
+    }
+
+    private ResolvedAudio resolveQishuiAudio(String trackId, String requestedQuality) throws Exception {
+        String cookie = activeQishuiCookie();
+        List<JSONObject> streams = new ArrayList<>();
+        // 1. 已登录时优先走签名 PC track_v2，获取极高/无损/Hi-Res 全量流
+        if (!cookie.isEmpty()) {
+            try {
+                JSONObject body = new JSONObject();
+                body.put("track_id", trackId);
+                body.put("media_type", "track");
+                body.put("queue_type", "favorite_track_playlist");
+                body.put("scene_name", "library");
+                JSONObject signedResp = qishuiSignedPcRequest("/luna/pc/track_v2", null, body);
+                extractQishuiStreamsFromTrackResp(signedResp, streams);
+            } catch (Exception ignored) {}
+        }
+        // 2. 补充网页 track_v2 流（兜底及未加密流）
+        try {
+            Map<String, String> headers = new LinkedHashMap<>();
+            headers.put("User-Agent", BROWSER_UA);
+            headers.put("Referer", "https://music.douyin.com/");
+            String trackUrl = "https://api.qishui.com/luna/pc/track_v2?track_id=" + urlEncode(trackId)
+                    + "&media_type=track&aid=386088&device_platform=web&channel=pc_web";
+            JSONObject webResp = new JSONObject(httpGet(trackUrl, headers));
+            extractQishuiStreamsFromTrackResp(webResp, streams);
+        } catch (Exception ignored) {}
+
+        if (streams.isEmpty()) throw new IOException("汽水音乐暂无可用播放链接");
+
+        int targetRank = qualityRank(requestedQuality);
+        // 按档位和码率排序：优先不超过目标档位的最高档位；若无则取最低可用档位
+        List<JSONObject> under = new ArrayList<>();
+        List<JSONObject> above = new ArrayList<>();
+        for (JSONObject s : streams) {
+            int r = qualityRank(s.optString("level", "standard"));
+            if (r <= targetRank) under.add(s);
+            else above.add(s);
+        }
+        java.util.Comparator<JSONObject> byDesc = (a, b) -> {
+            int ra = qualityRank(a.optString("level", "standard"));
+            int rb = qualityRank(b.optString("level", "standard"));
+            if (ra != rb) return Integer.compare(rb, ra);
+            int ba = a.optInt("bps", 0), bb = b.optInt("bps", 0);
+            if (ba != bb) return Integer.compare(bb, ba);
+            // 同档同码率优先明文流，省去解密下载开销
+            boolean ea = !a.optString("auth", "").isEmpty();
+            boolean eb = !b.optString("auth", "").isEmpty();
+            return Boolean.compare(ea, eb);
+        };
+        java.util.Collections.sort(under, byDesc);
+        java.util.Collections.sort(above, (a, b) -> {
+            int ra = qualityRank(a.optString("level", "standard"));
+            int rb = qualityRank(b.optString("level", "standard"));
+            if (ra != rb) return Integer.compare(ra, rb);
+            return Integer.compare(b.optInt("bps", 0), a.optInt("bps", 0));
+        });
+        List<JSONObject> ordered = new ArrayList<>(under);
+        ordered.addAll(above);
+
+        Exception lastErr = null;
+        for (JSONObject s : ordered) {
+            String url = s.optString("url", "");
+            String level = s.optString("level", "standard");
+            String fmt = s.optString("format", "mp4");
+            String auth = s.optString("auth", "");
+            if (auth.isEmpty()) {
+                return new ResolvedAudio(url, level, fmt, Collections.singletonMap("User-Agent", BROWSER_UA));
+            }
+            try {
+                java.io.File dir = new java.io.File(appContext.getCacheDir(), "qishui_audio");
+                if (!dir.exists()) dir.mkdirs();
+                java.io.File cached = new java.io.File(dir, md5Hex(trackId + "|" + level + "|" + fmt + "|" + auth) + ".m4a");
+                if (!cached.exists() || cached.length() < 1024) {
+                    byte[] key = QishuiAudio.keyFromPlayAuth(auth);
+                    HttpURLConnection con = (HttpURLConnection) new URL(url).openConnection();
+                    con.setRequestProperty("User-Agent", BROWSER_UA);
+                    con.setConnectTimeout(15000);
+                    con.setReadTimeout(30000);
+                    int code = con.getResponseCode();
+                    if (code < 200 || code >= 300) {
+                        con.disconnect();
+                        throw new IOException("汽水音轨下载失败 HTTP " + code);
+                    }
+                    byte[] encBytes;
+                    try (InputStream is = con.getInputStream()) {
+                        encBytes = QishuiAudio.readAllBytes(is);
+                    } finally {
+                        con.disconnect();
+                    }
+                    QishuiAudio.decryptBytesToFile(encBytes, cached, key);
+                }
+                return new ResolvedAudio(android.net.Uri.fromFile(cached).toString(), level, "m4a", Collections.emptyMap());
+            } catch (Exception e) {
+                lastErr = e;
+            }
+        }
+        throw lastErr != null ? lastErr : new IOException("汽水音乐暂无可播放音轨");
+    }
+
+    private static void extractQishuiStreamsFromTrackResp(JSONObject resp, List<JSONObject> out) {
+        if (resp == null) return;
+        JSONObject player = resp.optJSONObject("track_player");
+        if (player == null) {
+            JSONObject seo = resp.optJSONObject("seo_track");
+            if (seo != null) player = seo.optJSONObject("track_player");
+        }
+        if (player == null) return;
+        Object model = player.opt("video_model");
+        for (int i = 0; i < 3 && model instanceof String; i++) {
+            String s = ((String) model).trim();
+            try {
+                if (s.startsWith("{")) model = new JSONObject(s);
+                else if (s.startsWith("[")) model = new JSONArray(s);
+                else break;
+            } catch (Exception e) {
+                break;
+            }
+        }
+        int before = out.size();
+        collectQishuiStreams(model, "", out, 0);
+        if (out.size() == before) {
+            String infoUrl = player.optString("url_player_info", "");
+            if (infoUrl.startsWith("https://")) {
+                try {
+                    JSONObject infoResp = new JSONObject(httpGet(infoUrl, Collections.singletonMap("User-Agent", BROWSER_UA)));
+                    JSONObject res = infoResp.optJSONObject("Result");
+                    if (res == null) res = infoResp.optJSONObject("result");
+                    JSONObject data = res != null ? res.optJSONObject("Data") : null;
+                    if (data == null && res != null) data = res.optJSONObject("data");
+                    if (data != null) {
+                        Object list = data.opt("PlayInfoList");
+                        if (list == null) list = data.opt("play_info_list");
+                        collectQishuiStreams(list, "", out, 0);
+                    }
+                } catch (Exception ignored) {}
+            }
+        }
+    }
+
+    private static void collectQishuiStreams(Object node, String inheritedAuth, List<JSONObject> out, int depth) {
+        if (node == null || depth >= 12) return;
+        if (node instanceof JSONArray) {
+            JSONArray arr = (JSONArray) node;
+            for (int i = 0; i < arr.length(); i++) collectQishuiStreams(arr.opt(i), inheritedAuth, out, depth + 1);
+            return;
+        }
+        if (!(node instanceof JSONObject)) return;
+        JSONObject obj = (JSONObject) node;
+        JSONObject meta = obj.optJSONObject("video_meta");
+        JSONObject enc = obj.optJSONObject("encrypt_info");
+        if (enc == null) enc = obj.optJSONObject("EncryptInfo");
+        if (enc == null) enc = obj.optJSONObject("encryptInfo");
+        String auth = firstNonEmpty(
+                obj.optString("play_auth"), obj.optString("PlayAuth"), obj.optString("spade_a"),
+                enc != null ? enc.optString("spade_a") : "",
+                enc != null ? enc.optString("SpadeA") : "",
+                enc != null ? enc.optString("PlayAuth") : "",
+                enc != null ? enc.optString("play_auth") : "",
+                inheritedAuth);
+        String url = firstNonEmpty(
+                obj.optString("main_url"), obj.optString("main_play_url"),
+                obj.optString("MainPlayUrl"), obj.optString("MainUrl"),
+                obj.optString("url"), obj.optString("backup_url"),
+                obj.optString("backup_play_url"), obj.optString("BackupPlayUrl"));
+        if (url.startsWith("https://")) {
+            int rawBr = obj.optInt("bitrate", obj.optInt("Bitrate", obj.optInt("BitRate",
+                    meta != null ? meta.optInt("bitrate", meta.optInt("real_bitrate", 0)) : 0)));
+            int bps = rawBr > 0 ? (rawBr < 10_000 ? rawBr * 1000 : rawBr) : 0;
+            String rawQ = firstNonEmpty(obj.optString("quality"), obj.optString("Quality"),
+                    obj.optString("definition"), meta != null ? meta.optString("quality") : "",
+                    obj.optString("gear_des_key"));
+            String fmt = firstNonEmpty(obj.optString("codec_type"), meta != null ? meta.optString("codec_type") : "",
+                    obj.optString("format"), obj.optString("Format"), obj.optString("vtype"), "mp4").toLowerCase(Locale.ROOT);
+            String level = mapQishuiStreamQuality(rawQ, fmt, bps);
+            try {
+                JSONObject item = new JSONObject();
+                item.put("url", url);
+                item.put("level", level);
+                item.put("format", fmt);
+                item.put("bps", bps);
+                item.put("auth", auth);
+                out.add(item);
+            } catch (Exception ignored) {}
+        }
+        Iterator<String> keys = obj.keys();
+        while (keys.hasNext()) {
+            Object child = obj.opt(keys.next());
+            if (child instanceof JSONObject || child instanceof JSONArray) {
+                collectQishuiStreams(child, auth, out, depth + 1);
+            }
+        }
     }
 
     private static String scopePrefix(String platform) {

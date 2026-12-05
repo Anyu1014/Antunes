@@ -645,6 +645,18 @@ final class BodianMusicAPI {
         if text.hasPrefix("http://"), text.firstMatch(of: #/^http://[\w-]+\.kuwo\.cn//#) != nil {
             text = "https://" + text.dropFirst("http://".count)
         }
+        if text.contains("kuwo.cn/") {
+            text = text.replacingOccurrences(
+                of: #"_(?:120|150|180|240|300)(\.(?:jpg|jpeg|png|webp))(?:\?|$)"#,
+                with: "_700$1",
+                options: [.regularExpression, .caseInsensitive]
+            )
+            text = text.replacingOccurrences(
+                of: #"(/star/(?:albumcover|starheads))/(?:120|150|180|240|300)/"#,
+                with: "$1/500/",
+                options: [.regularExpression, .caseInsensitive]
+            )
+        }
         return URL(string: text)
     }
 
@@ -675,8 +687,11 @@ final class BodianMusicAPI {
     nonisolated static func playlist(_ item: [String: Any], source: Int? = nil, ownerID: String? = nil) -> ProviderPlaylist? {
         guard let id = idString(item["id"]) else { return nil }
         let resolved = source ?? int(item["sourceType"]) ?? 4
-        var playlist = ProviderPlaylist(id: Int(id) ?? 0, name: string(item["name"]), coverURL: coverURL(item["pic"]),
+        var playlist = ProviderPlaylist(id: Int(id) ?? 0, name: string(item["name"]), coverURL: coverURL(item["pic700"] ?? item["pic500"] ?? item["pic300"] ?? item["pic"]),
                                         trackCount: int(item["musicCount"]) ?? int(item["musicCnt"]) ?? 0, source: .bodian)
+        if let plays = int(item["playNum"]) ?? int(item["playCount"]) ?? int(item["play_count"]), plays > 0 {
+            playlist.playCount = plays
+        }
         playlist.bodian = BodianPlaylistReference(playlistID: id, source: resolved)
         playlist.ownerID = ownerID ?? idString(item["creatorId"])
         return playlist

@@ -990,17 +990,31 @@ final class QishuiMusicAPI: ObservableObject {
     static func number(_ value: Any?) -> Double { (value as? NSNumber)?.doubleValue ?? Double(value as? String ?? "") ?? 0 }
     static func boolean(_ value: Any?) -> Bool { ["1", "true"].contains(string(value).lowercased()) }
     static func imageURL(_ value: Any?) -> String {
-        if let text = value as? String { return text }
-        guard let object = value as? [String: Any] else { return (value as? [String])?.first ?? "" }
-        let uri = string(object["uri"])
-        let template = string(object["template_prefix"])
-        if !uri.isEmpty, !template.isEmpty, !uri.contains("://") {
-            return "https://p3-luna.douyinpic.com/img/\(uri)~\(template)-resize:960:960.png"
+        let raw: String
+        if let text = value as? String {
+            raw = text
+        } else if let object = value as? [String: Any] {
+            let uri = string(object["uri"])
+            let template = string(object["template_prefix"])
+            if !uri.isEmpty, !template.isEmpty, !uri.contains("://") {
+                return "https://p3-luna.douyinpic.com/img/\(uri)~\(template)-resize:960:960.png"
+            }
+            if let urls = object["urls"] as? [String], let first = urls.first(where: { !$0.isEmpty }) {
+                raw = uri.isEmpty || first.contains(uri) || !first.hasSuffix("/") ? first : first + uri
+            } else {
+                raw = string(object["url"] ?? object["uri"])
+            }
+        } else {
+            raw = (value as? [String])?.first ?? ""
         }
-        if let urls = object["urls"] as? [String], let first = urls.first(where: { !$0.isEmpty }) {
-            return uri.isEmpty || first.contains(uri) || !first.hasSuffix("/") ? first : first + uri
+        if raw.contains("douyinpic.com/") {
+            return raw.replacingOccurrences(
+                of: #"-resize:(?:[1-5]\d{2}):(?:[1-5]\d{2})"#,
+                with: "-resize:960:960",
+                options: .regularExpression
+            )
         }
-        return string(object["url"] ?? object["uri"])
+        return raw
     }
 
     enum Host: String { case app = "https://beta-luna.douyin.com", pc = "https://api.qishui.com" }

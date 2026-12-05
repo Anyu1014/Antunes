@@ -678,7 +678,7 @@ final class KugouMusicAPI {
                 guard !id.isEmpty, !name.isEmpty, seen.insert(id).inserted else { continue }
                 let cover = Self.normalizeURL(
                     Self.string(item["Avatar"] ?? item["avatar"] ?? item["pic"] ?? item["imgurl"] ?? item["img_url"] ?? item["author_pic"])
-                        .replacingOccurrences(of: "{size}", with: "400")
+                        .replacingOccurrences(of: "{size}", with: "720")
                 )
                 result.append(ProviderArtist(
                     id: id,
@@ -938,7 +938,7 @@ final class KugouMusicAPI {
                 let id = Self.string(item["albumid"])
                 let name = Self.clean(Self.string(item["albumname"]))
                 guard Int64(id) ?? 0 > 0, !name.isEmpty, seen.insert(id).inserted else { continue }
-                let cover = Self.normalizeURL(Self.string(item["imgurl"]).replacingOccurrences(of: "{size}", with: "400"))
+                let cover = Self.normalizeURL(Self.string(item["imgurl"]).replacingOccurrences(of: "{size}", with: "720"))
                 let date = Self.string(item["publishtime"])
                 result.append(ProviderAlbum(
                     id: id, name: name,
@@ -979,7 +979,7 @@ final class KugouMusicAPI {
             let id = Self.string(item["singerid"])
             let name = Self.clean(Self.string(item["singername"]))
             guard Int(id) ?? 0 > 0, !name.isEmpty, seen.insert(id).inserted else { return nil }
-            let cover = Self.normalizeURL(Self.string(item["imgurl"]).replacingOccurrences(of: "{size}", with: "400"))
+            let cover = Self.normalizeURL(Self.string(item["imgurl"]).replacingOccurrences(of: "{size}", with: "720"))
             return ProviderArtist(id: id, name: name, coverURL: URL(string: cover), source: .kugou)
         }.prefix(max(limit, 1)))
     }
@@ -1006,7 +1006,7 @@ final class KugouMusicAPI {
             let name = Self.string(item["rankname"] ?? item["name"])
             guard !name.isEmpty else { return nil }
             let cover = Self.normalizeURL(Self.string(item["album_img_9"] ?? item["img_9"] ?? item["imgurl"])
-                .replacingOccurrences(of: "{size}", with: "400")
+                .replacingOccurrences(of: "{size}", with: "720")
             )
             return KugouTopInfo(
                 id: id,
@@ -1034,7 +1034,7 @@ final class KugouMusicAPI {
             guard id > 0, !name.isEmpty, seen.insert(id).inserted else { return nil }
             let cover = Self.normalizeURL(
                 Self.string(item["imgurl"] ?? item["img_url"] ?? item["img_9"] ?? item["album_img_9"] ?? item["cover"])
-                    .replacingOccurrences(of: "{size}", with: "400")
+                    .replacingOccurrences(of: "{size}", with: "720")
             )
             return KugouTopInfo(
                 id: id,
@@ -1050,11 +1050,13 @@ final class KugouMusicAPI {
         // The KMR endpoint may cap a response at roughly 20 rows regardless of
         // pagesize, so a single request silently truncates chart details.
         let pageSize = min(max(target, 1), 100)
-        let pageCount = max(1, min(50, Int(ceil(Double(target) / 30.0)) + 2))
         var songs: [ProviderSong] = []
         var seen = Set<String>()
+        var page = 1
+        var fetched = 0
+        var expected = 0
 
-        for page in 1...pageCount {
+        while true {
             let response = try await upstreamRequest(
                 "/openapi/kmr/v2/rank/audio",
                 method: "POST",
@@ -1075,8 +1077,13 @@ final class KugouMusicAPI {
                 response.json,
                 names: ["songs", "songlist", "list", "info", "data", "audio"]
             )
+            expected = max(expected, Self.int(response.json["total"] ?? (response.json["data"] as? [String: Any])?["total"]))
+            if rows.isEmpty {
+                guard expected <= fetched else { throw ProviderRequestError.decoding("酷狗排行榜歌曲未完整返回，请重试") }
+                break
+            }
             let batch = rows.compactMap(Self.mapCompleteTrack)
-            if batch.isEmpty { break }
+            guard !batch.isEmpty else { throw ProviderRequestError.decoding("酷狗排行榜歌曲格式异常") }
 
             let before = songs.count
             for song in batch where seen.insert(song.identityKey).inserted {
@@ -1085,57 +1092,36 @@ final class KugouMusicAPI {
             }
             // Some server-side chart variants repeat page one when they do not
             // support pagination. Stop instead of issuing identical requests.
-            if songs.count == before { break }
+            if songs.count == before { throw ProviderRequestError.decoding("酷狗排行榜分页重复，请重试") }
+            fetched += rows.count
+            if expected > 0 && fetched >= expected { break }
+            page += 1
         }
 
         return Array(songs.prefix(target))
     }
 
     /// 酷狗官方排行榜歌曲。
-    func rankSongs(rankID: Int, limit: Int = 100) async throws -> [ProviderSong] {
-        let target = max(limit, 1)
-        let upstream = (try? await upstreamRankSongs(rankID: rankID, limit: target)) ?? []
-        if !upstream.isEmpty {
-        }
-
-        // Keep the KMR order, but use the other official endpoints to fill a
-        // short page. This handles chart variants that expose only 20-22 rows
-        // through one of the APIs.
-        var merged = upstream
-        if merged.count < target,
-           let official = try? await officialWebRankSongs(rankID: rankID, limit: target),
-           !official.isEmpty {
-            merged = Self.mergeRankSongs(primary: merged, fallback: official, limit: target)
-        }
-
-        if merged.count < target,
-           let mobile = try? await mobileRankSongs(rankID: rankID, limit: target),
+    func rankSongs(rankID: Int) async throws -> [ProviderSong] {
+        let upstream = try await upstreamRankSongs(rankID: rankID, limit: Int.max)
+        guard !upstream.isEmpty else { throw ProviderRequestError.decoding("酷狗排行榜歌曲为空") }
+        if upstream.contains(where: { $0.coverURL == nil }),
+           let mobile = try? await mobileRankSongs(rankID: rankID, limit: upstream.count),
            !mobile.isEmpty {
-            merged = Self.mergeRankSongs(primary: merged, fallback: mobile, limit: target)
+            return Self.mergeRankCovers(primary: upstream, fallback: mobile)
         }
-
-        if merged.isEmpty {
-            throw ProviderRequestError.decoding("酷狗排行榜歌曲为空")
-        }
-
-        // If the main source has rows but missing covers, enrich them without
-        // changing the order or the song metadata selected above.
-        if merged.contains(where: { $0.coverURL == nil }),
-           let mobile = try? await mobileRankSongs(rankID: rankID, limit: target),
-           !mobile.isEmpty {
-            merged = Self.mergeRankCovers(primary: merged, fallback: mobile)
-        }
-        return Array(merged.prefix(target))
+        return upstream
     }
 
     private func mobileRankSongs(rankID: Int, limit: Int) async throws -> [ProviderSong] {
         let target = max(limit, 1)
         let pageSize = min(max(target, 1), 100)
-        let pageCount = max(1, min(50, Int(ceil(Double(target) / 20.0)) + 2))
         var songs: [ProviderSong] = []
         var seen = Set<String>()
+        var page = 1
+        var fetched = 0
 
-        for page in 1...pageCount {
+        while true {
             var components = URLComponents(string: "https://m.kugou.com/rank/info")!
             components.queryItems = [
                 URLQueryItem(name: "rankid", value: "\(rankID)"),
@@ -1145,16 +1131,26 @@ final class KugouMusicAPI {
             ]
             guard let url = components.url else { throw ProviderRequestError.unknown("酷狗排行榜地址无效") }
             let json = try await getJSON(url, ua: Self.browserUA)
-            let rows = (json["songs"] as? [String: Any])?["list"] as? [[String: Any]] ?? []
+            guard let container = json["songs"] as? [String: Any], let rows = container["list"] as? [[String: Any]] else {
+                throw ProviderRequestError.decoding("酷狗排行榜数据格式异常")
+            }
+            let total = Self.int(container["total"])
+            if rows.isEmpty {
+                guard total <= fetched else { throw ProviderRequestError.decoding("酷狗排行榜歌曲未完整返回，请重试") }
+                break
+            }
             let batch = rows.compactMap(Self.mapCompleteTrack)
-            if batch.isEmpty { break }
+            guard !batch.isEmpty else { throw ProviderRequestError.decoding("酷狗排行榜歌曲格式异常") }
 
             let before = songs.count
             for song in batch where seen.insert(song.identityKey).inserted {
                 songs.append(song)
                 if songs.count >= target { return Array(songs.prefix(target)) }
             }
-            if songs.count == before { break }
+            if songs.count == before { throw ProviderRequestError.decoding("酷狗排行榜分页重复，请重试") }
+            fetched += rows.count
+            if total > 0 && fetched >= total { break }
+            page += 1
         }
 
         return Array(songs.prefix(target))
@@ -1179,15 +1175,18 @@ final class KugouMusicAPI {
             let name = Self.string(item["specialname"] ?? item["name"] ?? item["title"])
             guard !name.isEmpty else { return nil }
             let cover = Self.normalizeURL(Self.string(item["imgurl"] ?? item["pic"] ?? item["cover"])
-                .replacingOccurrences(of: "{size}", with: "400")
+                .replacingOccurrences(of: "{size}", with: "720")
             )
-            return ProviderPlaylist(
+            var playlist = ProviderPlaylist(
                 id: id,
                 name: name,
                 coverURL: URL(string: cover),
                 trackCount: Self.int(item["songcount"] ?? item["song_count"]),
                 source: .kugou
             )
+            let plays = Self.int(item["playcount"] ?? item["play_count"] ?? item["total_play_count"])
+            if plays > 0 { playlist.playCount = plays }
+            return playlist
         }
     }
 
@@ -1301,7 +1300,7 @@ final class KugouMusicAPI {
             guard groups.count >= 5 else { return nil }
             let id = Int(groups[1]) ?? 0
             guard id > 0, seen.insert(id).inserted else { return nil }
-            let cover = Self.normalizeURL(groups[4].replacingOccurrences(of: "{size}", with: "400"))
+            let cover = Self.normalizeURL(groups[4].replacingOccurrences(of: "{size}", with: "720"))
             var playlist = ProviderPlaylist(
                 id: id,
                 name: Self.clean(Self.htmlDecode(groups[2])),
@@ -1382,9 +1381,9 @@ final class KugouMusicAPI {
 
     private func publicPlaylistSongs(globalID: String) async throws -> [ProviderSong] {
         let pageSize = 200
-        let maxSongs = 10_000
         var rows: [[String: Any]] = []
-        while rows.count < maxSongs {
+        var seenPages = Set<Data>()
+        while true {
             let response = try await upstreamRequest("/pubsongs/v2/get_other_list_file_nofilt", params: [
                 "global_collection_id": globalID, "begin_idx": String(rows.count),
                 "pagesize": String(pageSize), "area_code": "1", "plat": "1", "type": "1",
@@ -1400,10 +1399,12 @@ final class KugouMusicAPI {
                 guard total <= rows.count else { throw ProviderRequestError.decoding("酷狗歌单歌曲未完整返回，请重试") }
                 break
             }
+            let fingerprint = try JSONSerialization.data(withJSONObject: page, options: [.sortedKeys])
+            guard seenPages.insert(fingerprint).inserted else { throw ProviderRequestError.decoding("酷狗歌单分页重复，请重试") }
             rows.append(contentsOf: page)
             if total > 0 ? rows.count >= total : page.count < pageSize { break }
         }
-        return rows.prefix(maxSongs).compactMap(Self.mapCloudPlaylistTrack)
+        return rows.compactMap(Self.mapCloudPlaylistTrack)
     }
 
     func playlistSongs(listID: Int, cloud: Bool = false) async throws -> [ProviderSong] {
@@ -1424,7 +1425,7 @@ final class KugouMusicAPI {
         var all: [[String: Any]] = []
         var page = 1
         let pageSize = 200
-        let maxSongs = 10_000
+        var seenPages = Set<Data>()
         repeat {
             let body: [String: Any] = [
                 "listid": pid,
@@ -1441,14 +1442,13 @@ final class KugouMusicAPI {
             let json = try await cloudlistRequest("/v4/get_list_all_file", params: ["listid": pid, "page": "\(page)", "pagesize": "200"], data: body)
             try Self.validatePlaylistMutation(json)
             let pageTracks = Self.deepArrays(json, names: ["songs", "songlist", "list", "info", "files", "data"])
+            if pageTracks.isEmpty { break }
+            let fingerprint = try JSONSerialization.data(withJSONObject: pageTracks, options: [.sortedKeys])
+            guard seenPages.insert(fingerprint).inserted else { throw ProviderRequestError.decoding("酷狗歌单分页重复，请重试") }
             all.append(contentsOf: pageTracks)
-            if all.count >= maxSongs { break }
             if pageTracks.count < pageSize { break }
             page += 1
-        } while page <= maxSongs / pageSize
-        if all.count > maxSongs {
-            all = Array(all.prefix(maxSongs))
-        }
+        } while true
         return all
             .sorted { (Self.int($0["fsort"] ?? $0["sort"] ?? $0["position"]) ) < (Self.int($1["fsort"] ?? $1["sort"] ?? $1["position"])) }
     }
@@ -2774,10 +2774,18 @@ final class KugouMusicAPI {
         }
     }
 
-    private static func normalizeURL(_ value: String) -> String {
-        if value.hasPrefix("//") { return "https:" + value }
-        if value.hasPrefix("http://") { return "https://" + String(value.dropFirst("http://".count)) }
-        return value
+    static func normalizeURL(_ value: String) -> String {
+        var result = value.replacingOccurrences(of: "{size}", with: "1000")
+        if result.hasPrefix("//") { result = "https:" + result }
+        else if result.hasPrefix("http://") { result = "https://" + String(result.dropFirst("http://".count)) }
+        if result.contains("kugou.com/") || result.contains("kgimg.com/") {
+            result = result.replacingOccurrences(
+                of: #"/(?:100|120|150|200|240|300|400|480|720)/"#,
+                with: "/1000/",
+                options: .regularExpression
+            )
+        }
+        return result
     }
 
     private static func htmlDecode(_ value: String) -> String {
@@ -2813,6 +2821,8 @@ final class KugouMusicAPI {
 
     static func mapCompleteTrack(_ raw: [String: Any]) -> ProviderSong? {
         var normalized = raw
+        let audio = raw["audio_info"] as? [String: Any] ?? [:]
+        let album = raw["album_info"] as? [String: Any] ?? [:]
         if normalized["singername"] == nil,
            let authors = raw["authors"] as? [[String: Any]] {
             let names = authors.compactMap { author -> String? in
@@ -2824,14 +2834,14 @@ final class KugouMusicAPI {
         normalized["songname"] = raw["SongName"] ?? raw["OriSongName"] ?? raw["songname"] ?? raw["FileName"]
         normalized["filename"] = raw["FileName"] ?? raw["SongName"] ?? raw["filename"]
         normalized["singername"] = raw["SingerName"] ?? raw["singername"] ?? normalized["singername"]
-        normalized["album_name"] = raw["AlbumName"] ?? raw["album_name"]
-        normalized["hash"] = raw["FileHash"] ?? raw["Hash"] ?? raw["hash"]
+        normalized["album_name"] = raw["AlbumName"] ?? raw["album_name"] ?? album["album_name"]
+        normalized["hash"] = raw["FileHash"] ?? raw["Hash"] ?? raw["hash"] ?? audio["hash_128"]
         normalized["album_audio_id"] = raw["AlbumAudioID"] ?? raw["MixSongID"] ?? raw["album_audio_id"] ?? raw["albumAudioId"]
         normalized["mixsongid"] = raw["MixSongID"] ?? raw["mixsongid"] ?? raw["mix_song_id"]
         normalized["audio_id"] = raw["audio_id"] ?? raw["Audioid"] ?? raw["audioid"] ?? raw["encrypt_id"]
         normalized["album_id"] = raw["AlbumID"] ?? raw["album_id"]
         normalized["duration"] = raw["Duration"] ?? raw["duration"] ?? raw["timeLen"] ?? raw["timelength"]
-        normalized["album_sizable_cover"] = raw["Image"] ?? raw["ImageUrl"] ?? raw["AlbumImg"] ?? raw["album_sizable_cover"]
+        normalized["album_sizable_cover"] = raw["Image"] ?? raw["ImageUrl"] ?? raw["AlbumImg"] ?? raw["album_sizable_cover"] ?? album["sizable_cover"]
         normalized["pay_type"] = raw["PayType"] ?? raw["Privilege"] ?? raw["pay_type"]
         normalized["feetype"] = raw["FeeType"] ?? raw["feetype"]
         normalized["privilege"] = raw["Privilege"] ?? raw["privilege"]
@@ -2844,9 +2854,11 @@ final class KugouMusicAPI {
         let id = int(raw["listid"] ?? raw["id"] ?? raw["global_collection_id"] ?? raw["specialid"])
         guard id > 0 else { return nil }
         let name = string(raw["name"] ?? raw["listname"] ?? raw["list_name"] ?? raw["specialname"] ?? raw["title"])
-        let cover = string(raw["pic"] ?? raw["img"] ?? raw["cover"] ?? raw["sizable_cover"] ?? raw["list_pic"]).replacingOccurrences(of: "{size}", with: "240")
+        let cover = normalizeURL(string(raw["pic"] ?? raw["img"] ?? raw["cover"] ?? raw["sizable_cover"] ?? raw["list_pic"]))
         let count = int(raw["count"] ?? raw["song_count"] ?? raw["total"] ?? raw["file_count"] ?? raw["songcount"])
         var item = ProviderPlaylist(id: id, name: name.isEmpty ? "酷狗歌单" : name, coverURL: URL(string: cover), trackCount: count, source: .kugou)
+        let plays = int(raw["playcount"] ?? raw["play_count"] ?? raw["total_play_count"])
+        if plays > 0 { item.playCount = plays }
         item.kugouGlobalCollectionID = string(raw["global_collection_id"] ?? raw["collection_id"])
         item.kugouCreateUserID = string(raw["list_create_userid"] ?? raw["create_userid"] ?? raw["userid"])
         item.kugouCreateListID = string(raw["list_create_listid"] ?? raw["create_listid"])
@@ -2888,7 +2900,6 @@ final class KugouMusicAPI {
         let album = string(raw["album_name"] ?? raw["albumname"] ?? raw["album"] ?? (raw["albuminfo"] as? [String: Any])?["name"])
         let cover = normalizeURL(
             string(raw["pic"] ?? raw["img"] ?? raw["image"] ?? raw["cover"] ?? raw["album_sizable_cover"] ?? raw["sizable_cover"] ?? trans["union_cover"])
-                .replacingOccurrences(of: "{size}", with: "300")
         )
         let durRaw = double(raw["timelength"] ?? raw["time_length"] ?? raw["timelen"] ?? raw["duration"] ?? raw["interval"])
         let seconds = durRaw > 1000 ? durRaw / 1000.0 : durRaw
@@ -3321,7 +3332,7 @@ extension KugouMusicAPI {
             let id = string(row["singerid"] ?? row["singer_id"] ?? row["userid"])
             let name = clean(string(row["nickname"] ?? row["singername"] ?? row["name"]))
             guard !id.isEmpty, id != "0", !name.isEmpty, seen.insert(id).inserted else { return nil }
-            let cover = string(row["k_pic"] ?? row["pic"] ?? row["avatar"]).replacingOccurrences(of: "{size}", with: "240")
+            let cover = normalizeURL(string(row["k_pic"] ?? row["pic"] ?? row["avatar"]))
             return ProviderArtist(id: id, name: name, coverURL: URL(string: cover), source: .kugou)
         }
     }

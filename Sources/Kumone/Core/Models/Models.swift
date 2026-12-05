@@ -373,6 +373,8 @@ struct SongURLData: Decodable, Hashable {
             } else {
                 inferred = .exhigh
             }
+        } else if rawLevel == "lossless" {
+            inferred = .lossless
         } else if br >= 256_000 || rawLevel == "exhigh" {
             inferred = .exhigh
         } else if br >= 160_000 || rawLevel == "higher" {

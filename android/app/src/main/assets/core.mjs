@@ -34,10 +34,37 @@ export function imageURL(value, size = 384) {
 }
 export function track(raw) {
   const t = raw.simpleSong || raw.song || raw;
-  const out = {id:Number(t.id),name:t.name||'未知歌曲',artist:t.artist||((t.ar||t.artists||[]).map(a=>a.name).join(' / ')),artists:t.ar||t.artists||[],album:t.al||t.album||{},cover:t.cover||(t.al||t.album||{}).picUrl||'',duration:Number(t.dt||t.duration||0),fee:Number(t.fee||0)};
-  if(t.platform)out.platform=t.platform;
-  if(t.mid)out.mid=t.mid;
-  if(t.mediaMid)out.mediaMid=t.mediaMid;
+  const rawArtists = t.ar ?? t.artists;
+  const artistList = Array.isArray(rawArtists)
+    ? rawArtists
+    : (typeof rawArtists === 'string' && rawArtists.trim()
+      ? rawArtists.split(/\s*[\/、,]\s*/).filter(Boolean).map(name => ({ name }))
+      : []);
+  const artistText = t.artist || (typeof rawArtists === 'string' ? rawArtists : artistList.map(a => a?.name || '').filter(Boolean).join(' / '));
+  const rawAlbum = t.al ?? t.album;
+  const albumObj = rawAlbum && typeof rawAlbum === 'object'
+    ? rawAlbum
+    : (typeof rawAlbum === 'string' && rawAlbum ? { name: rawAlbum } : {});
+  const out = {
+    id: Number(t.id),
+    name: t.name || '未知歌曲',
+    artist: artistText || '未知歌手',
+    artists: artistList,
+    album: albumObj,
+    cover: t.cover || t.coverUrl || t.picUrl || albumObj.picUrl || '',
+    duration: Number(t.dt || t.duration || 0),
+    fee: Number(t.fee || 0),
+  };
+  if (t.platform) out.platform = t.platform;
+  if (t.mid) out.mid = t.mid;
+  if (t.mediaMid) out.mediaMid = t.mediaMid;
+  if (t.kugouHash) out.kugouHash = t.kugouHash;
+  if (t.kugouAlbumAudioId) out.kugouAlbumAudioId = t.kugouAlbumAudioId;
+  if (t.kugouAlbumId) out.kugouAlbumId = t.kugouAlbumId;
+  if (t.kugouCloudAudioId) out.kugouCloudAudioId = t.kugouCloudAudioId;
+  if (t.kugouCloudName) out.kugouCloudName = t.kugouCloudName;
+  if (t.musicId) out.musicId = t.musicId;
+  if (t.qishuiTrackId) out.qishuiTrackId = t.qishuiTrackId;
   return out;
 }
 export function uniqueTracks(items) { const seen=new Set(); return items.map(track).filter(t=>Number.isSafeInteger(t.id)&&t.id>0&&!seen.has(t.id)&&seen.add(t.id)); }
@@ -77,9 +104,9 @@ export function parseVerbatim(text) {
 export function currentLyric(lines, ms) { let i=-1;for(let n=0;n<lines.length&&lines[n].at<=ms;n++)i=n;return i; }
 export const categories=['全部','推荐歌单','精品歌单','排行榜','官方','华语','流行','摇滚','民谣','电子','轻音乐','说唱','爵士','古典','影视原声','ACG','古风','怀旧','治愈','放松','伤感','快乐','学习','工作','运动','驾车','夜晚'];
 
-export function navigationTabs(prefs) {
+export function navigationTabs(prefs, exploreLabel = '精选') {
   const all = [
-    ['home','推荐','home','showHome'], ['explore','精选','grid','showExplore'],
+    ['home','推荐','home','showHome'], ['explore',exploreLabel,'grid','showExplore'],
     ['fm','漫游','fm','showFM'], ['search','搜索','search','showSearch'],
     ['library','我的','user','showLibrary']
   ];

@@ -348,7 +348,7 @@ struct PlaylistDetailView: View {
 
     private func gradientContent(_ detail: PlaylistDetail, width: CGFloat, style: CollectionGradientStyle, landscapeLeftWidth: CGFloat?, search: (() -> Void)?) -> some View {
         GradientCollectionPage(
-            width: width, landscapeLeftWidth: landscapeLeftWidth, coverURL: detail.coverImgUrl?.resizedImageURL(960),
+            width: width, landscapeLeftWidth: landscapeLeftWidth, coverURL: detail.coverImgUrl?.resizedImageURL(1200),
             style: style,
             portraitSquareCover: true,
             title: isLikedList ? String(localized: "我喜欢的音乐") : detail.name,
@@ -364,7 +364,7 @@ struct PlaylistDetailView: View {
                 selectionBar(detail)
             } else {
                 HStack(spacing: 10) {
-                    Text("\(detail.trackCount) 首 · \(Formatters.playCount(detail.playCount)) 次播放")
+                    Text(detail.playCount > 0 ? "\(detail.trackCount) 首 · \(Formatters.playCount(detail.playCount)) 次播放" : "\(detail.trackCount) 首")
                         .font(.footnote).foregroundStyle(.secondary).lineLimit(1)
                     Spacer(minLength: 4)
                     selectToggleButton()
@@ -663,7 +663,7 @@ struct PlaylistDetailView: View {
         let needsDescription = isOwnPlaylist && (detail.description ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         return VStack(alignment: .leading, spacing: 14) {
             HStack(alignment: .top, spacing: 14) {
-                CachedAsyncImage(url: detail.coverImgUrl?.resizedImageURL(384), animated: false) {
+                CachedAsyncImage(url: detail.coverImgUrl?.resizedImageURL(512), animated: false) {
                     // 占位不要画音符图标：图标出现再消失才叫「闪」，纯色块过渡看不出来。
                     RoundedRectangle(cornerRadius: Theme.Radius.standard, style: .continuous)
                         .fill(Color.primary.opacity(0.06))
@@ -692,7 +692,7 @@ struct PlaylistDetailView: View {
                         }
                     }
 
-                    Text("\(detail.trackCount) 首 · \(Formatters.playCount(detail.playCount)) 次播放")
+                    Text(detail.playCount > 0 ? "\(detail.trackCount) 首 · \(Formatters.playCount(detail.playCount)) 次播放" : "\(detail.trackCount) 首")
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                 }
@@ -872,7 +872,7 @@ struct PlaylistDetailView: View {
 
     private func regularHeader(_ detail: PlaylistDetail) -> some View {
         HStack(alignment: .bottom, spacing: 24) {
-            CachedAsyncImage(url: detail.coverImgUrl?.resizedImageURL(512), animated: false)
+            CachedAsyncImage(url: detail.coverImgUrl?.resizedImageURL(768), animated: false)
                 .frame(width: 200, height: 200)
                 .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.large, style: .continuous))
                 .shadow(color: .black.opacity(0.25), radius: 16, y: 8)
@@ -902,7 +902,12 @@ struct PlaylistDetailView: View {
                     }
                 }
 
-                Text("\(detail.trackCount) 首 · \(Formatters.playCount(detail.playCount)) 次播放 · 更新于 \(Formatters.date(fromMS: detail.updateTime))")
+                Text({
+                    var parts = ["\(detail.trackCount) 首"]
+                    if detail.playCount > 0 { parts.append("\(Formatters.playCount(detail.playCount)) 次播放") }
+                    if detail.updateTime > 0 { parts.append("更新于 \(Formatters.date(fromMS: detail.updateTime))") }
+                    return parts.joined(separator: " · ")
+                }())
                     .font(.system(size: 11.5))
                     .foregroundStyle(.tertiary)
 

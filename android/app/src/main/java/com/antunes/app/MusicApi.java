@@ -589,6 +589,52 @@ final class MusicApi {
         }
     }
 
+    /**
+     * 取封面缩略图的像素样本（size×size 的 RGBA），供网页端算主色/渐变配色。
+     * 汽水封面 CDN（p3-luna.douyinpic.com 等）不返回 CORS 头，WebView 里 canvas 一读就被
+     * 安全策略拦掉（getImageData 抛 SecurityError），只能由原生下载后这边解码取色。
+     */
+    static JSONObject imageSamples(String url, int size) throws Exception {
+        if (url == null || url.isEmpty()) throw new IOException("缺少封面地址");
+        int edge = Math.max(2, Math.min(32, size));
+        java.net.HttpURLConnection conn = (java.net.HttpURLConnection) new java.net.URL(url).openConnection();
+        conn.setConnectTimeout(10000);
+        conn.setReadTimeout(15000);
+        conn.setRequestProperty("Referer", "https://music.163.com/");
+        byte[] bytes;
+        try (java.io.InputStream in = conn.getInputStream()) { bytes = readAllBytes(in); }
+        finally { conn.disconnect(); }
+        android.graphics.BitmapFactory.Options options = new android.graphics.BitmapFactory.Options();
+        options.inPreferredConfig = android.graphics.Bitmap.Config.ARGB_8888;
+        android.graphics.Bitmap bitmap = android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.length, options);
+        if (bitmap == null) throw new IOException("封面无法解码");
+        android.graphics.Bitmap scaled = android.graphics.Bitmap.createScaledBitmap(bitmap, edge, edge, true);
+        int[] pixels = new int[edge * edge];
+        scaled.getPixels(pixels, 0, edge, 0, 0, edge, edge);
+        JSONArray data = new JSONArray();
+        for (int pixel : pixels) {
+            data.put((pixel >> 16) & 0xff);
+            data.put((pixel >> 8) & 0xff);
+            data.put(pixel & 0xff);
+            data.put((pixel >>> 24) & 0xff);
+        }
+        JSONObject out = new JSONObject();
+        out.put("w", edge);
+        out.put("h", edge);
+        out.put("data", data);
+        if (scaled != bitmap) scaled.recycle();
+        bitmap.recycle();
+        return out;
+    }
+
+    private static byte[] readAllBytes(java.io.InputStream in) throws IOException {
+        java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+        byte[] buf = new byte[16 * 1024];
+        int n;
+        while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+        return out.toByteArray();
+    }
+
     /** 按请求档位 + 服务端 level + 码率推断实际拿到的档位（与 iOS SongURLData.servedQualityLevel 对齐）。 */
     static String servedLevel(int br, String type, String serverLevel, String requestedQuality) {
         String req = normalizeQuality(requestedQuality);
