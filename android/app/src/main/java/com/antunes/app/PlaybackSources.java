@@ -125,28 +125,97 @@ final class PlaybackSources {
     }
 
     static String key(String value) {
-        return Normalizer.normalize(value, Normalizer.Form.NFKC).strip().replaceAll("(?U)\\s+", " ").strip().toLowerCase(Locale.ROOT);
+        return Normalizer.normalize(value, Normalizer.Form.NFKC).strip().replaceAll("\\s+", " ").strip().toLowerCase(Locale.ROOT);
+    }
+
+    /** 歌手列表：兼容 ["ar":[{"name":…}]]、["artists":[{"name":…}]]、["artists":"A / B"]、["artist":"A"] 四种形态。 */
+    static java.util.List<String> artistNames(JSONObject track) {
+        ArrayList<String> result = new ArrayList<>();
+        Object raw = track.opt("ar");
+        if (raw == null || (raw instanceof JSONArray && ((JSONArray) raw).length() == 0)) raw = track.opt("artists");
+        if (raw instanceof JSONArray names) {
+            for (int i = 0; i < names.length(); i++) {
+                JSONObject entry = names.optJSONObject(i);
+                if (entry != null) addArtist(result, entry.optString("name"));
+                else addArtist(result, names.optString(i));
+            }
+        } else if (raw instanceof String text) {
+            for (String part : text.split("[、/,，;；&]+")) addArtist(result, part);
+        }
+        if (result.isEmpty()) {
+            String single = track.optString("artist");
+            if (normalizeArtist(single) != null) addArtist(result, single);
+        }
+        return result;
+    }
+
+    private static void addArtist(ArrayList<String> target, String value) {
+        String normalized = normalizeArtist(value);
+        if (normalized != null && !target.contains(normalized)) target.add(normalized);
+    }
+
+    private static String normalizeArtist(String value) {
+        if (value == null) return null;
+        String trimmed = key(value);
+        return trimmed.isEmpty() ? null : trimmed;
     }
 
     static String artist(JSONObject track) {
-        JSONArray names = track.optJSONArray("ar");
-        if (names == null) names = track.optJSONArray("artists");
-        if (names == null) return track.optString("artist");
-        ArrayList<String> result = new ArrayList<>();
-        for (int i = 0; i < names.length(); i++) {
-            JSONObject entry = names.optJSONObject(i);
-            if (entry != null && !entry.optString("name").isEmpty()) result.add(entry.optString("name"));
-        }
-        return String.join(" / ", result);
+        return String.join(" / ", artistNames(track));
     }
 
+    /**
+     * 跨平台认歌：歌名必须一致，歌手按「名字集合」比较（各平台的分隔符不同：网易云用 "/"、
+     * 酷狗歌名里用 "、"），时长只在两边都已知时才用来排除翻唱/现场版。
+     */
     static boolean matches(JSONObject original, JSONObject candidate) {
-        long a = original.optLong("dt"), b = candidate.optLong("dt");
-        if (a <= 0) a = original.optLong("duration");
-        if (b <= 0) b = candidate.optLong("duration");
-        String title = key(original.optString("name")), artist = key(artist(original));
-        return !title.isEmpty() && !artist.isEmpty() && !candidate.has("pc") &&
-            !candidate.optBoolean("noCopyright") && a > 0 && b > 0 && Math.abs((double)a - b) <= 3000 &&
-            title.equals(key(candidate.optString("name"))) && artist.equals(key(artist(candidate)));
+        String title = key(original.optString("name"));
+        if (title.isEmpty() || candidate.has("pc") || candidate.optBoolean("noCopyright")) return false;
+        if (!sameTitle(original.optString("name"), candidate.optString("name"))) return false;
+        var wanted = artistNames(original);
+        var found = artistNames(candidate);
+        if (wanted.isEmpty() || found.isEmpty()) return false;
+        if (!sameArtists(wanted, found)) return false;
+        long a = durationMs(original), b = durationMs(candidate);
+        return a <= 0 || b <= 0 || Math.abs((double) a - b) <= 3500;
+    }
+
+    private static long durationMs(JSONObject track) {
+        long value = track.optLong("dt");
+        if (value <= 0) value = track.optLong("duration");
+        if (value <= 0) value = track.optLong("timelen");
+        return value;
+    }
+
+    /**
+     * 歌手匹配：完全相等最好；否则要求「首位歌手相同 + 至少一位共同歌手」。
+     * 合作曲在各平台列的歌手数量差别很大（有的缺 feat. 名字），过严会导致 VIP 平台明明有源也认不出。
+     */
+    private static boolean sameArtists(java.util.List<String> a, java.util.List<String> b) {
+        if (new java.util.HashSet<>(a).equals(new java.util.HashSet<>(b))) return true;
+        if (a.isEmpty() || b.isEmpty()) return false;
+        if (!a.get(0).equals(b.get(0))) return false;
+        for (String name : a) if (b.contains(name)) return true;
+        return false;
+    }
+
+    /**
+     * 歌名比对：完整相同，或「剥掉括号片段后的基础名」相同。
+     * 各平台对同一首歌的版本后缀写法不同（`(Explicit)`/`（Clean）`/`[Remix]`/`- Live` 等），
+     * 直接用整串比较会把本来可用的 VIP 音源挡在门外；这里只放宽后缀，前缀与主体必须一致。
+     */
+    private static boolean sameTitle(String actual, String candidate) {
+        if (key(actual).equals(key(candidate))) return true;
+        return baseTitle(actual).equals(baseTitle(candidate));
+    }
+
+    /** 去掉括号片段（中英文圆括号/方括号）与结尾的「- Live/Remaster」之类注记后的基础歌名。 */
+    private static String baseTitle(String value) {
+        String trimmed = value == null ? "" : value.trim();
+        trimmed = trimmed.replaceAll("[（(\\[【][^）)\\]】]*[）)\\]】]", " ");
+        // 不使用内联标志 (‎?i)/(?U)：Android 的 ICU 正则不支持，会在 Pattern.compile 抛异常。
+        trimmed = trimmed.toLowerCase(Locale.ROOT)
+                .replaceAll("\\s+-\\s+(live|remaster(ed)?|demo|acoustic|version).*$", " ");
+        return key(trimmed);
     }
 }

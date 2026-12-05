@@ -364,14 +364,18 @@ public class PlaybackService extends Service {
     private boolean tryAlternate(JSONObject track, PlaybackSources sources, Set<String> tried, long token,
                                  long submittedSession, long seek) {
         try {
-            if (track.has("pc") || !track.optString("kugouCloudAudioId", "").isEmpty()) return false;
+            // 「pc」是导入音源的占位字段，带它的曲目只能走导入匹配；kugouCloudAudioId 只是酷狗云盘的标记，
+            // 不影响跨平台认歌（之前把它也挡在这里，导致酷狗来源的曲目永远匹配不到其他平台）。
+            if (track.has("pc")) return false;
             PlaybackSources.Mode mode=sources.mode();
             String original=track.optString("platform","netease");
             if (original.isBlank()) original=track.optString("mid").isBlank()?"netease":"qq";
             String url=null, referer=null, level="", mime=null;
             if (mode.allowsAccounts()) {
                 String artist=PlaybackSources.artist(track);
-                String query=track.optString("name")+" "+artist;
+                // 只用「歌名 + 首位歌手」检索：把整串歌手拼进去会让各平台搜索退化成 0 结果。
+                java.util.List<String> artistList=PlaybackSources.artistNames(track);
+                String query=track.optString("name")+(artistList.isEmpty()?"":" "+artistList.get(0));
                 for (PlaybackSources.Account account:rankedAccounts(original)) {
                     if (submittedSession!=api.sessionEpoch()||sources.mode()!=mode) return false;
                     if (!tried.add(account.key()) || artist.isBlank()) continue;
@@ -385,7 +389,9 @@ public class PlaybackService extends Service {
                         JSONArray songs=response==null?null:response.optJSONArray("songs");
                         for (int i=0;songs!=null&&i<songs.length();i++) {
                             JSONObject candidate=songs.optJSONObject(i);
-                            if (candidate==null||!PlaybackSources.matches(track,candidate)) continue;
+                            if (candidate==null) continue;
+                            boolean ok=PlaybackSources.matches(track,candidate);
+                            if(!ok) continue;
                             if (account.platform().equals("netease")) {
                                 JSONArray results=api.savedPlaybackRequest(account,"/song/enhance/player/url/v1",
                                     new JSONObject().put("ids","["+candidate.getLong("id")+"]")
@@ -406,7 +412,9 @@ public class PlaybackService extends Service {
                             }
                             break;
                         }
-                    } catch(Exception ignored) {}
+                    } catch (Exception resolveError) {
+                        // 单个平台解析失败（例如无播放授权）只跳过它，继续试下一个账号。
+                    }
                     if(url!=null && savedAccounts(original).stream().anyMatch(a->a.key().equals(account.key())&&
                             a.credentials().toString().equals(account.credentials().toString()))) break;
                     url=null;referer=null;level="";mime=null;
