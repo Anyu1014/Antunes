@@ -28,6 +28,7 @@ import androidx.media3.exoplayer.source.MediaSource;
 import org.json.*;
 import java.io.*;
 import java.util.Collections;
+import java.util.Set;
 import java.util.concurrent.*;
 
 public class PlaybackService extends Service {
@@ -246,6 +247,11 @@ public class PlaybackService extends Service {
     }
 
     void load(final long initialSeekMs, final boolean forceNetwork) {
+        load(initialSeekMs, forceNetwork, new java.util.HashSet<>(), false);
+    }
+
+    private void load(final long initialSeekMs, final boolean forceNetwork, final Set<String> tried,
+                      final boolean fallbackOnly) {
         final long token=++generation, submittedSession=api.sessionEpoch();
         prepared=false; loading=true; error="";
         lastPositionMs=0; lastDurationMs=0; lastPlaying=false; lastSnapshotAtMs=SystemClock.elapsedRealtime();
@@ -261,6 +267,11 @@ public class PlaybackService extends Service {
                 boolean isExtra="kugou".equals(platform)||"qishui".equals(platform)||"bodian".equals(platform);
                 String localName=isExtra?(platform+"_"+id):(isQQ?("qq_"+id):id);
                 File offline=new File(getFilesDir(), "audio/"+localName+".audio");
+                PlaybackSources sources = new PlaybackSources(this);
+                if (fallbackOnly || !sources.mode().allowsOfficial()) {
+                    if (tryAlternate(track, sources, tried, token, submittedSession, initialSeekMs)) return;
+                    throw new IOException("当前选择的来源暂无可用音源");
+                }
                 final String url;
                 final boolean isLocal;
                 final String mimeType;
@@ -295,6 +306,8 @@ public class PlaybackService extends Service {
                     android.util.Log.i("Kumone", "QQ resolved type="+ra.type+" level="+servedQuality+" url="+url);
                 } else {
                     url = api.audioURL(track.getLong("id"),getSharedPreferences("player",MODE_PRIVATE).getString("quality","exhigh"),submittedSession);
+                    if (sources.mode()==PlaybackSources.Mode.AUTOMATIC && api.lastResolvedWasPreview() &&
+                        tryAlternate(track,sources,tried,token,submittedSession,initialSeekMs)) return;
                     servedQuality = api.lastResolvedLevel;
                     isLocal = false;
                     mimeType = "flac".equalsIgnoreCase(api.lastResolvedType) ? MimeTypes.AUDIO_FLAC : null;
@@ -307,9 +320,11 @@ public class PlaybackService extends Service {
                     // 这一代要播的必须是队列里这一格，别把上一格的声音接上来。
                     JSONObject expect = queue.optJSONObject(index);
                     if (expect == null || expect.optLong("id") != track.optLong("id")) { loading=false; releaseTransitionWakeLock(); changed(); return; }
-                    startExoPlayer(token, url, isLocal, mimeType, referer, cacheKey, initialSeekMs);
+                    startExoPlayer(token, url, isLocal, mimeType, referer, cacheKey, initialSeekMs, tried, false, false);
                 });
             } catch(Exception e) {
+                if (!fallbackOnly && tryAlternate(track, new PlaybackSources(this), tried, token,
+                    submittedSession, initialSeekMs)) return;
                 handler.post(() -> {
                     if (token != generation) return;
                     loading=false;
@@ -321,7 +336,102 @@ public class PlaybackService extends Service {
         });
     }
 
-    private void startExoPlayer(long token, String url, boolean isLocal, String mimeType, String referer, String cacheKey, long initialSeekMs) {
+    private java.util.List<PlaybackSources.Account> savedAccounts(String original) {
+        java.util.List<PlaybackSources.Account> result=new java.util.ArrayList<>();
+        try { result.addAll(api.savedPlaybackAccounts()); } catch (Exception ignored) {}
+        try { result.addAll(qqAuth.savedPlaybackAccounts()); } catch (Exception ignored) {}
+        try { result.addAll(extraAuth.savedPlaybackAccounts()); } catch (Exception ignored) {}
+        result.removeIf(account->account.platform().equals(original));
+        return result;
+    }
+
+    private java.util.List<PlaybackSources.Account> rankedAccounts(String original) {
+        var accounts=savedAccounts(original);
+        for(int i=0;i<accounts.size();i++){
+            var account=accounts.get(i);
+            if(!account.platform().equals("netease")||account.member()!=null)continue;
+            try{
+                JSONObject profile=api.savedPlaybackRequest(account,"/nuser/account/get",new JSONObject()).optJSONObject("profile");
+                if(profile!=null&&account.id().equals(profile.optString("userId")))
+                    accounts.set(i,new PlaybackSources.Account(account.platform(),account.id(),
+                            profile.optInt("vipType")>0,account.credentials()));
+            }catch(Exception ignored){}
+        }
+        accounts.sort(java.util.Comparator.comparing((PlaybackSources.Account a)->Boolean.TRUE.equals(a.member())).reversed());
+        return accounts;
+    }
+
+    private boolean tryAlternate(JSONObject track, PlaybackSources sources, Set<String> tried, long token,
+                                 long submittedSession, long seek) {
+        try {
+            if (track.has("pc") || !track.optString("kugouCloudAudioId", "").isEmpty()) return false;
+            PlaybackSources.Mode mode=sources.mode();
+            String original=track.optString("platform","netease");
+            if (original.isBlank()) original=track.optString("mid").isBlank()?"netease":"qq";
+            String url=null, referer=null, level="", mime=null;
+            if (mode.allowsAccounts()) {
+                String artist=PlaybackSources.artist(track);
+                String query=track.optString("name")+" "+artist;
+                for (PlaybackSources.Account account:rankedAccounts(original)) {
+                    if (submittedSession!=api.sessionEpoch()||sources.mode()!=mode) return false;
+                    if (!tried.add(account.key()) || artist.isBlank()) continue;
+                    try {
+                        JSONObject response=switch(account.platform()) {
+                            case "netease" -> api.savedPlaybackRequest(account,"/cloudsearch/pc",new JSONObject().put("s",query)
+                                    .put("type",1).put("limit",10).put("offset",0).put("total",true)).optJSONObject("result");
+                            case "qq" -> qqAuth.search(query,1,10,account).optJSONObject("result");
+                            default -> extraAuth.search(query,1,10,account);
+                        };
+                        JSONArray songs=response==null?null:response.optJSONArray("songs");
+                        for (int i=0;songs!=null&&i<songs.length();i++) {
+                            JSONObject candidate=songs.optJSONObject(i);
+                            if (candidate==null||!PlaybackSources.matches(track,candidate)) continue;
+                            if (account.platform().equals("netease")) {
+                                JSONArray results=api.savedPlaybackRequest(account,"/song/enhance/player/url/v1",
+                                    new JSONObject().put("ids","["+candidate.getLong("id")+"]")
+                                        .put("level","standard").put("encodeType","flac")).optJSONArray("data");
+                                JSONObject audio=results==null?null:results.optJSONObject(0);
+                                if (audio!=null&&audio.optInt("code")==200&&audio.isNull("freeTrialInfo")) {
+                                    url=PlaybackSources.mediaURL(audio.optString("url"));level="standard";
+                                    mime="flac".equalsIgnoreCase(audio.optString("type"))?MimeTypes.AUDIO_FLAC:null;
+                                }
+                            } else if(account.platform().equals("qq")) {
+                                QQMusicAuth.ResolvedAudio audio=qqAuth.resolveSavedAudio(candidate.optString("mid"),
+                                    candidate.optString("mediaMid"),account);
+                                url=PlaybackSources.mediaURL(audio.url);level=audio.level;referer="https://y.qq.com/";
+                            } else {
+                                ExtraPlatformAuth.ResolvedAudio audio=extraAuth.resolveAudio(candidate,"standard",account);
+                                url=PlaybackSources.mediaURL(audio.url);level=audio.quality;referer=null;
+                                mime="flac".equalsIgnoreCase(audio.format)?MimeTypes.AUDIO_FLAC:null;
+                            }
+                            break;
+                        }
+                    } catch(Exception ignored) {}
+                    if(url!=null && savedAccounts(original).stream().anyMatch(a->a.key().equals(account.key())&&
+                            a.credentials().toString().equals(account.credentials().toString()))) break;
+                    url=null;referer=null;level="";mime=null;
+                }
+            }
+            boolean imported=false;
+            if(url==null&&mode.allowsImported()){
+                url=sources.importedURL(track,tried);referer=null;level="";mime=null;imported=true;
+            }
+            if (url==null||submittedSession!=api.sessionEpoch()||sources.mode()!=mode) return false;
+            tried.add(url);
+            final String selected=url, selectedReferer=referer, selectedLevel=level, selectedMime=mime;
+            final boolean requiresFullDuration=!imported;
+            handler.post(()->{
+                if(token!=generation||submittedSession!=api.sessionEpoch())return;
+                if(sources.mode()!=mode){ loading=false;releaseTransitionWakeLock();changed();return; }
+                servedQuality=selectedLevel;
+                startExoPlayer(token,selected,false,selectedMime,selectedReferer,null,seek,tried,true,requiresFullDuration);
+            });
+            return true;
+        } catch(Exception ignored) {return false;}
+    }
+
+    private void startExoPlayer(long token, String url, boolean isLocal, String mimeType, String referer, String cacheKey,
+                                long initialSeekMs, Set<String> tried, boolean alternate, boolean validateDuration) {
         try {
             releasePlayer();
             DataSource.Factory dsFactory;
@@ -329,13 +439,13 @@ public class PlaybackService extends Service {
                 dsFactory = new DefaultDataSource.Factory(this);
             } else {
                 DefaultHttpDataSource.Factory httpFactory = new DefaultHttpDataSource.Factory()
-                    .setAllowCrossProtocolRedirects(true)
+                    .setAllowCrossProtocolRedirects(!alternate)
                     .setConnectTimeoutMs(15000)
                     .setReadTimeoutMs(30000);
                 if (referer != null && !referer.isEmpty()) {
                     httpFactory.setDefaultRequestProperties(Collections.singletonMap("Referer", referer));
                 }
-                dsFactory = new CacheDataSource.Factory()
+                dsFactory = alternate ? httpFactory : new CacheDataSource.Factory()
                     .setCache(sharedCache(this))
                     .setUpstreamDataSourceFactory(httpFactory)
                     .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR);
@@ -355,6 +465,16 @@ public class PlaybackService extends Service {
                     if (exo != player || token != generation) return;
                     if (playbackState == Player.STATE_READY) {
                         boolean firstReady = !prepared;
+                        if(firstReady&&validateDuration){
+                            JSONObject original=queue.optJSONObject(index);
+                            long expected=original==null?0:original.optLong("dt",original.optLong("duration"));
+                            long actual=exo.getDuration();
+                            if(expected<=0||actual<=0||Math.abs((double)expected-actual)>3000){
+                                handler.post(()->{if(token==generation&&exo==player)load(initialSeekMs,true,tried,true);});
+                                return;
+                            }
+                            exo.setPlayWhenReady(audio.requestAudioFocus(focus)==AudioManager.AUDIOFOCUS_REQUEST_GRANTED);
+                        }
                         prepared = true;
                         loading = false;
                         releaseTransitionWakeLock();
@@ -386,6 +506,11 @@ public class PlaybackService extends Service {
 
                 @Override public void onPlayerError(PlaybackException err) {
                     if (exo != player || token != generation) return;
+                    PlaybackSources sources = new PlaybackSources(PlaybackService.this);
+                    if (alternate || sources.mode()==PlaybackSources.Mode.AUTOMATIC) {
+                        load(Math.max(initialSeekMs,currentPositionMs()),true,tried,true);
+                        return;
+                    }
                     prepared = false;
                     loading = false;
                     releaseTransitionWakeLock();
@@ -404,7 +529,9 @@ public class PlaybackService extends Service {
             player = exo;
             exo.setMediaSource(source);
             exo.prepare();
-            if (audio.requestAudioFocus(focus) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
+            if (validateDuration) {
+                exo.setPlayWhenReady(false);
+            } else if (audio.requestAudioFocus(focus) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
                 exo.setPlayWhenReady(true);
             } else {
                 error = "其他应用正在使用音频";

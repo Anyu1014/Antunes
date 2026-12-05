@@ -175,6 +175,16 @@ final class QQMusicAuth {
             .put("avatarUrl", rec.optString("avatarUrl", ""));
     }
 
+    synchronized List<PlaybackSources.Account> savedPlaybackAccounts() throws JSONException {
+        List<PlaybackSources.Account> result = new ArrayList<>();
+        for (int i=0;i<savedAccounts.length();i++) {
+            JSONObject row=savedAccounts.getJSONObject(i), auth=row.optJSONObject("cookies");
+            if (auth != null && hasCredential(auth)) result.add(new PlaybackSources.Account("qq",row.getString("uin"),
+                    PlaybackSources.memberBadge(row.optString("vipBadge")),new JSONObject(auth.toString())));
+        }
+        return result;
+    }
+
     synchronized JSONArray listAccounts() throws JSONException {
         JSONArray out = new JSONArray();
         for (int i = 0; i < savedAccounts.length(); i++) {
@@ -921,6 +931,20 @@ final class QQMusicAuth {
         }
     }
 
+    ResolvedAudio resolveSavedAudio(String songmid, String mediaMid, PlaybackSources.Account account) throws Exception {
+        if (songmid.isBlank()) throw new IOException("缺少 QQ 音乐歌曲标识");
+        String media=mediaMid.isBlank()?songmid:mediaMid;
+        String header=buildCookieHeader(account.credentials());
+        if (header.isBlank()) throw new IOException("QQ 音乐账号未登录");
+        String guid=guid();
+        for(String[] tier:new String[][]{{"M500","mp3"},{"C400","m4a"}}) {
+            String url=requestVkeyURL(songmid,tier[0]+media+"."+tier[1],account.id(),guid,header);
+            if(url!=null&&!url.isEmpty()&&!java.net.URI.create(url).getPath().toLowerCase(Locale.ROOT).contains("trial"))
+                return new ResolvedAudio(url,tier[1],"standard");
+        }
+        throw new IOException("QQ 音乐没有返回可播放音源");
+    }
+
     ResolvedAudio resolveAudio(String songmid, String mediaMid, String preferredQuality) throws Exception {
         if (songmid == null || songmid.trim().isEmpty()) {
             throw new IOException("缺少 QQ 音乐歌曲标识");
@@ -1146,6 +1170,10 @@ final class QQMusicAuth {
     }
 
     private JSONObject postMusicu(JSONObject payload) {
+        return postMusicu(payload,null);
+    }
+
+    private JSONObject postMusicu(JSONObject payload, String savedCookie) {
         HttpURLConnection con = null;
         try {
             con = (HttpURLConnection) new URL("https://u.y.qq.com/cgi-bin/musicu.fcg").openConnection();
@@ -1156,7 +1184,7 @@ final class QQMusicAuth {
             con.setRequestProperty("Content-Type", "application/json");
             con.setRequestProperty("Referer", "https://y.qq.com/");
             con.setRequestProperty("User-Agent", API_UA);
-            String cookieHeader = isLoggedIn() ? cookieHeader() : "uin=0; qqmusic_fromtag=66";
+            String cookieHeader = savedCookie != null ? savedCookie : isLoggedIn() ? cookieHeader() : "uin=0; qqmusic_fromtag=66";
             con.setRequestProperty("Cookie", cookieHeader);
             try (OutputStream out = con.getOutputStream()) {
                 out.write(payload.toString().getBytes(StandardCharsets.UTF_8));
@@ -1455,6 +1483,10 @@ final class QQMusicAuth {
     }
 
     JSONObject search(String query, int antunesType, int limit) throws Exception {
+        return search(query, antunesType, limit, null);
+    }
+
+    JSONObject search(String query, int antunesType, int limit, PlaybackSources.Account account) throws Exception {
         int searchType = antunesType == 10 ? 2 : antunesType == 1000 ? 3 : antunesType == 100 ? 1 : 0;
         JSONObject payload = new JSONObject()
             .put("comm", new JSONObject().put("ct", 19).put("cv", 1859).put("uin", 0))
@@ -1468,7 +1500,7 @@ final class QQMusicAuth {
                     .put("page_num", 1)
                     .put("grp", 1)
                     .put("remoteplace", "txt.newclient.top")));
-        JSONObject res = postMusicu(payload);
+        JSONObject res = postMusicu(payload,account==null?null:buildCookieHeader(account.credentials()));
         JSONObject body = res != null && res.optJSONObject("req") != null && res.optJSONObject("req").optJSONObject("data") != null
             ? res.optJSONObject("req").optJSONObject("data").optJSONObject("body") : null;
         JSONObject result = new JSONObject();

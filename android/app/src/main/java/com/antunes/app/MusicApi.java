@@ -88,16 +88,35 @@ final class MusicApi {
         if (id <= 0 || authentication.optString("MUSIC_U").isEmpty()) throw new IOException("需要登录");
         String avatarUrl = profile.optString("avatarUrl", "");
         JSONObject record = new JSONObject().put("id", id).put("nickname", profile.optString("nickname")).put("avatarUrl", avatarUrl).put("auth", authentication);
+        if (profile.has("vipType")) record.put("vipType", profile.optInt("vipType"));
         for (int i = 0; i < accounts.length(); i++) {
             JSONObject existing = accounts.getJSONObject(i);
             if (existing.getLong("id") == id) {
                 if (avatarUrl.isEmpty()) record.put("avatarUrl", existing.optString("avatarUrl", ""));
                 if (record.optString("nickname").trim().isEmpty()) record.put("nickname", existing.optString("nickname"));
+                if (!record.has("vipType") && existing.has("vipType")) record.put("vipType", existing.optInt("vipType"));
                 return accounts.put(i, record);
             }
         }
         if (accounts.length() + otherPlatformCount >= 5) throw new IOException("最多保存五个账号，请先移除一个");
         return accounts.put(record);
+    }
+
+    synchronized List<PlaybackSources.Account> savedPlaybackAccounts() throws Exception {
+        List<PlaybackSources.Account> result = new ArrayList<>();
+        JSONArray rows = readAccounts();
+        for (int i=0;i<rows.length();i++) {
+            JSONObject row = rows.getJSONObject(i), auth = row.optJSONObject("auth");
+            if (auth != null && !auth.optString("MUSIC_U").isEmpty())
+                result.add(new PlaybackSources.Account("netease",row.getString("id"),row.has("vipType") ? row.optInt("vipType")>0 : null,auth));
+        }
+        return result;
+    }
+
+    JSONObject savedPlaybackRequest(PlaybackSources.Account account, String path, JSONObject payload) throws Exception {
+        if (!"netease".equals(account.platform()) || !Set.of("/nuser/account/get","/cloudsearch/pc","/song/enhance/player/url/v1").contains(path))
+            throw new IOException("无效的播放账号请求");
+        return transport(path,payload,new JSONObject(account.credentials().toString()),-1,false,true);
     }
 
     synchronized int savedAccountCount() {
@@ -543,6 +562,8 @@ final class MusicApi {
 
     /** 上一次 audioURL 实际拿到的档位（阶梯降档后会变），供播放服务展示。 */
     volatile String lastResolvedLevel = "";
+    private final ThreadLocal<Boolean> lastResolvedPreview = ThreadLocal.withInitial(() -> false);
+    boolean lastResolvedWasPreview() { return lastResolvedPreview.get(); }
 
     /** 上一次 audioURL 实际拿到的文件类型（mp3 / flac），用来决定要不要走本地整曲播放。 */
     volatile String lastResolvedType = "";
@@ -552,6 +573,7 @@ final class MusicApi {
     }
 
     String audioURL(long id, String requestedQuality, long submittedSession) throws Exception {
+        lastResolvedPreview.set(false);
         // 该档拿不到地址时逐档下降；只对「没有 url」降档，拿到地址就用。
         for (String quality : qualityFallbacks(requestedQuality)) {
             JSONObject payload = new JSONObject()
@@ -564,6 +586,7 @@ final class MusicApi {
                 // 结合请求档位、服务端 level 与码率推断真实档位，且不超过用户所选档位上限。
                 lastResolvedLevel = servedLevel(found.optInt("br",0), found.optString("type",""), found.optString("level",""), requestedQuality);
                 lastResolvedType = found.optString("type","");
+                lastResolvedPreview.set(!found.isNull("freeTrialInfo"));
                 return checkedMediaURL(url);
             }
         }
@@ -571,7 +594,11 @@ final class MusicApi {
             JSONObject legacy = request("/song/enhance/player/url", new JSONObject().put("ids", "["+id+"]").put("br", 320000), submittedSession);
             JSONObject found = legacy.getJSONArray("data").getJSONObject(0);
             String url = found.optString("url", "");
-            if (!url.isEmpty() && !url.equals("null")) { lastResolvedLevel = "exhigh"; return checkedMediaURL(url); }
+            if (!url.isEmpty() && !url.equals("null")) {
+                lastResolvedLevel = "exhigh";
+                lastResolvedPreview.set(!found.isNull("freeTrialInfo"));
+                return checkedMediaURL(url);
+            }
         }
         throw new IOException("当前歌曲暂无可播放音源");
     }

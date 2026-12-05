@@ -4,6 +4,8 @@ import android.content.Context;
 import android.content.SharedPreferences;
 import android.util.Base64;
 import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONTokener;
 import org.json.JSONObject;
 
 import java.io.ByteArrayOutputStream;
@@ -775,6 +777,11 @@ final class ExtraPlatformAuth {
     }
 
     private JSONObject qishuiGet(String path, Map<String, String> params, String cookieHeader, String userAgent) throws Exception {
+        return qishuiGet(path,params,cookieHeader,userAgent,false);
+    }
+
+    private JSONObject qishuiGet(String path, Map<String,String> params, String cookieHeader, String userAgent,
+                                 boolean protectAccount) throws Exception {
         StringBuilder url = new StringBuilder(QS_API).append(path);
         if (!params.isEmpty()) {
             url.append('?');
@@ -790,12 +797,20 @@ final class ExtraPlatformAuth {
         headers.put("Accept", "application/json");
         headers.put("Referer", "https://music.douyin.com/");
         if (cookieHeader != null && !cookieHeader.isEmpty()) headers.put("Cookie", cookieHeader);
-        return new JSONObject(httpGet(url.toString(), headers));
+        return new JSONObject(httpGet(url.toString(), headers, !protectAccount));
     }
 
     private JSONObject qishuiAccountGet(String path, Map<String, String> params, String cookie) throws Exception {
         JSONObject result = qishuiGet(path, params, cookie, "LunaPC/3.0.0(290101097)");
         if (result.optInt("status_code", 0) != 0) throw new IOException("汽水音乐账号请求失败");
+        return result;
+    }
+
+    private JSONObject qishuiPlaybackGet(String path, Map<String,String> params, String cookie) throws Exception {
+        if (!Set.of("/luna/pc/search/track","/luna/pc/track_v2").contains(path) || cookie.isBlank())
+            throw new IOException("汽水登录音源请求无效");
+        JSONObject result=qishuiGet(path,params,cookie,"LunaPC/3.0.0(290101097)",true);
+        if(result.optInt("status_code",0)!=0)throw new IOException("汽水音乐未授权播放");
         return result;
     }
 
@@ -2338,8 +2353,24 @@ final class ExtraPlatformAuth {
         }
     }
 
+    synchronized List<PlaybackSources.Account> savedPlaybackAccounts() throws JSONException {
+        List<PlaybackSources.Account> result = new ArrayList<>();
+        for (int i=0;i<savedAccounts.length();i++) {
+            JSONObject row=savedAccounts.getJSONObject(i), auth=row.optJSONObject("credentials");
+            String platform=row.optString("platform");
+            if (auth != null && (platform.equals("qishui") ? !auth.optString("cookie").isBlank() : !auth.optString("token").isBlank()))
+                result.add(new PlaybackSources.Account(platform,row.getString("id"),
+                    PlaybackSources.memberBadge(row.optString("vipBadge")),new JSONObject(auth.toString())));
+        }
+        return result;
+    }
+
     JSONObject search(String query, int type, int limit) throws Exception {
-        String p = activePlatform();
+        return search(query,type,limit,null);
+    }
+
+    JSONObject search(String query, int type, int limit, PlaybackSources.Account account) throws Exception {
+        String p = account == null ? activePlatform() : account.platform();
         JSONObject out = new JSONObject();
         out.put("songs", new JSONArray());
         out.put("playlists", new JSONArray());
@@ -2354,8 +2385,8 @@ final class ExtraPlatformAuth {
             pr.put("keyword", kw);
             pr.put("page", "1");
             pr.put("pagesize", String.valueOf(ps));
-            JSONObject rec = activeRecord();
-            JSONObject creds = rec != null ? rec.optJSONObject("credentials") : null;
+            JSONObject rec = account == null ? activeRecord() : null;
+            JSONObject creds = account != null ? account.credentials() : rec != null ? rec.optJSONObject("credentials") : null;
             if (type == 1) {
                 JSONArray songs = new JSONArray();
                 try {
@@ -2400,7 +2431,8 @@ final class ExtraPlatformAuth {
             pr.put("pn", "0");
             pr.put("rn", String.valueOf(Math.max(10, limit)));
             if (type == 1) {
-                JSONObject resp = bodianCall("/api/search/music/list", pr, null, "GET", false, false);
+                JSONObject resp = account == null ? bodianCall("/api/search/music/list", pr, null, "GET", false, false)
+                    : bodianCall("/api/search/music/list", pr, null, "GET", false, account.credentials());
                 out.put("songs", parseBodianTracks(resp));
             } else if (type == 1000) {
                 JSONObject resp = bodianCall("/api/search/playlist/list", pr, null, "GET", false, false);
@@ -2419,7 +2451,12 @@ final class ExtraPlatformAuth {
                 pr.put("q", query.trim());
                 pr.put("cursor", "");
                 pr.put("count", String.valueOf(Math.max(10, Math.min(limit, 30))));
-                JSONObject resp = qishuiSignedPcRequest("/luna/pc/search/" + entityType, pr, null);
+                JSONObject resp;
+                if (account == null) resp=qishuiSignedPcRequest("/luna/pc/search/" + entityType, pr, null);
+                else {
+                    pr.put("aid","386088");
+                    resp=qishuiPlaybackGet("/luna/pc/search/" + entityType,pr,account.credentials().optString("cookie"));
+                }
                 JSONArray groups = resp.optJSONArray("result_groups");
                 JSONArray flat = new JSONArray();
                 if (groups != null) {
@@ -3458,9 +3495,13 @@ final class ExtraPlatformAuth {
     }
 
     ResolvedAudio resolveAudio(JSONObject track, String quality) throws Exception {
-        String p = track != null && !track.optString("platform").isEmpty() ? track.optString("platform") : activePlatform();
-        JSONObject rec = activeRecord();
-        JSONObject creds = rec != null ? rec.optJSONObject("credentials") : null;
+        return resolveAudio(track,quality,null);
+    }
+
+    ResolvedAudio resolveAudio(JSONObject track, String quality, PlaybackSources.Account account) throws Exception {
+        String p = account != null ? account.platform() : track != null && !track.optString("platform").isEmpty() ? track.optString("platform") : activePlatform();
+        JSONObject rec = account == null ? activeRecord() : null;
+        JSONObject creds = account != null ? account.credentials() : rec != null ? rec.optJSONObject("credentials") : null;
 
         if ("kugou".equals(p) && track != null) {
             String hash = track.optString("kugouHash", "");
@@ -3508,6 +3549,9 @@ final class ExtraPlatformAuth {
             pr.put("behavior", "play");
             pr.put("quality", mapKugouQuality(quality));
             JSONObject resp = kugouRequest(KG_GATEWAY, "/v5/url", pr, false, creds);
+            if (account != null && (resp.optInt("status") != 1 || resp.optInt("error_code") != 0 ||
+                    resp.optInt("is_free_part") != 0 || resp.optInt("IsFreePart") != 0 || !resp.isNull("freeTrialInfo")))
+                throw new IOException("酷狗音乐未授权完整播放");
             JSONArray urls = resp.optJSONArray("url");
             String playUrl = (urls != null && urls.length() > 0) ? urls.optString(0, "") : "";
             if (playUrl.isEmpty()) throw new IOException("酷狗音乐暂无播放链接（可能需要 VIP 或重新登录）");
@@ -3520,6 +3564,7 @@ final class ExtraPlatformAuth {
         if ("qishui".equals(p) && track != null) {
             String trackId = firstNonEmpty(track.optString("qishuiTrackId"), track.optString("trackId"), String.valueOf(track.optLong("id", 0)));
             if (trackId.isEmpty() || "0".equals(trackId)) throw new IOException("缺少汽水音乐歌曲标识，无法播放");
+            if (account != null) return resolveDirectQishuiAudio(trackId, creds.optString("cookie"));
             return resolveQishuiAudio(trackId, quality);
         }
 
@@ -3532,7 +3577,14 @@ final class ExtraPlatformAuth {
             pr.put("musicId", musicId);
             pr.put("format", reqFmt);
             pr.put("br", reqBr);
-            JSONObject resp = bodianCall("/api/play/music/v2/audioUrl", pr, null, "GET", true, false);
+            if (account != null) {
+                JSONObject right = bodianCall("/api/play/music/v2/checkRight", Collections.singletonMap("musicId",musicId),
+                                               null,"GET",true,creds).optJSONObject("data");
+                if (right == null || !right.has("status") || right.optInt("status") == 3 || right.optInt("status") == 7)
+                    throw new IOException("波点音乐未授权完整播放");
+            }
+            JSONObject resp = account == null ? bodianCall("/api/play/music/v2/audioUrl", pr, null, "GET", true, false)
+                : bodianCall("/api/play/music/v2/audioUrl",pr,null,"GET",true,creds);
             JSONObject data = resp.optJSONObject("data");
             String playUrl = data != null ? firstNonEmpty(data.optString("audioHttpsUrl"), data.optString("audioUrl")) : "";
             if (playUrl.isEmpty()) throw new IOException("波点音乐暂无播放权限");
@@ -3584,6 +3636,54 @@ final class ExtraPlatformAuth {
         return null;
     }
 
+
+    /** 歌名与歌手之间的分隔符（酷狗常用 " - "，也有全角破折号）。 */
+    private static final String[] TITLE_ARTIST_SEPARATORS = {" - ", " – ", " — ", " － "};
+
+    /** 歌手名之间的分隔符：副标题常用 "/"，歌名里常用 "、"。 */
+    private static String[] splitArtists(String value) {
+        if (value == null) return new String[0];
+        String[] parts = value.split("[、/,，;；&]+");
+        java.util.List<String> list = new java.util.ArrayList<>();
+        for (String part : parts) {
+            String trimmed = part.trim();
+            if (!trimmed.isEmpty()) list.add(trimmed.toLowerCase(java.util.Locale.ROOT));
+        }
+        return list.toArray(new String[0]);
+    }
+
+    /**
+     * 把「歌手列表 - 歌名」里的歌手前缀去掉，前提是这段前缀与已知歌手列表是同一批人。
+     * 返回 {歌名, 推断出的歌手}；不需要改动时原样返回。
+     */
+    static String[] splitArtistPrefix(String title, String artist) {
+        if (title == null) return new String[]{"", ""};
+        for (String sep : TITLE_ARTIST_SEPARATORS) {
+            int index = title.indexOf(sep);
+            if (index <= 0) continue;
+            String head = title.substring(0, index).trim();
+            String rest = title.substring(index + sep.length()).trim();
+            if (rest.isEmpty()) continue;
+            String[] headNames = splitArtists(head);
+            if (headNames.length == 0) continue;
+            if (artist == null || artist.trim().isEmpty()) {
+                // 歌手未知时只接受「单一歌手」的形态，避免把 "A、B" 这类歌名误当歌手。
+                if (headNames.length == 1) return new String[]{rest, head};
+                continue;
+            }
+            String[] known = splitArtists(artist);
+            if (known.length == 0 || known.length != headNames.length) continue;
+            java.util.Set<String> set = new java.util.HashSet<>();
+            java.util.Collections.addAll(set, known);
+            boolean same = true;
+            for (String name : headNames) {
+                if (!set.contains(name)) { same = false; break; }
+            }
+            if (same) return new String[]{rest, artist.trim()};
+        }
+        return new String[]{title, artist == null ? "" : artist};
+    }
+
     private JSONArray parseKugouTracks(JSONObject root) {
         JSONArray out = new JSONArray();
         JSONArray list = findFirstArray(root, "lists", "list", "info", "songs", "songlist", "song_list", "files");
@@ -3613,15 +3713,9 @@ final class ExtraPlatformAuth {
                         artist = sb.toString();
                     }
                 }
-                int separator = title.indexOf(" - ");
-                if (separator > 0) {
-                    String prefix = title.substring(0, separator).trim();
-                    String song = title.substring(separator + 3).trim();
-                    if (!song.isEmpty() && (artist.isEmpty() || artist.trim().equalsIgnoreCase(prefix))) {
-                        if (artist.isEmpty()) artist = prefix;
-                        title = song;
-                    }
-                }
+                String[] split = splitArtistPrefix(title, artist);
+                title = split[0];
+                if (artist.isEmpty()) artist = split[1];
                 JSONObject t = new JSONObject();
                 t.put("id", stablePositiveId("kugou:song:" + hash));
                 t.put("platform", "kugou");
@@ -4489,6 +4583,33 @@ final class ExtraPlatformAuth {
         return out;
     }
 
+    private ResolvedAudio resolveDirectQishuiAudio(String trackId, String cookie) throws Exception {
+        JSONObject body=qishuiPlaybackGet("/luna/pc/track_v2",Map.of("aid","386088","track_id",trackId,"media_type","track"),cookie);
+        JSONObject seo=body.optJSONObject("seo_track");
+        JSONObject track=body.optJSONObject("track");
+        if(track==null)track=body.optJSONObject("track_info");
+        if(track==null&&seo!=null)track=seo.optJSONObject("track");
+        long full=track==null?0:track.optLong("duration");
+        JSONObject range=track==null?null:track.optJSONObject("playable_range");
+        if(full<=0||(range!=null&&(range.optLong("start")!=0||(range.optLong("duration")>0&&range.optLong("duration")<full-1000))))
+            throw new IOException("汽水音乐未授权完整播放");
+        List<JSONObject> streams=new ArrayList<>();
+        JSONObject player=body.optJSONObject("track_player");
+        if(player==null&&seo!=null)player=seo.optJSONObject("track_player");
+        if(player==null)throw new IOException("汽水音乐未返回音频");
+        Object model=player.opt("video_model");
+        for(int i=0;i<3&&model instanceof String;i++) model=new JSONTokener((String)model).nextValue();
+        collectQishuiStreams(model,"",streams,0);
+        for (JSONObject stream:streams) {
+            double d=stream.optDouble("sourceDuration",0);
+            if(d>0&&d<1000)d*=1000;
+            if(stream.optString("auth").isEmpty()&&d>=full-1000)
+                return new ResolvedAudio(stream.getString("url"),stream.optString("level","standard"),
+                                         stream.optString("format"),Collections.emptyMap());
+        }
+        throw new IOException("汽水音乐没有返回直连完整音源");
+    }
+
     private ResolvedAudio resolveQishuiAudio(String trackId, String requestedQuality) throws Exception {
         String cookie = activeQishuiCookie();
         List<JSONObject> streams = new ArrayList<>();
@@ -4669,6 +4790,8 @@ final class ExtraPlatformAuth {
                 item.put("format", fmt);
                 item.put("bps", bps);
                 item.put("auth", auth);
+                item.put("sourceDuration",obj.optDouble("video_duration",obj.optDouble("duration",
+                    obj.optDouble("Duration",meta==null?0:meta.optDouble("duration",0)))));
                 out.add(item);
             } catch (Exception ignored) {}
         }
@@ -4759,7 +4882,12 @@ final class ExtraPlatformAuth {
     }
 
     private static String httpGet(String urlStr, Map<String, String> headers) throws Exception {
+        return httpGet(urlStr,headers,true);
+    }
+
+    private static String httpGet(String urlStr, Map<String, String> headers, boolean allowRedirects) throws Exception {
         HttpURLConnection conn = (HttpURLConnection) new URL(urlStr).openConnection();
+        conn.setInstanceFollowRedirects(allowRedirects);
         conn.setRequestMethod("GET");
         conn.setConnectTimeout(15000);
         conn.setReadTimeout(15000);

@@ -933,3 +933,146 @@ final class SettingsManager: ObservableObject {
         #endif
     }
 }
+
+
+#if os(iOS)
+struct SavedPlaybackAccount {
+    let platform: ProviderSongSource
+    let id: String
+    var isMember: Bool?
+    let credentials: [String: String]
+    var key: String { platform.rawValue + ":" + id }
+
+    static func memberBadge(_ value: String) -> Bool {
+        let badge = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        return !badge.isEmpty && !["非会员", "普通会员", "会员状态未知"].contains(badge)
+    }
+}
+
+@MainActor
+final class PlaybackSources: ObservableObject {
+    enum Mode: String, CaseIterable {
+        case automatic, official, accounts, imported
+
+        var title: String {
+            switch self {
+            case .automatic: "自动"
+            case .official: "官方"
+            case .accounts: "其他已登录平台"
+            case .imported: "第三方音源"
+            }
+        }
+        var allowsOfficial: Bool { self == .automatic || self == .official }
+        var allowsAccounts: Bool { self == .automatic || self == .accounts }
+        var allowsImported: Bool { self == .automatic || self == .imported }
+    }
+    static let shared = PlaybackSources()
+    struct Song: Codable {
+        let title: String
+        let artist: String
+        let url: String
+    }
+    struct Manifest: Codable {
+        let name: String
+        let tracks: [Song]
+    }
+    struct Entry: Codable, Identifiable {
+        var id = UUID()
+        var enabled = true
+        let manifest: Manifest
+    }
+
+    static let modeKey = "playbackSourceSelection.v2"
+    private let storageKey = "playbackSourceManifests"
+    @Published private(set) var entries: [Entry] = []
+    var mode: Mode { Mode(rawValue: UserDefaults.standard.string(forKey: Self.modeKey) ?? "") ?? .automatic }
+
+    func savedAccounts(excluding platform: ProviderSongSource) -> [SavedPlaybackAccount] {
+        (AccountStore.shared.savedPlaybackAccounts() + QQMusicAuth.shared.savedPlaybackAccounts() +
+            ExtraPlatformAuthStore.shared.savedPlaybackAccounts())
+            .filter { $0.platform != platform }
+    }
+
+    func rankedAccounts(excluding platform: ProviderSongSource) async -> [SavedPlaybackAccount] {
+        var accounts = savedAccounts(excluding: platform)
+        for index in accounts.indices where accounts[index].platform == .netease && accounts[index].isMember == nil {
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.timeoutIntervalForRequest = 6
+            let client = MusicClient(configuration: configuration, persistsCookies: false)
+            client.setCookies(accounts[index].credentials)
+            if let fresh = try? await MusicAPI.userAccount(using: client), String(fresh.userId) == accounts[index].id {
+                accounts[index].isMember = fresh.vipType > 0
+            }
+        }
+        return accounts.sorted { $0.isMember == true && $1.isMember != true }
+    }
+
+    private init() {
+        if let data = UserDefaults.standard.data(forKey: storageKey),
+           let saved = try? JSONDecoder().decode([Entry].self, from: data) { entries = saved }
+    }
+
+    func add(_ data: Data) throws {
+        guard data.count <= 128 * 1024, entries.count < 20,
+              let manifest = try? JSONDecoder().decode(Manifest.self, from: data),
+              Self.validText(manifest.name, limit: 80), (1...200).contains(manifest.tracks.count),
+              manifest.tracks.allSatisfy({ Self.validText($0.title, limit: 250) &&
+                  Self.validText($0.artist, limit: 250) && Self.mediaURL($0.url) != nil }) else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        entries.append(Entry(manifest: manifest))
+        save()
+    }
+
+    func toggle(_ id: UUID) {
+        guard let index = entries.firstIndex(where: { $0.id == id }) else { return }
+        entries[index].enabled.toggle()
+        save()
+    }
+
+    func remove(_ id: UUID) {
+        entries.removeAll { $0.id == id }
+        save()
+    }
+
+    private func save() {
+        if let data = try? JSONEncoder().encode(entries) { UserDefaults.standard.set(data, forKey: storageKey) }
+    }
+
+    private static func validText(_ value: String, limit: Int) -> Bool {
+        value.utf8.count <= limit * 4 && value.count <= limit && !key(value).isEmpty
+    }
+
+    static func key(_ str: String) -> String {
+        str.precomposedStringWithCompatibilityMapping.split(whereSeparator: \.isWhitespace)
+            .joined(separator: " ").lowercased()
+    }
+
+    static func mediaURL(_ value: String) -> URL? {
+        guard value.utf8.count <= 2048, let parts = URLComponents(string: value),
+              parts.scheme?.lowercased() == "https", parts.user == nil, parts.password == nil,
+              parts.port == nil || parts.port == 443, parts.fragment == nil,
+              let host = parts.host?.lowercased(), host.range(of: #"^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$"#, options: .regularExpression) != nil,
+              !host.hasSuffix(".local"), !host.hasSuffix(".internal"), !host.hasSuffix(".localhost") else { return nil }
+        return parts.url
+    }
+
+    func importedURL(for track: Track, excluding tried: Set<String>) -> URL? {
+        guard !track.artistNames.isEmpty else { return nil }
+        return entries.lazy.filter(\.enabled).flatMap { $0.manifest.tracks }
+            .filter { Self.key($0.title) == Self.key(track.name) && Self.key($0.artist) == Self.key(track.artistNames) }
+            .compactMap { Self.mediaURL($0.url) }.first { !tried.contains($0.absoluteString) }
+    }
+
+    static func matches(_ original: Track, _ candidate: Track) -> Bool {
+        !candidate.noCopyright && matches(original, title: candidate.name, artist: candidate.artistNames,
+                                          durationMS: Double(candidate.durationMS))
+    }
+
+    static func matches(_ original: Track, title: String, artist: String, durationMS: Double) -> Bool {
+        !original.isCloud && !key(original.artistNames).isEmpty &&
+            key(original.name) == key(title) && key(original.artistNames) == key(artist) &&
+            original.durationMS > 0 && durationMS > 0 && abs(Double(original.durationMS) - durationMS) <= 3_000
+    }
+}
+#endif

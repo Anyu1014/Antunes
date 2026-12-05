@@ -259,6 +259,28 @@ extension QishuiMusicAPI {
         }
     }
 
+    #if os(iOS)
+    func firstPartyPlaybackForAlternateAccount(track: Track, query: String) async throws -> PlaybackResource? {
+        guard isLoggedIn else { return nil }
+        let found = try await send(host: .pc, path: "/luna/pc/search/track",
+                                   query: ["aid": "386088", "q": query, "count": "10", "cursor": ""],
+                                   cookie: Self.accountCookie(credentials), timeout: 8, protectsAccount: true).0
+        let resources = (found["result_groups"] as? [[String: Any]] ?? [])
+            .flatMap { $0["data"] as? [[String: Any]] ?? [] }
+        guard let candidate = resources.compactMap(Self.trackEntity).compactMap(Self.song).first(where: {
+            PlaybackSources.matches(track, title: $0.name, artist: $0.artists, durationMS: $0.duration * 1_000)
+        }), let id = candidate.qishui?.trackID else { return nil }
+        // Only use a full, directly authorized stream from the first-party response.
+        let body = try await send(host: .pc, path: Self.trackPath,
+                                  query: ["aid": "386088", "track_id": id, "media_type": "track"],
+                                  cookie: Self.accountCookie(credentials), timeout: 8, protectsAccount: true).0
+        let seo = body["seo_track"] as? [String: Any]
+        guard let player = (body["track_player"] ?? seo?["track_player"]) as? [String: Any] else { return nil }
+        return try Self.playbackResources(track: Self.track(in: body), player: player)
+            .first { $0.playAuth.isEmpty }
+    }
+    #endif
+
     private func playbackStreams(trackID: String) async throws -> [PlaybackResource] {
         let account = credentials
         let signed = isLoggedIn ? Task {

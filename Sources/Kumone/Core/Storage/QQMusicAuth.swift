@@ -1045,7 +1045,7 @@ final class QQMusicAuth: ObservableObject {
 
     // MARK: - Home / Explore / FM / Search / Comments (Isolated QQ Mode)
 
-    private func postMusicu(_ body: [String: Any]) async -> [String: Any]? {
+    private func postMusicu(_ body: [String: Any], cookieOverride: String? = nil) async -> [String: Any]? {
         guard let url = URL(string: "https://u.y.qq.com/cgi-bin/musicu.fcg"),
               let data = try? JSONSerialization.data(withJSONObject: body)
         else { return nil }
@@ -1055,7 +1055,7 @@ final class QQMusicAuth: ObservableObject {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("https://y.qq.com/", forHTTPHeaderField: "Referer")
         req.setValue(Self.apiUserAgent, forHTTPHeaderField: "User-Agent")
-        req.setValue(isLoggedIn ? cookieHeader : "uin=0; qqmusic_fromtag=66", forHTTPHeaderField: "Cookie")
+        req.setValue(cookieOverride ?? (isLoggedIn ? cookieHeader : "uin=0; qqmusic_fromtag=66"), forHTTPHeaderField: "Cookie")
         do {
             let (respData, response) = try await URLSession.shared.data(for: req)
             guard (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
@@ -1065,7 +1065,7 @@ final class QQMusicAuth: ObservableObject {
         }
     }
 
-    private func decodeQQTrack(_ s: [String: Any], fallbackIndex: Int) -> Track? {
+    private func decodeQQTrack(_ s: [String: Any], fallbackIndex: Int, register: Bool = true) -> Track? {
         let mid = (s["mid"] as? String ?? s["songmid"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !mid.isEmpty else { return nil }
         let fileObj = s["file"] as? [String: Any]
@@ -1093,7 +1093,7 @@ final class QQMusicAuth: ObservableObject {
         guard let data = try? JSONSerialization.data(withJSONObject: trackJSON),
               let track = try? JSONDecoder().decode(Track.self, from: data)
         else { return nil }
-        registerTrack(id: track.id, mid: mid, mediaMid: mediaMid)
+        if register { registerTrack(id: track.id, mid: mid, mediaMid: mediaMid) }
         return track
     }
 
@@ -1433,7 +1433,7 @@ final class QQMusicAuth: ObservableObject {
         return Array(detail.tracks.shuffled().prefix(20))
     }
 
-    func searchSongs(query: String, limit: Int = 30) async -> [Track] {
+    private func searchSongRows(query: String, limit: Int, cookieOverride: String? = nil) async -> [[String: Any]] {
         let res = await postMusicu([
             "comm": ["ct": 19, "cv": 1859, "uin": 0],
             "req": [
@@ -1441,15 +1441,53 @@ final class QQMusicAuth: ObservableObject {
                 "method": "DoSearchForQQMusicDesktop",
                 "param": ["query": query, "search_type": 0, "num_per_page": min(max(limit, 10), 50), "page_num": 1, "grp": 1, "remoteplace": "txt.newclient.top"],
             ],
-        ])
+        ], cookieOverride: cookieOverride)
         guard let req = res?["req"] as? [String: Any],
               let data = req["data"] as? [String: Any],
               let body = data["body"] as? [String: Any],
               let songObj = body["song"] as? [String: Any],
               let list = songObj["list"] as? [[String: Any]]
         else { return [] }
-        return list.enumerated().compactMap { decodeQQTrack($0.element, fallbackIndex: $0.offset) }
+        return list
     }
+
+    func searchSongs(query: String, limit: Int = 30) async -> [Track] {
+        let rows = await searchSongRows(query: query, limit: limit)
+        return rows.enumerated().compactMap { decodeQQTrack($0.element, fallbackIndex: $0.offset) }
+    }
+
+    #if os(iOS)
+    func savedPlaybackAccounts() -> [SavedPlaybackAccount] {
+        records.compactMap { record in
+            guard !record.uin.isEmpty, !record.cookies.isEmpty else { return nil }
+            return SavedPlaybackAccount(platform: .qq, id: record.uin,
+                                        isMember: SavedPlaybackAccount.memberBadge(record.vipBadge), credentials: record.cookies)
+        }
+    }
+
+    func playbackFromSavedAccount(_ account: SavedPlaybackAccount, track: Track, query: String) async -> ResolvedAudio? {
+        let cookie = Self.buildCookieHeader(account.credentials)
+        guard !cookie.isEmpty else { return nil }
+        let rows = await searchSongRows(query: query, limit: 10, cookieOverride: cookie)
+        for (index, song) in rows.enumerated() {
+            guard let candidate = decodeQQTrack(song, fallbackIndex: index, register: false),
+                  PlaybackSources.matches(track, candidate),
+                  let mid = (song["mid"] ?? song["songmid"]) as? String, !mid.isEmpty else { continue }
+            let file = song["file"] as? [String: Any]
+            let variant = (file?["media_mid"] ?? song["strMediaMid"]) as? String ?? mid
+            let media = variant.isEmpty ? mid : variant
+            for (prefix, ext) in [("M500", "mp3"), ("C400", "m4a")] {
+                if let url = await Self.requestVkeyURL(songmid: mid, filename: prefix + media + "." + ext,
+                    uin: account.id, guid: guid(), cookieHeader: cookie),
+                    !url.path.lowercased().contains("trial") {
+                    return ResolvedAudio(url: url, fileType: ext, level: "standard")
+                }
+            }
+            break
+        }
+        return nil
+    }
+    #endif
 
     func searchPlaylists(query: String, limit: Int = 20) async -> [PlaylistSummary] {
         let res = await postMusicu([

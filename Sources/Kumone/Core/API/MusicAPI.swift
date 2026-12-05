@@ -850,8 +850,9 @@ enum MusicAPI {
         let data: [SongURLData]
     }
 
-    static func songURL(ids: [Int], level: String, using client: MusicClient = .shared) async throws -> [SongURLData] {
-        if await ExtraPlatformRouter.shared.activePlatform != nil {
+    static func songURL(ids: [Int], level: String, using client: MusicClient = .shared,
+                        useActivePlatform: Bool = true) async throws -> [SongURLData] {
+        if useActivePlatform, await ExtraPlatformRouter.shared.activePlatform != nil {
             return try await ExtraPlatformRouter.shared.songURLs(ids: ids, level: level)
         }
         let idString = "[" + ids.map(String.init).joined(separator: ",") + "]"
@@ -1117,13 +1118,14 @@ enum MusicAPI {
     }
 
     static func search(_ keywords: String, type: SearchType,
-                       limit: Int = 30, offset: Int = 0) async throws -> SearchResult {
-        if await ExtraPlatformRouter.shared.activePlatform != nil {
+                       limit: Int = 30, offset: Int = 0, useActivePlatform: Bool = true, using client: MusicClient = .shared) async throws -> SearchResult {
+        if useActivePlatform, await ExtraPlatformRouter.shared.activePlatform != nil {
             return try await ExtraPlatformRouter.shared.search(keywords, type: type, limit: limit, offset: offset)
         }
-        let resp = try await eapi(SearchResponse.self, "/cloudsearch/pc",
-                                  ["s": keywords, "type": type.rawValue,
-                                   "limit": limit, "offset": offset, "total": true])
+        let raw = try await client.eapi("/cloudsearch/pc",
+                                       ["s": keywords, "type": type.rawValue,
+                                        "limit": limit, "offset": offset, "total": true])
+        let resp = try client.decoded(SearchResponse.self, from: raw)
         return resp.result ?? SearchResult(songs: nil, albums: nil, artists: nil, playlists: nil,
                                            songCount: nil, albumCount: nil, artistCount: nil, playlistCount: nil)
     }

@@ -120,6 +120,22 @@ final class ExtraPlatformAuthStore: ObservableObject {
         AccountStore.shared.savedAccounts.count + QQMusicAuth.shared.savedAccounts.count + records.count
     }
 
+    #if os(iOS)
+    func savedPlaybackAccounts() -> [SavedPlaybackAccount] {
+        records.compactMap { record in
+            guard let platform = ProviderSongSource(rawValue: record.platform.rawValue) else { return nil }
+            switch platform {
+            case .kugou: guard record.credentials["token"]?.isEmpty == false else { return nil }
+            case .bodian: guard BodianMusicAPI.validSession(record.credentials) else { return nil }
+            case .qishui: guard QishuiMusicAPI.validSessionID(record.credentials["sessionid"] ?? "") else { return nil }
+            default: return nil
+            }
+            return SavedPlaybackAccount(platform: platform, id: record.id,
+                                        isMember: SavedPlaybackAccount.memberBadge(record.vipBadge), credentials: record.credentials)
+        }
+    }
+    #endif
+
     func savedAccounts(for platform: MusicPlatform) -> [SavedAccountSummary] {
         savedAccounts.filter { $0.platform == platform }
     }

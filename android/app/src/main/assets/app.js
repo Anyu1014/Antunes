@@ -3582,7 +3582,7 @@ function homeSectionToggle(label,key,orderKey){
   })}></label>${renameButton('tabOrder',orderKey||key,label)}</div>`;
 }
 let selecting=false,picked=new Set();
-function openSettingsReplace(){showOverlay('settings',settingsHTML(),{title:'设置',replace:true});}
+function openSettingsReplace(){showOverlay('settings',settingsHTML(),{title:'设置',replace:true});void loadPlaybackSources().then(()=>{if(overlayKind==='settings')refreshSettings();}).catch(()=>{});}
 // 设置页内容原地替换：重建整个 sheet 会重放入场动画，看起来就是闪一下
 function refreshSettings(){
   const body=overlayKind==='settings'?document.querySelector('#overlay .sheet-body'):null;
@@ -3600,10 +3600,52 @@ function collectionCoverSettingsRows(){
   return selectRow('竖屏歌单封面风格','collectionCoverStyle',choices,renderCover)+
     selectRow('横屏歌单封面风格','collectionCoverStyleLandscape',[...choices,['gradientFlow','渐变封面流光']],renderCover);
 }
+let playbackSourcesState={mode:'automatic',sources:[]};
+const playbackSourceLabels={automatic:'自动',official:'官方',accounts:'其他已登录平台',imported:'第三方音源'};
+async function loadPlaybackSources(){
+  const data=await native('playbackSources');
+  if(data && !Object.hasOwn(data,'crossPlatform'))playbackSourcesState=data;
+}
+async function setPlaybackSourceOptions(change){
+  try{
+    playbackSourcesState=await native('playbackSourceOptions',{...playbackSourcesState,...change});
+    refreshSettings();
+  }catch(err){errorToast(err);refreshSettings();}
+}
+function playbackSourceRows(){
+  const showMode=()=>menu('播放来源',Object.entries(playbackSourceLabels).map(([mode,label])=>
+    [label,playbackSourcesState.mode===mode?'tick':'',()=>setPlaybackSourceOptions({mode})]));
+  return listRow('播放来源','music',showMode,
+    `<span class="row-value">${e(playbackSourceLabels[playbackSourcesState.mode]||'自动')}</span>`)+
+    listRow('管理/导入音源','music',openPlaybackSources);
+}
+function openPlaybackSources(){
+  const update=async (op,args)=>{
+    try{
+      const data=await native(op,args);
+      if(data){playbackSourcesState=data;if(overlayKind==='playback-sources')openPlaybackSources();}
+    }catch(err){errorToast(err);}
+  };
+  const sources=playbackSourcesState.sources.map(source=>`<div class="row">
+    ${listRow(source.name,'music',()=>update('updatePlaybackSource',{id:source.id}),
+      `<span class="row-value">${source.enabled?'已启用':'已停用'} · ${source.count} 首</span>`)}
+    ${round('close',()=>confirmAction('删除音源','仅删除此配置，不影响已下载歌曲。',async()=>{
+      closeOverlay();
+      await update('updatePlaybackSource',{id:source.id,remove:true});
+      openPlaybackSources();
+    }),'删除 '+source.name,'danger')}
+  </div>`).join('');
+  showOverlay('playback-sources',`<div class="group">
+    ${listRow('导入 JSON 音源','plus',()=>update('importPlaybackSource'))}
+    ${sources||'<p class="secondary">还没有导入音源</p>'}</div>
+    <p class="secondary">导入你有权播放的 HTTPS 音频直链。name 为音源名，tracks 包含 title、artist、url。多位歌手用“ / ”分隔。</p>
+    <p class="secondary">自动顺序：当前平台官方 → 其他已登录平台（会员优先）→ 已导入音源。单独选择某一类时只使用该类，不切换登录账号。</p>`,
+    {title:'管理/导入音源',replace:true,onDone:openSettingsReplace});
+}
 function settingsHTML(expanded=new Set()){
   // 音质七档（与备用源码 MeloX 一致）：选到的档位拿不到时自动往下降。
   const qOpts=currentQualityOptions();
-  let html=`<div class="group-label">播放</div><div class="group">${selectRow('音质','quality',qOpts,async v=>{await native('quality',{value:v}).catch(()=>{});if(player.queue[player.index]){player.quality='';control('reload',{value:player.position||0,force:true});updateNowPlaying(true);}})}${selectRow('下载音质','downloadQuality',qOpts,v=>native('downloadQuality',{value:v}).catch(()=>{}))}${listRow('音效','eq',openEQ)}${listRow('睡眠定时','clock',openSleep)}</div>`;
+  let html=`<div class="group-label">播放与音效</div><div class="group">${playbackSourceRows()}${selectRow('音质','quality',qOpts,async v=>{await native('quality',{value:v}).catch(()=>{});if(player.queue[player.index]){player.quality='';control('reload',{value:player.position||0,force:true});updateNowPlaying(true);}})}${selectRow('下载音质','downloadQuality',qOpts,v=>native('downloadQuality',{value:v}).catch(()=>{}))}${listRow('音效','eq',openEQ)}${listRow('睡眠定时','clock',openSleep)}</div>`;
   const expLabel=isExtraMode()?'探索':'精选';
   html+=`<div class="group-label">启动</div><div class="group">${selectRow('冷启动板块','startTab',[['auto','自动（第一个板块）'],['home','推荐'],['explore',expLabel],['fm','漫游'],['library','我的'],['search','搜索']])}</div>`;
   const sectionGroup=(title,content,note='')=>`<details data-section-group="${title}"${expanded.has(title)?' open':''}><summary>${title}</summary>${content}${note?`<p class="group-note">${note}</p>`:''}</details>`;
@@ -3633,6 +3675,7 @@ function settingsHTML(expanded=new Set()){
 }
 function openSettings(){
   showOverlay('settings',settingsHTML(),{title:'设置'});
+  void loadPlaybackSources().then(()=>{if(overlayKind==='settings')refreshSettings();}).catch(()=>{});
   void loadSavedAccounts().catch(err=>toast(err.message));
   void loadQQStatus();
 }

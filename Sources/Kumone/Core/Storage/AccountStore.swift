@@ -338,6 +338,16 @@ final class AccountStore: ObservableObject {
         savedAccounts = records.map { .init(id: $0.id, nickname: $0.nickname, avatarUrl: $0.avatarUrl) }
     }
 
+    #if os(iOS)
+    func savedPlaybackAccounts() -> [SavedPlaybackAccount] {
+        ((try? SavedMusicAccounts.load()) ?? []).compactMap { record in
+            guard record.cookies["MUSIC_U"]?.isEmpty == false else { return nil }
+            return SavedPlaybackAccount(platform: .netease, id: String(record.id),
+                                        isMember: record.vipType.map { $0 > 0 }, credentials: record.cookies)
+        }
+    }
+    #endif
+
     private func saveActiveAccount(_ profile: UserProfile) throws {
         let previous = try SavedMusicAccounts.load()
         let records = try SavedMusicAccounts.updating(previous, profile: profile, cookies: MusicClient.shared.authenticationCookies())
@@ -465,6 +475,7 @@ private enum SavedMusicAccounts {
         let id: Int
         let nickname: String
         let avatarUrl: String?
+        let vipType: Int?
         let cookies: [String: String]
     }
 
@@ -475,7 +486,7 @@ private enum SavedMusicAccounts {
         var next = records
         let existingAvatar = next.first(where: { $0.id == profile.userId })?.avatarUrl
         let resolvedAvatar = (profile.avatarUrl?.isEmpty == false) ? profile.avatarUrl : existingAvatar
-        let record = Record(id: profile.userId, nickname: profile.nickname, avatarUrl: resolvedAvatar, cookies: cookies)
+        let record = Record(id: profile.userId, nickname: profile.nickname, avatarUrl: resolvedAvatar, vipType: profile.vipType, cookies: cookies)
         if let index = next.firstIndex(where: { $0.id == record.id }) {
             next[index] = record
         } else {

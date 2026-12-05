@@ -19,6 +19,7 @@ public class MainActivity extends Activity {
     WebView web;
     WebView qqEmbeddedWeb;
     MusicApi api;
+    PlaybackSources playbackSources;
     QQMusicAuth qqAuth;
     ExtraPlatformAuth extraAuth;
     QishuiPassportWeb qishuiPassport;
@@ -27,12 +28,15 @@ public class MainActivity extends Activity {
     boolean destroyed=false;
     private static final int PLAYLIST_COVER_REQUEST=42;
     private String coverPickerRequest;
+    private String sourcePickerRequest;
+    private static final int PLAYBACK_SOURCE_REQUEST=43;
     private long coverPickerSession;
     final BroadcastReceiver playback=new BroadcastReceiver(){public void onReceive(Context c,Intent i){emitState();}};
     @Override public void onCreate(Bundle saved){
         super.onCreate(saved);
         try{
             api=MusicApi.shared(this);
+            playbackSources=new PlaybackSources(this);
             qqAuth=QQMusicAuth.shared(this);
             extraAuth=ExtraPlatformAuth.shared(this);
             if(extraAuth.isLoggedIn()){
@@ -105,6 +109,14 @@ public class MainActivity extends Activity {
                 JSONObject a=new JSONObject(raw);Object result=new JSONObject();
                 switch(operation){
                     case "status":result=api.status();break;
+                    case "playbackSources":result=playbackSources.settings();break;
+                    case "playbackSourceOptions":{
+                        playbackSources.setOptions(a);result=playbackSources.settings();break;
+                    }
+                    case "updatePlaybackSource":{
+                        playbackSources.update(a.getString("id"),a.optBoolean("remove"));result=playbackSources.settings();break;
+                    }
+                    case "importPlaybackSource":ui.post(()->pickPlaybackSource(id));return;
                     case "request":result=api.request(a.getString("path"),a.optJSONObject("payload")==null?new JSONObject():a.getJSONObject("payload"),requestSession);break;
                     case "pickPlaylistCover":ui.post(()->pickPlaylistCover(id,requestSession));return;
                     case "updatePlaylistCover":result=api.updatePlaylistCover(a.getLong("id"),a.getString("jpeg"),requestSession);break;
@@ -282,8 +294,36 @@ public class MainActivity extends Activity {
         }catch(ActivityNotFoundException e){coverPickerRequest=null;reply(request,null,"找不到照片选择器");}
     }
 
+    private void pickPlaybackSource(String request) {
+        if (sourcePickerRequest!=null) {reply(request,null,"请先关闭当前文件选择器");return;}
+        Intent intent=new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("application/json");
+        sourcePickerRequest=request;
+        try { startActivityForResult(intent,PLAYBACK_SOURCE_REQUEST); }
+        catch (ActivityNotFoundException error) {sourcePickerRequest=null;reply(request,null,"系统文件选择器不可用");}
+    }
+
     @Override protected void onActivityResult(int code,int result,Intent data){
         super.onActivityResult(code,result,data);
+        if (code==PLAYBACK_SOURCE_REQUEST) {
+            String request=sourcePickerRequest;sourcePickerRequest=null;
+            if(request==null)return;
+            if(result!=RESULT_OK||data==null||data.getData()==null){reply(request,null,null);return;}
+            network.execute(()->{
+                try(InputStream input=getContentResolver().openInputStream(data.getData())){
+                    if(input==null)throw new IOException();
+                    ByteArrayOutputStream out=new ByteArrayOutputStream();
+                    byte[] buffer=new byte[8192];
+                    int n;
+                    while ((n=input.read(buffer))!=-1) {
+                        if (out.size()+n>PlaybackSources.MAX_BYTES) throw new IOException();
+                        out.write(buffer,0,n);
+                    }
+                    playbackSources.add(new String(out.toByteArray(),java.nio.charset.StandardCharsets.UTF_8));
+                    reply(request,playbackSources.settings(),null);
+                } catch (Exception error) {reply(request,null,"导入失败，请检查 JSON 格式、HTTPS 地址和文件大小");}
+            });
+            return;
+        }
         if(code!=PLAYLIST_COVER_REQUEST||coverPickerRequest==null)return;
         String request=coverPickerRequest;long session=coverPickerSession;coverPickerRequest=null;
         if(result!=RESULT_OK||data==null||data.getData()==null){reply(request,null,null);return;}

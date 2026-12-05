@@ -2461,8 +2461,8 @@ final class KugouMusicAPI {
         var normalized = raw
         if raw["listen_count"] != nil, raw["songname"] == nil {
             let name = string(raw["name"]), artist = string(raw["singername"])
-            let prefix = artist + " - "
-            if !artist.isEmpty, name.hasPrefix(prefix) { normalized["songname"] = String(name.dropFirst(prefix.count)) }
+            let split = splitArtistPrefix(title: name, artist: artist)
+            if split.title != name { normalized["songname"] = split.title }
         }
         if let album = raw["albuminfo"] as? [String: Any] { normalized["album_name"] = album["name"]; normalized["album_id"] = album["id"] }
         guard let song = mapTrack(normalized) else { return nil }
@@ -2893,6 +2893,35 @@ final class KugouMusicAPI {
         return item
     }
 
+    /// 歌手名之间的分隔符：副标题常用 "/"，歌名里常用 "、"。
+    private static let artistSeparators = CharacterSet(charactersIn: "、/,，;；&")
+
+    /// 把「歌手列表 - 歌名」里的歌手前缀去掉，前提是这段前缀与已知歌手列表是同一批人。
+    /// 歌手未知时只接受单一歌手的形态，避免把 "A、B" 这种歌名误当歌手。
+    static func splitArtistPrefix(title: String, artist: String) -> (title: String, artist: String) {
+        for separator in [" - ", " – ", " — ", " － "] {
+            guard let range = title.range(of: separator), range.lowerBound != title.startIndex else { continue }
+            let head = String(title[title.startIndex..<range.lowerBound]).trimmingCharacters(in: .whitespaces)
+            let rest = String(title[range.upperBound...]).trimmingCharacters(in: .whitespaces)
+            guard !rest.isEmpty else { continue }
+            let headNames = head.components(separatedBy: artistSeparators)
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty }
+            guard !headNames.isEmpty else { continue }
+            if artist.isEmpty {
+                if headNames.count == 1 { return (rest, head) }
+                continue
+            }
+            let known = artist.components(separatedBy: artistSeparators)
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty }
+            guard known.count == headNames.count else { continue }
+            let knownSet = Set(known.map { $0.lowercased() })
+            if headNames.allSatisfy({ knownSet.contains($0.lowercased()) }) { return (rest, artist) }
+        }
+        return (title, artist)
+    }
+
     private static func mapTrack(_ raw: [String: Any]) -> ProviderSong? {
         let trans = raw["trans_param"] as? [String: Any] ?? raw["transParam"] as? [String: Any] ?? [:]
         let qualityHashes = qualityHashes(raw: raw, trans: trans)
@@ -2914,6 +2943,9 @@ final class KugouMusicAPI {
                 title = filename
             }
         }
+        let splitPrefix = splitArtistPrefix(title: title, artist: artist)
+        title = splitPrefix.title
+        if artist.isEmpty { artist = splitPrefix.artist }
         guard !title.isEmpty, !hash.isEmpty || !albumAudioId.isEmpty else { return nil }
         let album = string(raw["album_name"] ?? raw["albumname"] ?? raw["album"] ?? (raw["albuminfo"] as? [String: Any])?["name"])
         let cover = normalizeURL(

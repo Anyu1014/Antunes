@@ -826,6 +826,8 @@ final class PlayerService: ObservableObject {
 
     /// 下一次解析跳过本地下载/缓存，直接走网络（手动换档位时置 true）。
     private var bypassLocalOnce = false
+    private var attemptedPlaybackSources: Set<String> = []
+    private var playingAlternateSource = false
 
     private func beginBackgroundTransitionTask() {
         endBackgroundTransitionTask()
@@ -880,6 +882,8 @@ final class PlayerService: ObservableObject {
         AudioSpectrum.shared.beginPreparing()
         resolveGeneration += 1
         let generation = resolveGeneration
+        attemptedPlaybackSources.removeAll()
+        playingAlternateSource = false
         if advancingAfterFailure {
             advancingAfterFailure = false
         } else {
@@ -910,6 +914,12 @@ final class PlayerService: ObservableObject {
         let cacheEnabled = SettingsManager.shared.enableAudioCache && !skipsLocalCopies && !bypassLocal
         lastResolveFailure = nil
         lastRefusalCode = nil
+        let mode = PlaybackSources.shared.mode
+        if !mode.allowsOfficial {
+            if await loadAlternateSource(for: track, generation: generation, resumeAt: resumeAt) { return }
+            if generation == resolveGeneration { handleUnplayable(track) }
+            return
+        }
 
         // A downloaded copy beats the network, and is all there is without one.
         if !skipsLocalCopies, !bypassLocal,
@@ -980,6 +990,8 @@ final class PlayerService: ObservableObject {
         guard generation == resolveGeneration else { return }
 
         guard let url = resolvedURL else {
+            if await loadAlternateSource(for: track, generation: generation, resumeAt: resumeAt) { return }
+            guard generation == resolveGeneration else { return }
             consecutiveFailures += 1
             let reason = track.playability(privilege: nil,
                                            isLoggedIn: AccountStore.shared.isLoggedIn,
@@ -1000,6 +1012,8 @@ final class PlayerService: ObservableObject {
         consecutiveFailures = 0
         servedQuality = resolvedServedQuality
         if data?.freeTrialInfo != nil {
+            if await loadAlternateSource(for: track, generation: generation, resumeAt: resumeAt) { return }
+            guard generation == resolveGeneration else { return }
             isTrial = true
             ToastCenter.shared.show(String(localized: "VIP 歌曲，当前为试听片段"))
         }
@@ -1021,6 +1035,11 @@ final class PlayerService: ObservableObject {
         }
 
         let asset = AVURLAsset(url: url)
+        if mode == .automatic {
+            await installResolvedAsset(asset, for: track, generation: generation, durationMS: data?.time,
+                                       remoteURL: url, resumeAt: resumeAt)
+            return
+        }
         let assetTrack = await loadAudioTrack(from: asset, timeout: 2)
         guard generation == resolveGeneration else { return }
 
@@ -1054,6 +1073,88 @@ final class PlayerService: ObservableObject {
             duration = TimeInterval(time) / 1000
             NowPlayingManager.shared.updateMetadata(for: track, duration: duration)
         }
+    }
+
+    private func loadAlternateSource(for track: Track, generation: Int, resumeAt: TimeInterval) async -> Bool {
+        let settings = PlaybackSources.shared
+        let mode = settings.mode
+        guard generation == resolveGeneration, !track.isCloud, !usesOfflineQueue else { return false }
+        let current = track.platformSong?.source ?? (QQMusicAuth.shared.trackMeta(for: track.id) != nil ? .qq : .netease)
+        if mode.allowsAccounts {
+            let query = track.name + " " + track.artistNames
+            for account in await settings.rankedAccounts(excluding: current) {
+                guard generation == resolveGeneration, settings.mode == mode else { return false }
+                guard attemptedPlaybackSources.insert(account.key).inserted else { continue }
+                if let (url, quality) = try? await resolveSavedSource(account, track: track, query: query),
+                   generation == resolveGeneration, settings.mode == mode,
+                   settings.savedAccounts(excluding: current).contains(where: { $0.key == account.key && $0.credentials == account.credentials }) {
+                    playingAlternateSource = true
+                    servedQuality = quality
+                    await installResolvedAsset(AVURLAsset(url: url), for: track, generation: generation, durationMS: nil,
+                                               remoteURL: url, resourceLoader: nil, resumeAt: resumeAt)
+                    return true
+                }
+            }
+        }
+        guard mode.allowsImported, settings.mode == mode, generation == resolveGeneration,
+              let url = settings.importedURL(for: track, excluding: attemptedPlaybackSources) else { return false }
+        attemptedPlaybackSources.insert(url.absoluteString)
+        playingAlternateSource = true
+        servedQuality = nil
+        await installResolvedAsset(AVURLAsset(url: url), for: track, generation: generation, durationMS: nil,
+                                   remoteURL: url, resourceLoader: nil, resumeAt: resumeAt)
+        return true
+    }
+
+    private func resolveSavedSource(_ account: SavedPlaybackAccount, track: Track, query: String) async throws -> (URL, String)? {
+        let source: (String, String)?
+        switch account.platform {
+        case .netease:
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.timeoutIntervalForRequest = 8
+            let client = MusicClient(configuration: configuration, persistsCookies: false)
+            client.setCookies(account.credentials)
+            let result = try await MusicAPI.search(query, type: .songs, limit: 10, useActivePlatform: false, using: client)
+            guard let song = result.songs?.first(where: { PlaybackSources.matches(track, $0) }),
+                  let response = try await MusicAPI.songURL(ids: [song.id], level: "standard", using: client, useActivePlatform: false).first,
+                  response.freeTrialInfo == nil, response.code == 200, let url = response.url else { return nil }
+            source = (url, response.servedQualityLevel(forRequested: "standard"))
+        case .qq:
+            source = await QQMusicAuth.shared.playbackFromSavedAccount(account, track: track, query: query)
+                .map { ($0.url.absoluteString, $0.level) }
+        case .kugou:
+            let api = KugouMusicAPI(playbackCredentials: account.credentials)
+            let songs = try await api.searchSongs(keyword: query, limit: 10)
+            guard let song = songs.first(where: { PlaybackSources.matches(track, title: $0.name, artist: $0.artists,
+                                                                           durationMS: $0.duration * 1_000) }),
+                  let result = try await api.songURLResult(song: song, quality: .standard) else { return nil }
+            source = (result.url, result.quality?.rawValue ?? "standard")
+        case .bodian:
+            let api = BodianMusicAPI()
+            try api.restore(account.credentials)
+            let songs = try await api.searchSongs(keyword: query, limit: 10, offset: 0).songs
+            guard let reference = songs.first(where: { PlaybackSources.matches(track, title: $0.name, artist: $0.artists,
+                                                                                durationMS: $0.duration * 1_000) })?.bodian else { return nil }
+            let result = try await api.playback(reference, quality: .standard)
+            source = (result.url, result.quality.rawValue)
+        case .qishui:
+            let api = QishuiMusicAPI()
+            try api.restore(account.credentials)
+            source = try await api.firstPartyPlaybackForAlternateAccount(track: track, query: query).map { ($0.url, $0.level.rawValue) }
+        }
+        guard let source, let url = PlaybackSources.mediaURL(source.0) else { return nil }
+        // Reject previews or unusable links before replacing the current queue item.
+        let asset = AVURLAsset(url: url)
+        let duration = await withTaskGroup(of: Double?.self) { group in
+            group.addTask { (try? await asset.load(.duration))?.seconds }
+            group.addTask { try? await Task.sleep(for: .seconds(5)); return nil }
+            let first = await group.next() ?? nil
+            group.cancelAll()
+            return first
+        }
+        guard let duration, PlaybackSources.matches(track, title: track.name, artist: track.artistNames,
+                                                     durationMS: duration * 1_000) else { return nil }
+        return (url, source.1)
     }
 
     // MARK: - FLAC source
@@ -1195,7 +1296,16 @@ final class PlayerService: ObservableObject {
         player.onError = { [weak self] error in
             guard let self, self.resolveGeneration == generation else { return }
             print("FLAC stream failed: \(error)")
-            self.handleUnplayable(track)
+            guard PlaybackSources.shared.mode == .automatic else {
+                self.handleUnplayable(track)
+                return
+            }
+            let resumeAt = self.livePlaybackTime
+            self.stopFLAC()
+            Task {
+                if await self.loadAlternateSource(for: track, generation: generation, resumeAt: resumeAt) { return }
+                if self.resolveGeneration == generation { self.handleUnplayable(track) }
+            }
         }
         player.setVolume(volume)
         flacPlayer = player
@@ -1443,6 +1553,15 @@ final class PlayerService: ObservableObject {
         engine.replaceCurrentItem(with: nil)
         releaseCurrentPlaybackResources()
         let connectivity = error.map(ConnectivityFailure.matches) ?? false
+        if playingAlternateSource || (!connectivity && PlaybackSources.shared.mode == .automatic) {
+            playingAlternateSource = false
+            let resumeAt = progress
+            Task {
+                if await loadAlternateSource(for: track, generation: generation, resumeAt: resumeAt) { return }
+                if generation == resolveGeneration { handleUnplayable(track) }
+            }
+            return
+        }
 
         guard itemRetryGeneration != generation else {
             if connectivity {
