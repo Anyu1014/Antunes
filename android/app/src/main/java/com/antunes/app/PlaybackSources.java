@@ -26,9 +26,10 @@ final class PlaybackSources {
     private String scope() { return prefs.getString("scope", ""); }
 
     enum Mode {
-        AUTOMATIC, OFFICIAL, ACCOUNTS;
+        AUTOMATIC, OFFICIAL, ACCOUNTS, CUSTOM;
         boolean allowsOfficial() { return this == AUTOMATIC || this == OFFICIAL; }
         boolean allowsAccounts() { return this == AUTOMATIC || this == ACCOUNTS; }
+        boolean allowsCustom() { return this == AUTOMATIC || this == CUSTOM; }
     }
     record Account(String platform, String id, Boolean member, JSONObject credentials) {
         String key() { return platform + ":" + id; }

@@ -33,6 +33,10 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.UUID;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import javax.crypto.Cipher;
 import javax.crypto.spec.IvParameterSpec;
 import javax.crypto.spec.SecretKeySpec;
@@ -1252,32 +1256,48 @@ final class ExtraPlatformAuth {
         if ("kugou".equals(p)) {
             JSONObject rec = activeRecord();
             JSONObject creds = rec != null ? rec.optJSONObject("credentials") : null;
+            ExecutorService pool = Executors.newFixedThreadPool(8);
             try {
-                Map<String, String> pr = new LinkedHashMap<>();
-                pr.put("category_id", "0");
-                pr.put("page", "1");
-                pr.put("pagesize", "24");
-                JSONObject resp = kugouRequest(KG_GATEWAY, "/v2/special_recommend", pr, false, creds);
-                JSONArray lists = parseKugouPlaylists(resp);
-                if (lists.length() == 0) lists = fetchKugouWebPlaylists(1);
-                out.put("playlists", lists);
-            } catch (Exception ignored) {
-                try { out.put("playlists", fetchKugouWebPlaylists(1)); } catch (Exception ignored2) {}
+                Future<JSONArray> fPlaylists = pool.submit(() -> {
+                    try {
+                        Map<String, String> pr = new LinkedHashMap<>();
+                        pr.put("category_id", "0");
+                        pr.put("page", "1");
+                        pr.put("pagesize", "24");
+                        JSONObject resp = kugouRequest(KG_GATEWAY, "/v2/special_recommend", pr, false, creds);
+                        JSONArray lists = parseKugouPlaylists(resp);
+                        return lists.length() == 0 ? fetchKugouWebPlaylists(1) : lists;
+                    } catch (Exception ignored) {
+                        try { return fetchKugouWebPlaylists(1); } catch (Exception ignored2) { return new JSONArray(); }
+                    }
+                });
+                Future<JSONArray> fCharts = pool.submit(() -> {
+                    try {
+                        JSONObject resp = kugouRequest(KG_GATEWAY, "/rank/v1/list", Collections.emptyMap(), false, creds);
+                        JSONArray charts = parseKugouCharts(resp);
+                        return charts.length() == 0 ? fetchKugouWebCharts() : charts;
+                    } catch (Exception ignored) {
+                        try { return fetchKugouWebCharts(); } catch (Exception ignored2) { return new JSONArray(); }
+                    }
+                });
+                Future<JSONArray> fTrending = pool.submit(() -> fetchKugouHomeSafe(() -> fetchKugouCardSongs(3, creds)));
+                Future<JSONArray> fForYou = pool.submit(() -> fetchKugouHomeSafe(() -> fetchKugouCardSongs(1, creds)));
+                Future<JSONArray> fNewSongs = pool.submit(() -> fetchKugouHomeSafe(() -> fetchKugouNewSongs(creds)));
+                Future<JSONArray> fHiddenGems = pool.submit(() -> fetchKugouHomeSafe(() -> fetchKugouCardSongs(4, creds)));
+                Future<JSONArray> fNewAlbums = pool.submit(this::fetchKugouNewAlbums);
+                Future<JSONArray> fTopArtists = pool.submit(this::fetchKugouTopArtists);
+
+                out.put("playlists", awaitJsonArray(fPlaylists));
+                out.put("charts", awaitJsonArray(fCharts));
+                out.put("trending", awaitJsonArray(fTrending));
+                out.put("forYou", awaitJsonArray(fForYou));
+                out.put("newSongs", awaitJsonArray(fNewSongs));
+                out.put("hiddenGems", awaitJsonArray(fHiddenGems));
+                out.put("newAlbums", awaitJsonArray(fNewAlbums));
+                out.put("topArtists", awaitJsonArray(fTopArtists));
+            } finally {
+                pool.shutdownNow();
             }
-            try {
-                JSONObject resp = kugouRequest(KG_GATEWAY, "/rank/v1/list", Collections.emptyMap(), false, creds);
-                JSONArray charts = parseKugouCharts(resp);
-                if (charts.length() == 0) charts = fetchKugouWebCharts();
-                out.put("charts", charts);
-            } catch (Exception ignored) {
-                try { out.put("charts", fetchKugouWebCharts()); } catch (Exception ignored2) {}
-            }
-            try { out.put("trending", fetchKugouCardSongs(3, creds)); } catch (Exception ignored) {}
-            try { out.put("forYou", fetchKugouCardSongs(1, creds)); } catch (Exception ignored) {}
-            try { out.put("newSongs", fetchKugouNewSongs(creds)); } catch (Exception ignored) {}
-            try { out.put("hiddenGems", fetchKugouCardSongs(4, creds)); } catch (Exception ignored) {}
-            try { out.put("newAlbums", fetchKugouNewAlbums()); } catch (Exception ignored) {}
-            try { out.put("topArtists", fetchKugouTopArtists()); } catch (Exception ignored) {}
         } else if ("bodian".equals(p)) {
             try {
                 JSONObject resp = bodianCall("/api/service/home/bangNew", Collections.emptyMap(), null, "GET", false, false);
@@ -1294,6 +1314,24 @@ final class ExtraPlatformAuth {
             try { out.put("radios", fetchQishuiRadios()); } catch (Exception ignored) {}
         }
         return out;
+    }
+
+    private static JSONArray fetchKugouHomeSafe(Callable<JSONArray> supplier) {
+        try {
+            JSONArray r = supplier.call();
+            return r != null ? r : new JSONArray();
+        } catch (Exception ignored) {
+            return new JSONArray();
+        }
+    }
+
+    private static JSONArray awaitJsonArray(Future<JSONArray> f) {
+        try {
+            JSONArray r = f.get();
+            return r != null ? r : new JSONArray();
+        } catch (Exception ignored) {
+            return new JSONArray();
+        }
     }
 
     JSONObject fetchExplore(String category, int offset, JSONArray exposureIds) throws Exception {

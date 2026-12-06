@@ -61,6 +61,7 @@ public class PlaybackService extends Service {
     MusicApi api;
     QQMusicAuth qqAuth;
     ExtraPlatformAuth extraAuth;
+    CustomSourceManager customSources;
     final BroadcastReceiver noisy = new BroadcastReceiver() { public void onReceive(Context c, Intent i) { pause(); } };
 
     static synchronized SimpleCache sharedCache(Context context) {
@@ -168,7 +169,7 @@ public class PlaybackService extends Service {
 
     @Override public void onCreate() {
         super.onCreate(); current = this;
-        try { api = MusicApi.shared(this); qqAuth = QQMusicAuth.shared(this); extraAuth = ExtraPlatformAuth.shared(this); } catch (Exception e) { stopSelf(); return; }
+        try { api = MusicApi.shared(this); qqAuth = QQMusicAuth.shared(this); extraAuth = ExtraPlatformAuth.shared(this); customSources = CustomSourceManager.shared(this); } catch (Exception e) { stopSelf(); return; }
         audio = (AudioManager)getSystemService(AUDIO_SERVICE);
         PowerManager pm = (PowerManager)getSystemService(POWER_SERVICE);
         if (pm != null) {
@@ -420,7 +421,19 @@ public class PlaybackService extends Service {
             String active=activePlatform();
             String url=null, referer=null, cookie=null, level="", mime=null;
             String borrowedBy=null;
-            if (mode.allowsAccounts()) {
+            // 若启用了自定义音源脚本，在「自动」或「自定义音源」模式下优先尝试自定义音源（与 iOS / Coda 一致）。
+            if (mode.allowsCustom() && customSources != null && customSources.hasEnabledSources()) {
+                String wanted=getSharedPreferences("player",MODE_PRIVATE).getString("quality","exhigh");
+                if (wanted==null||wanted.isBlank()||"higher".equals(wanted)) wanted="exhigh";
+                CustomSourceManager.ResolvedStream cs = customSources.resolve(track, wanted, api, qqAuth, extraAuth);
+                if (cs != null && submittedSession == api.sessionEpoch() && sources.mode() == mode) {
+                    url = cs.url;
+                    level = cs.quality;
+                    borrowedBy = cs.scriptName;
+                    mime = cs.isFlac ? MimeTypes.AUDIO_FLAC : null;
+                }
+            }
+            if (url == null && mode.allowsAccounts()) {
                 String artist=PlaybackSources.artist(track);
                 // 只用「歌名 + 首位歌手」检索：把整串歌手拼进去会让各平台搜索退化成 0 结果。
                 java.util.List<String> artistList=PlaybackSources.artistNames(track);

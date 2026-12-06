@@ -51,6 +51,10 @@ public enum Platform {
         NSPasteboard.general.setString(string, forType: .string)
     }
 
+    public static var pasteboardString: String? {
+        NSPasteboard.general.string(forType: .string)
+    }
+
     public static var windowBackgroundColor: Color {
         Color(nsColor: .windowBackgroundColor)
     }
@@ -109,6 +113,10 @@ public enum Platform {
 
     public static func copyToPasteboard(string: String) {
         UIPasteboard.general.string = string
+    }
+
+    public static var pasteboardString: String? {
+        UIPasteboard.general.string
     }
 
     public static var windowBackgroundColor: Color {

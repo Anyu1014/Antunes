@@ -1560,6 +1560,9 @@ private struct CompactTrackHeader: View {
                         SongCommentsMenuButton(track: track, showsIcons: true) {
                             commentsTrack = track
                         }
+                        #if os(iOS)
+                        PlaybackSourceMenu()
+                        #endif
                         Menu {
                             ForEach(LyricsSourcePreference.allCases) { source in
                                 Button {
@@ -2296,6 +2299,9 @@ private struct MinimalTrackInfoRow: View {
             SongCommentsMenuButton(track: track, showsIcons: true) {
                 commentsTrack = track
             }
+            #if os(iOS)
+            PlaybackSourceMenu()
+            #endif
             Menu {
                 ForEach(LyricsSourcePreference.allCases) { source in
                     Button {
@@ -2722,3 +2728,31 @@ struct MiniLyricsView: View {
             .multilineTextAlignment(.center)
     }
 }
+
+#if os(iOS)
+private struct PlaybackSourceMenu: View {
+    @ObservedObject private var playbackSources = PlaybackSources.shared
+    @EnvironmentObject private var player: PlayerService
+
+    var body: some View {
+        Menu {
+            ForEach(PlaybackSources.Mode.allCases, id: \.rawValue) { mode in
+                Button {
+                    guard playbackSources.mode != mode else { return }
+                    playbackSources.setMode(mode)
+                    player.reloadCurrentTrackForSourceChange()
+                    ToastCenter.shared.show("播放来源已切换为：\(mode.title)")
+                } label: {
+                    if playbackSources.mode == mode {
+                        Label(mode.title, systemImage: "checkmark")
+                    } else {
+                        Text(mode.title)
+                    }
+                }
+            }
+        } label: {
+            Label("播放来源", systemImage: "antenna.radiowaves.left.and.right")
+        }
+    }
+}
+#endif

@@ -1102,6 +1102,29 @@ final class PlayerService: ObservableObject {
         guard generation == resolveGeneration, !track.isCloud, !usesOfflineQueue else { return false }
         let current = track.platformSong?.source ?? (QQMusicAuth.shared.trackMeta(for: track.id) != nil ? .qq : .netease)
         let active = AccountStore.shared.activePlatform
+        // 若启用了自定义音源脚本，在「自动」或「自定义音源」模式下优先尝试自定义音源（与 Coda 一致）。
+        if mode.allowsCustom, CustomSourceStore.shared.hasEnabledSources {
+            let wanted = SettingsManager.shared.audioQuality.normalized
+            if let resolved = await CustomSourceResolver.resolve(track: track, quality: wanted),
+               generation == resolveGeneration, settings.mode == mode {
+                playingAlternateSource = true
+                playingOffline = false
+                borrowedPlatform = resolved.scriptName
+                servedQuality = resolved.quality
+                if resolved.isFLAC {
+                    if let local = await Self.downloadBorrowedFLAC(resolved.url, platform: "custom",
+                                                                    trackID: track.id, quality: resolved.quality) {
+                        installLocalFLACFile(local, for: track, generation: generation,
+                                             durationSeconds: track.duration > 0 ? track.duration : nil, resumeAt: resumeAt)
+                        return true
+                    }
+                }
+                await installResolvedAsset(AVURLAsset(url: resolved.url), for: track, generation: generation,
+                                           durationMS: nil, remoteURL: resolved.url, resourceLoader: nil, resumeAt: resumeAt)
+                return true
+            }
+            guard generation == resolveGeneration, settings.mode == mode else { return false }
+        }
         // 「其他已登录平台」模式下，搜索切到别的平台只是拉取列表，本体仍在当前主平台中：
         // 排除当前主平台（active）而非搜索来源平台（current），并优先尝试 current 平台。
         let excluded = mode.allowsOfficial ? current : active.source

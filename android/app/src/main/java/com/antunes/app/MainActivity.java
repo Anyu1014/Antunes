@@ -20,6 +20,7 @@ public class MainActivity extends Activity {
     WebView qqEmbeddedWeb;
     MusicApi api;
     PlaybackSources playbackSources;
+    CustomSourceManager customSources;
     QQMusicAuth qqAuth;
     ExtraPlatformAuth extraAuth;
     QishuiPassportWeb qishuiPassport;
@@ -27,14 +28,17 @@ public class MainActivity extends Activity {
     final Handler ui=new Handler(Looper.getMainLooper());
     boolean destroyed=false;
     private static final int PLAYLIST_COVER_REQUEST=42;
+    private static final int CUSTOM_SOURCE_PICK_REQUEST=43;
     private String coverPickerRequest;
     private long coverPickerSession;
+    private String customSourcePickerRequest;
     final BroadcastReceiver playback=new BroadcastReceiver(){public void onReceive(Context c,Intent i){emitState();}};
     @Override public void onCreate(Bundle saved){
         super.onCreate(saved);
         try{
             api=MusicApi.shared(this);
             playbackSources=new PlaybackSources(this);
+            customSources=CustomSourceManager.shared(this);
             qqAuth=QQMusicAuth.shared(this);
             extraAuth=ExtraPlatformAuth.shared(this);
             if(extraAuth.isLoggedIn()){
@@ -112,6 +116,66 @@ public class MainActivity extends Activity {
                     case "playbackSourceOptions":{
                         playbackSources.setOptions(a);result=playbackSources.settings();break;
                     }
+                    case "customSourcesList":
+                        customSources.loadEnabledAsync();
+                        result=customSources.snapshot();
+                        break;
+                    case "customSourceImportUrl":
+                        result=customSources.importOnline(a.getString("url"));
+                        break;
+                    case "customSourcePickFile":
+                        ui.post(()->pickCustomSourceFiles(id));
+                        return;
+                    case "customSourceExport": {
+                        String exported=customSources.exportData();
+                        int cnt=customSources.snapshot().length();
+                        ui.post(()->{
+                            android.content.ClipboardManager cm=(android.content.ClipboardManager)getSystemService(CLIPBOARD_SERVICE);
+                            if(cm!=null)cm.setPrimaryClip(android.content.ClipData.newPlainText("Antunes Custom Sources",exported));
+                        });
+                        result=new JSONObject().put("count",cnt);
+                        break;
+                    }
+                    case "customSourceImportClipboard": {
+                        java.util.concurrent.CompletableFuture<String> clipFut=new java.util.concurrent.CompletableFuture<>();
+                        ui.post(()->{
+                            String txt="";
+                            try{
+                                android.content.ClipboardManager cm=(android.content.ClipboardManager)getSystemService(CLIPBOARD_SERVICE);
+                                if(cm!=null&&cm.hasPrimaryClip()&&cm.getPrimaryClip()!=null&&cm.getPrimaryClip().getItemCount()>0){
+                                    CharSequence cs=cm.getPrimaryClip().getItemAt(0).coerceToText(MainActivity.this);
+                                    if(cs!=null)txt=cs.toString();
+                                }
+                            }catch(Exception ignored){}
+                            clipFut.complete(txt);
+                        });
+                        String clipText=clipFut.get(5,java.util.concurrent.TimeUnit.SECONDS);
+                        int imported=customSources.importData(clipText);
+                        result=new JSONObject().put("count",imported).put("sources",customSources.snapshot());
+                        break;
+                    }
+                    case "customSourceToggle":
+                        customSources.setEnabled(a.getString("id"),a.getBoolean("enabled"));
+                        result=customSources.snapshot();
+                        break;
+                    case "customSourceMove":
+                        customSources.move(a.getString("id"),a.getInt("delta"));
+                        result=customSources.snapshot();
+                        break;
+                    case "customSourceRemove":
+                        customSources.remove(a.getString("id"));
+                        result=customSources.snapshot();
+                        break;
+                    case "customSourceReload":
+                        customSources.reload(a.getString("id"));
+                        result=customSources.snapshot();
+                        break;
+                    case "customSourceMeasureLatency":
+                        result=customSources.measureLatency(a.getString("id"));
+                        break;
+                    case "customSourceMeasureAll":
+                        result=customSources.measureAllLatencies();
+                        break;
                     case "request":result=api.request(a.getString("path"),a.optJSONObject("payload")==null?new JSONObject():a.getJSONObject("payload"),requestSession);break;
                     case "pickPlaylistCover":ui.post(()->pickPlaylistCover(id,requestSession));return;
                     case "updatePlaylistCover":result=api.updatePlaylistCover(a.getLong("id"),a.getString("jpeg"),requestSession);break;
@@ -286,8 +350,54 @@ public class MainActivity extends Activity {
         }catch(ActivityNotFoundException e){coverPickerRequest=null;reply(request,null,"找不到照片选择器");}
     }
 
+    private void pickCustomSourceFiles(String request){
+        if(customSourcePickerRequest!=null){reply(request,null,"正在选择脚本文件");return;}
+        Intent picker=new Intent(Intent.ACTION_OPEN_DOCUMENT)
+            .addCategory(Intent.CATEGORY_OPENABLE)
+            .setType("*/*")
+            .putExtra(Intent.EXTRA_ALLOW_MULTIPLE,true);
+        try{
+            customSourcePickerRequest=request;
+            startActivityForResult(picker,CUSTOM_SOURCE_PICK_REQUEST);
+        }catch(ActivityNotFoundException e){customSourcePickerRequest=null;reply(request,null,"找不到文件选择器");}
+    }
+
     @Override protected void onActivityResult(int code,int result,Intent data){
         super.onActivityResult(code,result,data);
+        if(code==CUSTOM_SOURCE_PICK_REQUEST&&customSourcePickerRequest!=null){
+            String request=customSourcePickerRequest;customSourcePickerRequest=null;
+            if(result!=RESULT_OK||data==null){reply(request,null,null);return;}
+            network.execute(()->{
+                try{
+                    java.util.List<android.net.Uri> uris=new java.util.ArrayList<>();
+                    if(data.getClipData()!=null){
+                        for(int i=0;i<data.getClipData().getItemCount();i++) uris.add(data.getClipData().getItemAt(i).getUri());
+                    }else if(data.getData()!=null){
+                        uris.add(data.getData());
+                    }
+                    int ok=0;
+                    StringBuilder errs=new StringBuilder();
+                    for(android.net.Uri u:uris){
+                        String name="script.js";
+                        try(android.database.Cursor c=getContentResolver().query(u,new String[]{android.provider.OpenableColumns.DISPLAY_NAME},null,null,null)){
+                            if(c!=null&&c.moveToFirst()){String n=c.getString(0);if(n!=null&&!n.isEmpty())name=n;}
+                        }catch(Exception ignored){}
+                        try(InputStream in=getContentResolver().openInputStream(u)){
+                            if(in==null)throw new IOException("无法读取文件");
+                            String text=new String(in.readAllBytes(),java.nio.charset.StandardCharsets.UTF_8);
+                            customSources.importScript(text,name,"");
+                            ok++;
+                        }catch(Exception ex){
+                            if(errs.length()>0)errs.append("\n");
+                            errs.append(name).append("：").append(ex.getMessage());
+                        }
+                    }
+                    if(ok==0&&errs.length()>0)throw new IOException(errs.toString());
+                    reply(request,new JSONObject().put("count",ok).put("errors",errs.toString()).put("sources",customSources.snapshot()),null);
+                }catch(Exception e){reply(request,null,e.getMessage()!=null?e.getMessage():"导入失败");}
+            });
+            return;
+        }
         if(code!=PLAYLIST_COVER_REQUEST||coverPickerRequest==null)return;
         String request=coverPickerRequest;long session=coverPickerSession;coverPickerRequest=null;
         if(result!=RESULT_OK||data==null||data.getData()==null){reply(request,null,null);return;}

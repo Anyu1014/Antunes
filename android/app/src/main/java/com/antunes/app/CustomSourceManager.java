@@ -1,0 +1,1232 @@
+package com.antunes.app;
+
+import android.content.Context;
+import android.os.Handler;
+import android.os.Looper;
+import android.util.Base64;
+import android.webkit.JavascriptInterface;
+import android.webkit.WebSettings;
+import android.webkit.WebView;
+import android.webkit.WebViewClient;
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import javax.crypto.Cipher;
+import javax.crypto.spec.IvParameterSpec;
+import javax.crypto.spec.SecretKeySpec;
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
+import java.security.KeyFactory;
+import java.security.MessageDigest;
+import java.security.PublicKey;
+import java.security.spec.X509EncodedKeySpec;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+
+/**
+ * Android 端 LX Music 2.0 自定义音源管理器与沙箱运行时（与 iOS / Coda 格式 100% 互通）。
+ * 每个已启用脚本运行在独立的离屏 WebView（V8）中，网络请求与加密通过原生桥接完成。
+ */
+final class CustomSourceManager {
+    private static final int MAX_SCRIPT_SIZE = 5 * 1024 * 1024;
+    private static final String FORMAT_NAME = "coda.custom-sources";
+    private static final List<String> TOKEN_ORDER = Arrays.asList("128k", "320k", "flac", "flac24bit");
+    private static final List<String> SEARCHABLE_PLATFORMS = Arrays.asList("wy", "tx", "kg");
+    private static final String USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+
+    private static CustomSourceManager instance;
+
+    static synchronized CustomSourceManager shared(Context context) {
+        if (instance == null) instance = new CustomSourceManager(context.getApplicationContext());
+        return instance;
+    }
+
+    static final class ResolvedStream {
+        final String url;
+        final String quality;
+        final String scriptName;
+        final boolean isFlac;
+        ResolvedStream(String url, String quality, String scriptName, boolean isFlac) {
+            this.url = url;
+            this.quality = quality;
+            this.scriptName = scriptName;
+            this.isFlac = isFlac;
+        }
+    }
+
+    private final Context appContext;
+    private final Handler ui = new Handler(Looper.getMainLooper());
+    private final ExecutorService httpPool = Executors.newCachedThreadPool();
+    private final File storeFile;
+    private final List<JSONObject> sources = new ArrayList<>();
+    private final Map<String, ScriptRuntime> runtimes = new ConcurrentHashMap<>();
+    private final Map<String, String> statuses = new ConcurrentHashMap<>();
+    private final Map<String, String> statusErrors = new ConcurrentHashMap<>();
+    private final Map<String, Integer> latencies = new ConcurrentHashMap<>();
+    private final Map<String, String> latencyErrors = new ConcurrentHashMap<>();
+    private final Map<String, Boolean> measuring = new ConcurrentHashMap<>();
+    private final Map<String, JSONObject> updateNotices = new ConcurrentHashMap<>();
+
+    private CustomSourceManager(Context appContext) {
+        this.appContext = appContext;
+        File dir = new File(appContext.getFilesDir(), "custom_sources");
+        if (!dir.exists()) dir.mkdirs();
+        this.storeFile = new File(dir, "sources.json");
+        loadFromDisk();
+    }
+
+    private synchronized void loadFromDisk() {
+        sources.clear();
+        if (!storeFile.exists()) return;
+        try (InputStream in = new FileInputStream(storeFile)) {
+            JSONArray arr = new JSONArray(new String(in.readAllBytes(), StandardCharsets.UTF_8));
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject o = arr.optJSONObject(i);
+                if (o != null) sources.add(o);
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private synchronized void saveToDisk() {
+        JSONArray arr = new JSONArray();
+        for (JSONObject o : sources) arr.put(o);
+        File tmp = new File(storeFile.getParentFile(), "sources.json.tmp");
+        try (FileOutputStream out = new FileOutputStream(tmp)) {
+            out.write(arr.toString().getBytes(StandardCharsets.UTF_8));
+            out.getFD().sync();
+            tmp.renameTo(storeFile);
+        } catch (Exception ignored) {
+            if (tmp.exists()) tmp.delete();
+        }
+    }
+
+    synchronized boolean hasEnabledSources() {
+        for (JSONObject o : sources) {
+            if (o.optBoolean("isEnabled", true)) return true;
+        }
+        return false;
+    }
+
+    synchronized JSONArray snapshot() {
+        JSONArray out = new JSONArray();
+        for (JSONObject s : sources) {
+            try {
+                String id = s.getString("id");
+                JSONObject item = new JSONObject();
+                item.put("id", id);
+                item.put("name", s.optString("name", "未命名音源"));
+                item.put("summary", s.optString("summary", ""));
+                item.put("version", s.optString("version", ""));
+                item.put("author", s.optString("author", ""));
+                item.put("homepage", s.optString("homepage", ""));
+                item.put("sourceURL", s.optString("sourceURL", ""));
+                item.put("isEnabled", s.optBoolean("isEnabled", true));
+                item.put("capabilities", s.optJSONObject("capabilities"));
+                item.put("status", statuses.getOrDefault(id, "idle"));
+                item.put("error", statusErrors.getOrDefault(id, ""));
+                item.put("measuring", Boolean.TRUE.equals(measuring.get(id)));
+                Integer ms = latencies.get(id);
+                if (ms != null) item.put("latencyMs", ms);
+                String lErr = latencyErrors.get(id);
+                if (lErr != null && !lErr.isEmpty()) item.put("latencyError", lErr);
+                JSONObject notice = updateNotices.get(id);
+                if (notice != null) item.put("updateNotice", notice);
+                out.put(item);
+            } catch (Exception ignored) {}
+        }
+        return out;
+    }
+
+    // MARK: - Import / Export
+
+    JSONObject importScript(String text, String fileName, String sourceURL) throws Exception {
+        if (text == null || text.isEmpty()) throw new IOException("文件为空");
+        if (text.getBytes(StandardCharsets.UTF_8).length > MAX_SCRIPT_SIZE) throw new IOException("脚本超过 5 MB");
+        JSONObject item = upsert(text, stripExt(fileName), sourceURL, null);
+        try { ensureRuntime(item.getString("id")); } catch (Exception ignored) {}
+        return snapshotItem(item.getString("id"));
+    }
+
+    JSONObject importOnline(String address) throws Exception {
+        String trimmed = address == null ? "" : address.trim();
+        if (!trimmed.toLowerCase(Locale.ROOT).startsWith("http://") && !trimmed.toLowerCase(Locale.ROOT).startsWith("https://")) {
+            throw new IOException("请输入 http 或 https 链接");
+        }
+        HttpURLConnection conn = (HttpURLConnection) new URL(trimmed).openConnection();
+        String body;
+        try {
+            conn.setRequestMethod("GET");
+            conn.setConnectTimeout(15000);
+            conn.setReadTimeout(20000);
+            conn.setInstanceFollowRedirects(true);
+            conn.setRequestProperty("User-Agent", "Mozilla/5.0");
+            int code = conn.getResponseCode();
+            if (code < 200 || code >= 300) throw new IOException("下载失败（HTTP " + code + "）");
+            try (InputStream is = conn.getInputStream()) {
+                body = readUtf8(is, MAX_SCRIPT_SIZE + 1);
+            }
+        } finally {
+            conn.disconnect();
+        }
+        String path = new URL(trimmed).getPath();
+        String fileName = path != null && path.contains("/") ? path.substring(path.lastIndexOf('/') + 1) : "script.js";
+        return importScript(body, fileName, trimmed);
+    }
+
+    synchronized String exportData() throws Exception {
+        JSONObject root = new JSONObject();
+        root.put("format", FORMAT_NAME);
+        root.put("version", 1);
+        JSONArray arr = new JSONArray();
+        for (JSONObject s : sources) {
+            JSONObject item = new JSONObject();
+            item.put("name", s.optString("name", ""));
+            item.put("script", s.optString("script", ""));
+            String url = s.optString("sourceURL", "");
+            if (!url.isEmpty()) item.put("sourceURL", url);
+            item.put("isEnabled", s.optBoolean("isEnabled", true));
+            arr.put(item);
+        }
+        root.put("sources", arr);
+        return root.toString();
+    }
+
+    int importData(String text) throws Exception {
+        String trimmed = text == null ? "" : text.trim();
+        if (trimmed.isEmpty()) throw new IOException("剪贴板里没有音源");
+        if (trimmed.startsWith("{")) {
+            try {
+                JSONObject obj = new JSONObject(trimmed);
+                String fmt = obj.optString("format", "");
+                if (FORMAT_NAME.equals(fmt) || "antunes.custom-sources".equals(fmt)) {
+                    JSONArray arr = obj.optJSONArray("sources");
+                    int count = 0;
+                    if (arr != null) {
+                        for (int i = 0; i < arr.length(); i++) {
+                            JSONObject it = arr.optJSONObject(i);
+                            if (it == null) continue;
+                            try {
+                                upsert(it.optString("script", ""), it.optString("name", ""),
+                                    it.optString("sourceURL", ""), it.optBoolean("isEnabled", true));
+                                count++;
+                            } catch (Exception ignored) {}
+                        }
+                    }
+                    if (count == 0) throw new IOException("不是有效的音源脚本");
+                    loadEnabledAsync();
+                    return count;
+                }
+            } catch (IOException io) {
+                throw io;
+            } catch (Exception ignored) {}
+        }
+        String[] rawLines = trimmed.split("\\r?\\n");
+        List<String> lines = new ArrayList<>();
+        for (String l : rawLines) {
+            String t = l.trim();
+            if (!t.isEmpty()) lines.add(t);
+        }
+        boolean allUrls = !lines.isEmpty();
+        for (String l : lines) {
+            String lo = l.toLowerCase(Locale.ROOT);
+            if (!lo.startsWith("http://") && !lo.startsWith("https://")) { allUrls = false; break; }
+        }
+        if (allUrls) {
+            int count = 0;
+            Exception lastErr = null;
+            for (String l : lines) {
+                try { importOnline(l); count++; } catch (Exception e) { lastErr = e; }
+            }
+            if (count == 0 && lastErr != null) throw lastErr;
+            return count;
+        }
+        JSONObject item = upsert(trimmed, "", "", null);
+        try { ensureRuntime(item.getString("id")); } catch (Exception ignored) {}
+        return 1;
+    }
+
+    private synchronized JSONObject upsert(String text, String fallbackName, String sourceURL, Boolean isEnabled) throws Exception {
+        if (text == null || text.isEmpty()) throw new IOException("文件为空");
+        if (text.getBytes(StandardCharsets.UTF_8).length > MAX_SCRIPT_SIZE) throw new IOException("脚本超过 5 MB");
+        if (!text.contains("lx")) throw new IOException("不是有效的音源脚本");
+        Map<String, String> header = parseHeader(text);
+        String name = header.getOrDefault("name", "").trim();
+        if (name.isEmpty()) name = (fallbackName != null && !fallbackName.isEmpty()) ? fallbackName : "未命名音源";
+        if (name.length() > 48) name = name.substring(0, 48);
+
+        int existingIdx = -1;
+        String id = UUID.randomUUID().toString();
+        boolean enabled = isEnabled != null ? isEnabled : true;
+        for (int i = 0; i < sources.size(); i++) {
+            if (name.equals(sources.get(i).optString("name"))) {
+                existingIdx = i;
+                id = sources.get(i).getString("id");
+                if (isEnabled == null) enabled = sources.get(i).optBoolean("isEnabled", true);
+                break;
+            }
+        }
+        JSONObject item = new JSONObject();
+        item.put("id", id);
+        item.put("name", name);
+        item.put("summary", clip(header.getOrDefault("description", ""), 200));
+        item.put("version", clip(header.getOrDefault("version", ""), 24));
+        item.put("author", clip(header.getOrDefault("author", ""), 48));
+        item.put("homepage", clip(header.getOrDefault("homepage", ""), 200));
+        item.put("script", text);
+        item.put("sourceURL", sourceURL == null ? "" : sourceURL);
+        item.put("isEnabled", enabled);
+        item.put("importedAt", System.currentTimeMillis());
+
+        if (existingIdx >= 0) sources.set(existingIdx, item);
+        else sources.add(item);
+        unload(id);
+        saveToDisk();
+        return item;
+    }
+
+    private JSONObject snapshotItem(String id) {
+        JSONArray arr = snapshot();
+        for (int i = 0; i < arr.length(); i++) {
+            JSONObject o = arr.optJSONObject(i);
+            if (o != null && id.equals(o.optString("id"))) return o;
+        }
+        return new JSONObject();
+    }
+
+    // MARK: - Edit / Lifecycle
+
+    synchronized void setEnabled(String id, boolean enabled) {
+        for (JSONObject s : sources) {
+            if (id.equals(s.optString("id"))) {
+                try { s.put("isEnabled", enabled); } catch (Exception ignored) {}
+                if (!enabled) unload(id);
+                else httpPool.execute(() -> { try { ensureRuntime(id); } catch (Exception ignored) {} });
+                saveToDisk();
+                return;
+            }
+        }
+    }
+
+    synchronized void move(String id, int delta) {
+        int idx = -1;
+        for (int i = 0; i < sources.size(); i++) {
+            if (id.equals(sources.get(i).optString("id"))) { idx = i; break; }
+        }
+        if (idx < 0) return;
+        int target = Math.max(0, Math.min(sources.size() - 1, idx + delta));
+        if (target == idx) return;
+        JSONObject moved = sources.remove(idx);
+        sources.add(target, moved);
+        saveToDisk();
+    }
+
+    synchronized void remove(String id) {
+        unload(id);
+        for (int i = 0; i < sources.size(); i++) {
+            if (id.equals(sources.get(i).optString("id"))) { sources.remove(i); break; }
+        }
+        statuses.remove(id);
+        statusErrors.remove(id);
+        updateNotices.remove(id);
+        saveToDisk();
+    }
+
+    void reload(String id) {
+        unload(id);
+        try { ensureRuntime(id); } catch (Exception ignored) {}
+    }
+
+    void loadEnabledAsync() {
+        List<String> ids = new ArrayList<>();
+        synchronized (this) {
+            for (JSONObject s : sources) {
+                if (s.optBoolean("isEnabled", true)) ids.add(s.optString("id"));
+            }
+        }
+        for (String id : ids) {
+            if (!runtimes.containsKey(id) && !"loading".equals(statuses.get(id))) {
+                httpPool.execute(() -> { try { ensureRuntime(id); } catch (Exception ignored) {} });
+            }
+        }
+    }
+
+    private void unload(String id) {
+        ScriptRuntime rt = runtimes.remove(id);
+        if (rt != null) rt.close();
+        statuses.put(id, "idle");
+        statusErrors.remove(id);
+        latencies.remove(id);
+        latencyErrors.remove(id);
+        measuring.remove(id);
+        updateNotices.remove(id);
+    }
+
+    // MARK: - Latency
+
+    JSONObject measureLatency(String id) {
+        measuring.put(id, true);
+        latencies.remove(id);
+        latencyErrors.remove(id);
+        try {
+            ScriptRuntime rt = ensureRuntime(id);
+            int ms = measureRuntimeLatency(rt);
+            latencies.put(id, ms);
+        } catch (Exception e) {
+            latencyErrors.put(id, e.getMessage() != null ? e.getMessage() : "检测失败");
+        } finally {
+            measuring.remove(id);
+        }
+        return snapshotItem(id);
+    }
+
+    JSONArray measureAllLatencies() {
+        List<String> ids = new ArrayList<>();
+        synchronized (this) {
+            for (JSONObject s : sources) {
+                if (s.optBoolean("isEnabled", true)) ids.add(s.optString("id"));
+            }
+        }
+        List<CompletableFuture<Void>> futs = new ArrayList<>();
+        for (String id : ids) {
+            futs.add(CompletableFuture.runAsync(() -> measureLatency(id), httpPool));
+        }
+        for (CompletableFuture<Void> f : futs) {
+            try { f.get(20, TimeUnit.SECONDS); } catch (Exception ignored) {}
+        }
+        return snapshot();
+    }
+
+    private int measureRuntimeLatency(ScriptRuntime rt) throws Exception {
+        List<String> candidates = new ArrayList<>();
+        for (String p : Arrays.asList("wy", "tx", "kg", "kw")) {
+            if (rt.capabilities.containsKey(p)) candidates.add(p);
+        }
+        if (candidates.isEmpty()) throw new IOException("脚本不支持可匹配的平台");
+        Exception firstErr = null;
+        for (String p : candidates) {
+            try {
+                JSONObject info = baseMusicInfo("海阔天空", "Beyond", "海阔天空", 326000, p);
+                if ("wy".equals(p)) info.put("songmid", "347230");
+                else if ("kw".equals(p)) info.put("songmid", "5886682");
+                else if ("tx".equals(p)) {
+                    info.put("songmid", "0003ZpE43y0mph");
+                    info.put("strMediaMid", "0003ZpE43y0mph");
+                    info.put("songId", 102065756L);
+                } else if ("kg".equals(p)) {
+                    info.put("hash", "53A1E983651B54C16B1C40D0E5D7706D");
+                    info.put("songmid", "53A1E983651B54C16B1C40D0E5D7706D");
+                    info.put("albumAudioId", "");
+                }
+                String tok = selectToken("standard", rt.capabilities.get(p));
+                long start = System.nanoTime();
+                String url = rt.musicUrl(p, tok, info);
+                ProbeResult probe = probeAudio(url, 326000);
+                if (!probe.ok) throw new IOException(probe.error != null ? probe.error : "音频服务器没有返回数据");
+                long elapsedMs = (System.nanoTime() - start) / 1_000_000L;
+                return (int) Math.max(1L, elapsedMs);
+            } catch (Exception e) {
+                if (firstErr == null) firstErr = e;
+            }
+        }
+        throw firstErr != null ? firstErr : new IOException("检测失败");
+    }
+
+    // MARK: - Playback Resolution
+
+    ResolvedStream resolve(JSONObject track, String quality, MusicApi api, QQMusicAuth qqAuth, ExtraPlatformAuth extraAuth) {
+        List<JSONObject> enabled = new ArrayList<>();
+        synchronized (this) {
+            for (JSONObject s : sources) {
+                if (s.optBoolean("isEnabled", true)) enabled.add(s);
+            }
+        }
+        if (enabled.isEmpty()) return null;
+
+        String origin = track.optString("platform", "");
+        if (origin.isEmpty()) origin = track.optString("mid", "").isEmpty() ? "netease" : "qq";
+        long durationMs = track.optLong("duration", track.optLong("dt", 0L));
+
+        for (JSONObject src : enabled) {
+            String id = src.optString("id");
+            String scriptName = src.optString("name", "自定义音源");
+            try {
+                ScriptRuntime rt = ensureRuntime(id);
+                List<String> plats = candidatePlatforms(origin, rt.capabilities);
+                for (String p : plats) {
+                    JSONObject info = buildMusicInfo(p, track, origin, api, qqAuth, extraAuth);
+                    if (info == null) continue;
+                    for (String tok : tokenChain(quality, rt.capabilities.get(p))) {
+                        try {
+                            String url = rt.musicUrl(p, tok, info);
+                            ProbeResult probe = probeAudio(url, durationMs);
+                            if (probe.refused) continue;
+                            String served = probe.quality != null ? probe.quality : tokenToAntunesQuality(tok);
+                            boolean isFlac = probe.isFlac || "lossless".equals(served) || "hires".equals(served);
+                            return new ResolvedStream(url, served, scriptName, isFlac);
+                        } catch (Exception ignored) {}
+                    }
+                }
+            } catch (Exception ignored) {}
+        }
+        return null;
+    }
+
+    private List<String> candidatePlatforms(String origin, Map<String, List<String>> caps) {
+        String own = "netease".equals(origin) ? "wy" : "qq".equals(origin) ? "tx" : "kugou".equals(origin) ? "kg" : "bodian".equals(origin) ? "kw" : null;
+        List<String> order = new ArrayList<>();
+        if (own != null) order.add(own);
+        for (String p : SEARCHABLE_PLATFORMS) {
+            if (!p.equals(own)) order.add(p);
+        }
+        List<String> out = new ArrayList<>();
+        for (String p : order) {
+            if (caps.containsKey(p)) out.add(p);
+        }
+        return out;
+    }
+
+    private JSONObject buildMusicInfo(String platform, JSONObject track, String origin,
+                                      MusicApi api, QQMusicAuth qqAuth, ExtraPlatformAuth extraAuth) {
+        try {
+            String name = track.optString("name", "");
+            String artist = PlaybackSources.artist(track);
+            List<String> artists = PlaybackSources.artistNames(track);
+            String query = name + (artists.isEmpty() ? "" : " " + artists.get(0));
+            String album = "";
+            JSONObject alObj = track.optJSONObject("album");
+            if (alObj != null) album = alObj.optString("name", "");
+            else album = track.optString("album", "");
+            long dur = track.optLong("duration", track.optLong("dt", 0L));
+            JSONObject info = baseMusicInfo(name, artist, album, dur, platform);
+
+            if ("wy".equals(platform)) {
+                if ("netease".equals(origin) && track.optLong("id", 0L) > 0) {
+                    info.put("songmid", String.valueOf(track.optLong("id")));
+                    return info;
+                }
+                if (api != null) {
+                    JSONObject res = api.request("/cloudsearch/pc", new JSONObject().put("s", query).put("type", 1).put("limit", 10).put("offset", 0).put("total", true), api.sessionEpoch()).optJSONObject("result");
+                    JSONArray songs = res != null ? res.optJSONArray("songs") : null;
+                    for (int i = 0; songs != null && i < songs.length(); i++) {
+                        JSONObject c = songs.optJSONObject(i);
+                        if (c != null && PlaybackSources.matches(track, c)) {
+                            info.put("songmid", String.valueOf(c.optLong("id")));
+                            return info;
+                        }
+                    }
+                }
+                return null;
+            }
+            if ("tx".equals(platform)) {
+                String mid = "qq".equals(origin) ? track.optString("mid", "") : "";
+                String mediaMid = "qq".equals(origin) ? track.optString("mediaMid", "") : "";
+                long songId = "qq".equals(origin) ? track.optLong("id", 0L) : 0L;
+                if (mid.isEmpty() && qqAuth != null) {
+                    JSONObject res = qqAuth.search(query, 1, 10).optJSONObject("result");
+                    JSONArray songs = res != null ? res.optJSONArray("songs") : null;
+                    for (int i = 0; songs != null && i < songs.length(); i++) {
+                        JSONObject c = songs.optJSONObject(i);
+                        if (c != null && PlaybackSources.matches(track, c)) {
+                            mid = c.optString("mid", "");
+                            mediaMid = c.optString("mediaMid", mid);
+                            songId = c.optLong("id", 0L);
+                            break;
+                        }
+                    }
+                }
+                if (mid.isEmpty()) return null;
+                info.put("songmid", mid);
+                info.put("strMediaMid", mediaMid.isEmpty() ? mid : mediaMid);
+                info.put("songId", songId);
+                return info;
+            }
+            if ("kg".equals(platform)) {
+                String hash = "kugou".equals(origin) ? track.optString("kugouHash", "") : "";
+                String aa = "kugou".equals(origin) ? track.optString("kugouAlbumAudioId", "") : "";
+                if (hash.isEmpty() && extraAuth != null) {
+                    JSONObject res = extraAuth.search(query, 1, 10, "kugou");
+                    JSONArray songs = res != null ? res.optJSONArray("songs") : null;
+                    for (int i = 0; songs != null && i < songs.length(); i++) {
+                        JSONObject c = songs.optJSONObject(i);
+                        if (c != null && PlaybackSources.matches(track, c)) {
+                            hash = c.optString("kugouHash", "");
+                            aa = c.optString("kugouAlbumAudioId", "");
+                            break;
+                        }
+                    }
+                }
+                if (hash.isEmpty()) return null;
+                info.put("hash", hash.toUpperCase(Locale.ROOT));
+                info.put("songmid", aa.isEmpty() ? hash.toUpperCase(Locale.ROOT) : aa);
+                info.put("albumAudioId", aa);
+                return info;
+            }
+            if ("kw".equals(platform)) {
+                if (!"bodian".equals(origin)) return null;
+                String rid = track.optString("musicId", String.valueOf(track.optLong("id", 0L)));
+                if (rid.isEmpty() || "0".equals(rid)) return null;
+                info.put("songmid", rid);
+                return info;
+            }
+        } catch (Exception ignored) {}
+        return null;
+    }
+
+    private static JSONObject baseMusicInfo(String name, String singer, String album, long durationMs, String source) throws Exception {
+        long sec = Math.max(0L, durationMs / 1000L);
+        String interval = String.format(Locale.US, "%02d:%02d", sec / 60, sec % 60);
+        return new JSONObject()
+            .put("name", name)
+            .put("singer", singer)
+            .put("albumName", album)
+            .put("interval", interval)
+            .put("source", source)
+            .put("img", "")
+            .put("albumId", "")
+            .put("types", new JSONArray())
+            .put("_types", new JSONObject())
+            .put("typeUrl", new JSONObject());
+    }
+
+    private static String selectToken(String quality, List<String> declared) {
+        String wanted;
+        if ("standard".equals(quality)) wanted = "128k";
+        else if ("higher".equals(quality) || "exhigh".equals(quality)) wanted = "320k";
+        else if ("lossless".equals(quality)) wanted = "flac";
+        else wanted = "flac24bit";
+        List<String> known = new ArrayList<>();
+        if (declared != null) {
+            for (String t : TOKEN_ORDER) if (declared.contains(t)) known.add(t);
+        }
+        int limit = TOKEN_ORDER.indexOf(wanted);
+        if (known.isEmpty() || limit < 0) return wanted;
+        String best = null;
+        for (String t : known) {
+            if (TOKEN_ORDER.indexOf(t) <= limit) best = t;
+        }
+        return best != null ? best : known.get(0);
+    }
+
+    private static List<String> tokenChain(String quality, List<String> declared) {
+        String first = selectToken(quality, declared);
+        List<String> out = new ArrayList<>();
+        out.add(first);
+        int limit = TOKEN_ORDER.indexOf(first);
+        if (limit > 0) {
+            for (int i = limit - 1; i >= 0; i--) {
+                String t = TOKEN_ORDER.get(i);
+                if (declared == null || declared.isEmpty() || declared.contains(t)) out.add(t);
+            }
+        }
+        return out;
+    }
+
+    private static String tokenToAntunesQuality(String tok) {
+        if ("128k".equals(tok)) return "standard";
+        if ("320k".equals(tok)) return "exhigh";
+        if ("flac".equals(tok)) return "lossless";
+        if ("flac24bit".equals(tok)) return "hires";
+        return "exhigh";
+    }
+
+    private static final class ProbeResult {
+        boolean ok, refused, isFlac;
+        String quality, error;
+    }
+
+    private static ProbeResult probeAudio(String address, long durationMs) {
+        ProbeResult out = new ProbeResult();
+        if (address == null || (!address.startsWith("http://") && !address.startsWith("https://"))) {
+            out.refused = true;
+            out.error = "返回的播放地址无效";
+            return out;
+        }
+        HttpURLConnection conn = null;
+        try {
+            conn = (HttpURLConnection) new URL(address).openConnection();
+            conn.setRequestMethod("GET");
+            conn.setConnectTimeout(4500);
+            conn.setReadTimeout(4500);
+            conn.setInstanceFollowRedirects(true);
+            conn.setRequestProperty("User-Agent", "Mozilla/5.0");
+            conn.setRequestProperty("Range", "bytes=0-41");
+            int code = conn.getResponseCode();
+            if (code < 200 || code >= 300) {
+                out.refused = code >= 400 && code < 500;
+                out.error = "播放地址已失效（HTTP " + code + "）";
+                return out;
+            }
+            String ct = conn.getContentType();
+            if (ct != null && (ct.toLowerCase(Locale.ROOT).contains("text/html") || ct.toLowerCase(Locale.ROOT).contains("application/json"))) {
+                out.refused = true;
+                out.error = "返回的不是音频文件";
+                return out;
+            }
+            byte[] header = new byte[42];
+            int read = 0;
+            try (InputStream is = conn.getInputStream()) {
+                while (read < 42) {
+                    int n = is.read(header, read, 42 - read);
+                    if (n < 0) break;
+                    read += n;
+                }
+            }
+            long total = -1L;
+            if (code == 206) {
+                String cr = conn.getHeaderField("Content-Range");
+                if (cr != null && cr.contains("/")) {
+                    try { total = Long.parseLong(cr.substring(cr.lastIndexOf('/') + 1).trim()); } catch (Exception ignored) {}
+                }
+            } else {
+                total = conn.getContentLengthLong();
+            }
+            boolean isFlac = read >= 4 && header[0] == 'f' && header[1] == 'L' && header[2] == 'a' && header[3] == 'C';
+            boolean isMp4 = read >= 8 && header[4] == 'f' && header[5] == 't' && header[6] == 'y' && header[7] == 'p';
+            double seconds = durationMs / 1000.0;
+            if (total > 0 && seconds > 10) {
+                double bps = (total * 8.0) / seconds;
+                double minBps = isMp4 ? 48_000.0 : 96_000.0;
+                if (bps < minBps) {
+                    out.refused = true;
+                    out.error = "仅提供试听片段";
+                    return out;
+                }
+                if (!isFlac) {
+                    out.quality = bps >= 240_000.0 ? "exhigh" : "standard";
+                }
+            }
+            out.isFlac = isFlac;
+            if (isFlac) out.quality = "lossless";
+            out.ok = true;
+            return out;
+        } catch (Exception e) {
+            out.error = e.getMessage();
+            return out;
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    // MARK: - Runtime Management
+
+    private ScriptRuntime ensureRuntime(String id) throws Exception {
+        ScriptRuntime existing = runtimes.get(id);
+        if (existing != null && existing.ready) return existing;
+
+        JSONObject source = null;
+        synchronized (this) {
+            for (JSONObject s : sources) {
+                if (id.equals(s.optString("id"))) { source = new JSONObject(s.toString()); break; }
+            }
+        }
+        if (source == null) throw new IOException("音源不存在");
+        statuses.put(id, "loading");
+        statusErrors.remove(id);
+        ScriptRuntime rt = new ScriptRuntime(id, source);
+        try {
+            Map<String, List<String>> caps = rt.start();
+            runtimes.put(id, rt);
+            if (caps.isEmpty()) {
+                statuses.put(id, "failed");
+                statusErrors.put(id, "脚本没有声明可用的平台");
+            } else {
+                statuses.put(id, "ready");
+                statusErrors.remove(id);
+                JSONObject capObj = new JSONObject();
+                for (Map.Entry<String, List<String>> e : caps.entrySet()) {
+                    JSONArray a = new JSONArray();
+                    for (String q : e.getValue()) a.put(q);
+                    capObj.put(e.getKey(), a);
+                }
+                synchronized (this) {
+                    for (JSONObject s : sources) {
+                        if (id.equals(s.optString("id"))) { s.put("capabilities", capObj); break; }
+                    }
+                    saveToDisk();
+                }
+            }
+            return rt;
+        } catch (Exception e) {
+            rt.close();
+            statuses.put(id, "failed");
+            statusErrors.put(id, e.getMessage() != null ? e.getMessage() : "加载失败");
+            throw e;
+        }
+    }
+
+    // MARK: - Sandbox WebView Runtime
+
+    private final class ScriptRuntime {
+        final String id;
+        final JSONObject source;
+        final String key = UUID.randomUUID().toString();
+        volatile WebView webView;
+        volatile boolean ready = false;
+        volatile boolean closed = false;
+        Map<String, List<String>> capabilities = Collections.emptyMap();
+        private final CompletableFuture<Map<String, List<String>>> initFuture = new CompletableFuture<>();
+        private final Map<String, CompletableFuture<String>> pendingCalls = new ConcurrentHashMap<>();
+
+        ScriptRuntime(String id, JSONObject source) {
+            this.id = id;
+            this.source = source;
+        }
+
+        Map<String, List<String>> start() throws Exception {
+            CompletableFuture<Void> pageReady = new CompletableFuture<>();
+            ui.post(() -> {
+                if (closed) { pageReady.completeExceptionally(new IOException("closed")); return; }
+                try {
+                    WebView wv = new WebView(appContext);
+                    WebSettings ws = wv.getSettings();
+                    ws.setJavaScriptEnabled(true);
+                    ws.setDomStorageEnabled(false);
+                    ws.setAllowFileAccess(false);
+                    ws.setAllowContentAccess(false);
+                    wv.addJavascriptInterface(new HostBridge(), "__antunes_android_host__");
+                    wv.setWebViewClient(new WebViewClient() {
+                        @Override public void onPageFinished(WebView view, String url) {
+                            pageReady.complete(null);
+                        }
+                    });
+                    this.webView = wv;
+                    wv.loadDataWithBaseURL("https://lx-sandbox.local/", "<!doctype html><html><body></body></html>", "text/html", "UTF-8", null);
+                } catch (Exception e) {
+                    pageReady.completeExceptionally(e);
+                }
+            });
+            pageReady.get(8, TimeUnit.SECONDS);
+
+            JSONObject info = new JSONObject();
+            info.put("name", source.optString("name", ""));
+            info.put("description", source.optString("summary", ""));
+            info.put("version", source.optString("version", ""));
+            info.put("author", source.optString("author", ""));
+            info.put("homepage", source.optString("homepage", ""));
+            info.put("rawScript", source.optString("script", ""));
+
+            String setupJs = LX_PRELOAD_JS
+                + "\nglobalThis.__antunes_setup__(" + JSONObject.quote(key) + "," + info.toString() + ");";
+            evalOnUi(setupJs);
+            evalOnUi("try{\n" + source.optString("script", "") + "\n}catch(e){__antunes_android_host__.call(" + JSONObject.quote(key) + ",'initError',String(e&&e.message||e));}");
+
+            Map<String, List<String>> caps = initFuture.get(12, TimeUnit.SECONDS);
+            this.capabilities = caps;
+            this.ready = true;
+            return caps;
+        }
+
+        String musicUrl(String platform, String quality, JSONObject musicInfo) throws Exception {
+            if (closed || !ready) throw new IOException("音源脚本未加载");
+            String callId = UUID.randomUUID().toString();
+            CompletableFuture<String> fut = new CompletableFuture<>();
+            pendingCalls.put(callId, fut);
+            try {
+                JSONObject payload = new JSONObject()
+                    .put("id", callId)
+                    .put("source", platform)
+                    .put("action", "musicUrl")
+                    .put("info", new JSONObject().put("type", quality).put("musicInfo", musicInfo));
+                callNativeJs("call", payload.toString());
+                return fut.get(12, TimeUnit.SECONDS);
+            } finally {
+                pendingCalls.remove(callId);
+            }
+        }
+
+        void close() {
+            closed = true;
+            ready = false;
+            initFuture.completeExceptionally(new IOException("音源已卸载"));
+            for (CompletableFuture<String> f : pendingCalls.values()) {
+                f.completeExceptionally(new IOException("音源已卸载"));
+            }
+            pendingCalls.clear();
+            ui.post(() -> {
+                WebView wv = webView;
+                webView = null;
+                if (wv != null) {
+                    try { wv.stopLoading(); wv.destroy(); } catch (Exception ignored) {}
+                }
+            });
+        }
+
+        private void evalOnUi(String js) {
+            ui.post(() -> {
+                WebView wv = webView;
+                if (wv != null && !closed) wv.evaluateJavascript(js, null);
+            });
+        }
+
+        private void callNativeJs(String action, String jsonPayload) {
+            evalOnUi("if(globalThis.__antunes_native__)globalThis.__antunes_native__("
+                + JSONObject.quote(key) + "," + JSONObject.quote(action) + "," + JSONObject.quote(jsonPayload) + ");");
+        }
+
+        final class HostBridge {
+            @JavascriptInterface
+            public void call(String callerKey, String action, String payload) {
+                if (!key.equals(callerKey) || closed) return;
+                try {
+                    if ("initError".equals(action)) {
+                        initFuture.completeExceptionally(new IOException("脚本错误：" + payload));
+                        return;
+                    }
+                    JSONObject data = (payload != null && payload.startsWith("{")) ? new JSONObject(payload) : new JSONObject();
+                    switch (action) {
+                        case "inited": {
+                            JSONObject srcs = data.optJSONObject("sources");
+                            Map<String, List<String>> caps = new LinkedHashMap<>();
+                            if (srcs != null) {
+                                for (Iterator<String> it = srcs.keys(); it.hasNext(); ) {
+                                    String p = it.next();
+                                    JSONObject v = srcs.optJSONObject(p);
+                                    if (v == null) continue;
+                                    JSONArray actions = v.optJSONArray("actions");
+                                    boolean hasMusicUrl = false;
+                                    if (actions != null) {
+                                        for (int i = 0; i < actions.length(); i++) {
+                                            if ("musicUrl".equals(actions.optString(i))) { hasMusicUrl = true; break; }
+                                        }
+                                    }
+                                    if (!hasMusicUrl) continue;
+                                    List<String> quals = new ArrayList<>();
+                                    JSONArray qa = v.optJSONArray("qualitys");
+                                    if (qa != null) {
+                                        for (int i = 0; i < qa.length(); i++) quals.add(qa.optString(i));
+                                    }
+                                    caps.put(p, quals);
+                                }
+                            }
+                            initFuture.complete(caps);
+                            break;
+                        }
+                        case "reply": {
+                            String cid = data.optString("id", "");
+                            CompletableFuture<String> fut = pendingCalls.remove(cid);
+                            if (fut != null) {
+                                if (data.optBoolean("ok", false)) fut.complete(data.optString("url", ""));
+                                else fut.completeExceptionally(new IOException(data.optString("error", "音源没有返回有效地址")));
+                            }
+                            break;
+                        }
+                        case "request": {
+                            httpPool.execute(() -> performHttp(data));
+                            break;
+                        }
+                        case "updateAlert": {
+                            updateNotices.put(id, data);
+                            break;
+                        }
+                        default: break;
+                    }
+                } catch (Exception ignored) {}
+            }
+
+            @JavascriptInterface
+            public String md5(String text) {
+                try {
+                    MessageDigest md = MessageDigest.getInstance("MD5");
+                    byte[] dig = md.digest((text == null ? "" : text).getBytes(StandardCharsets.UTF_8));
+                    StringBuilder sb = new StringBuilder(32);
+                    for (byte b : dig) sb.append(String.format("%02x", b & 0xff));
+                    return sb.toString();
+                } catch (Exception e) { return ""; }
+            }
+
+            @JavascriptInterface
+            public String aesEncrypt(String dataB64, String keyB64, String ivB64, String mode) {
+                try {
+                    byte[] input = Base64.decode(dataB64, Base64.DEFAULT);
+                    byte[] keyBytes = Base64.decode(keyB64, Base64.DEFAULT);
+                    boolean isCbc = mode != null && mode.toLowerCase(Locale.ROOT).contains("cbc");
+                    Cipher cipher = Cipher.getInstance(isCbc ? "AES/CBC/PKCS5Padding" : "AES/ECB/NoPadding");
+                    SecretKeySpec ks = new SecretKeySpec(keyBytes, "AES");
+                    if (isCbc) {
+                        byte[] iv = (ivB64 != null && !ivB64.isEmpty()) ? Base64.decode(ivB64, Base64.DEFAULT) : new byte[16];
+                        cipher.init(Cipher.ENCRYPT_MODE, ks, new IvParameterSpec(iv));
+                    } else {
+                        cipher.init(Cipher.ENCRYPT_MODE, ks);
+                    }
+                    return Base64.encodeToString(cipher.doFinal(input), Base64.NO_WRAP);
+                } catch (Exception e) { return null; }
+            }
+
+            @JavascriptInterface
+            public String rsaEncrypt(String dataB64, String publicKeyPem) {
+                try {
+                    byte[] input = Base64.decode(dataB64, Base64.DEFAULT);
+                    String clean = publicKeyPem
+                        .replace("-----BEGIN PUBLIC KEY-----", "")
+                        .replace("-----END PUBLIC KEY-----", "")
+                        .replaceAll("\\s+", "");
+                    byte[] der = Base64.decode(clean, Base64.DEFAULT);
+                    PublicKey pub = KeyFactory.getInstance("RSA").generatePublic(new X509EncodedKeySpec(der));
+                    Cipher cipher = Cipher.getInstance("RSA/ECB/NoPadding");
+                    cipher.init(Cipher.ENCRYPT_MODE, pub);
+                    return Base64.encodeToString(cipher.doFinal(input), Base64.NO_WRAP);
+                } catch (Exception e) { return null; }
+            }
+        }
+
+        private void performHttp(JSONObject req) {
+            String reqId = req.optString("id", "");
+            String urlStr = req.optString("url", "");
+            HttpURLConnection conn = null;
+            try {
+                if (!urlStr.toLowerCase(Locale.ROOT).startsWith("http://") && !urlStr.toLowerCase(Locale.ROOT).startsWith("https://")) {
+                    throw new IOException("Invalid URL");
+                }
+                conn = (HttpURLConnection) new URL(urlStr).openConnection();
+                String method = req.optString("method", "GET").toUpperCase(Locale.ROOT);
+                conn.setRequestMethod(method);
+                int timeout = req.optInt("timeout", 0);
+                int ms = timeout > 0 ? Math.min(timeout, 60000) : 15000;
+                conn.setConnectTimeout(ms);
+                conn.setReadTimeout(ms);
+                conn.setInstanceFollowRedirects(true);
+                conn.setRequestProperty("User-Agent", USER_AGENT);
+                JSONObject headers = req.optJSONObject("headers");
+                boolean hasCt = false;
+                if (headers != null) {
+                    for (Iterator<String> it = headers.keys(); it.hasNext(); ) {
+                        String k = it.next();
+                        if (headers.isNull(k)) continue;
+                        if ("content-type".equalsIgnoreCase(k)) hasCt = true;
+                        conn.setRequestProperty(k, String.valueOf(headers.get(k)));
+                    }
+                }
+                byte[] outBytes = null;
+                if (!req.isNull("body")) {
+                    Object b = req.get("body");
+                    if (b instanceof String) outBytes = ((String) b).getBytes(StandardCharsets.UTF_8);
+                    else {
+                        outBytes = b.toString().getBytes(StandardCharsets.UTF_8);
+                        if (!hasCt) conn.setRequestProperty("Content-Type", "application/json");
+                    }
+                } else if (!req.isNull("form") || !req.isNull("formData")) {
+                    Object f = !req.isNull("form") ? req.get("form") : req.get("formData");
+                    if (f instanceof String) outBytes = ((String) f).getBytes(StandardCharsets.UTF_8);
+                    else if (f instanceof JSONObject) outBytes = formEncode((JSONObject) f).getBytes(StandardCharsets.UTF_8);
+                    if (!hasCt) conn.setRequestProperty("Content-Type", "application/x-www-form-urlencoded");
+                }
+                if (outBytes != null) {
+                    conn.setDoOutput(true);
+                    try (OutputStream os = conn.getOutputStream()) { os.write(outBytes); }
+                }
+                int status = conn.getResponseCode();
+                byte[] respBytes;
+                try (InputStream is = (status >= 200 && status < 300) ? conn.getInputStream() : conn.getErrorStream()) {
+                    respBytes = is == null ? new byte[0] : readBytes(is, 8 * 1024 * 1024);
+                }
+                JSONObject respHeaders = new JSONObject();
+                Map<String, List<String>> hf = conn.getHeaderFields();
+                if (hf != null) {
+                    for (Map.Entry<String, List<String>> e : hf.entrySet()) {
+                        if (e.getKey() != null && e.getValue() != null && !e.getValue().isEmpty()) {
+                            respHeaders.put(e.getKey().toLowerCase(Locale.ROOT), String.join(", ", e.getValue()));
+                        }
+                    }
+                }
+                JSONObject respObj = new JSONObject()
+                    .put("statusCode", status)
+                    .put("statusMessage", conn.getResponseMessage() != null ? conn.getResponseMessage() : "")
+                    .put("headers", respHeaders);
+                if (req.optBoolean("binary", false)) {
+                    respObj.put("bodyBase64", Base64.encodeToString(respBytes, Base64.NO_WRAP));
+                } else {
+                    respObj.put("body", new String(respBytes, StandardCharsets.UTF_8));
+                }
+                callNativeJs("response", new JSONObject().put("id", reqId).put("response", respObj).toString());
+            } catch (Exception e) {
+                try {
+                    callNativeJs("response", new JSONObject().put("id", reqId).put("error", e.getMessage() != null ? e.getMessage() : "network error").toString());
+                } catch (Exception ignored) {}
+            } finally {
+                if (conn != null) conn.disconnect();
+            }
+        }
+    }
+
+    // MARK: - Helpers
+
+    private static Map<String, String> parseHeader(String script) {
+        Map<String, String> map = new HashMap<>();
+        int start = script.indexOf("/*");
+        if (start < 0 || !script.substring(0, start).trim().isEmpty()) return map;
+        int end = script.indexOf("*/", start + 2);
+        if (end < 0) return map;
+        for (String line : script.substring(start + 2, end).split("\\r?\\n")) {
+            String trimmed = line.replaceAll("^[\\s*!]+", "").trim();
+            if (!trimmed.startsWith("@")) continue;
+            String rest = trimmed.substring(1);
+            int sp = -1;
+            for (int i = 0; i < rest.length(); i++) {
+                if (Character.isWhitespace(rest.charAt(i))) { sp = i; break; }
+            }
+            String k = sp < 0 ? rest : rest.substring(0, sp);
+            String v = sp < 0 ? "" : rest.substring(sp).trim();
+            if (!k.isEmpty() && !map.containsKey(k)) map.put(k, v);
+        }
+        return map;
+    }
+
+    private static String stripExt(String name) {
+        if (name == null) return "";
+        int dot = name.lastIndexOf('.');
+        return dot > 0 ? name.substring(0, dot) : name;
+    }
+
+    private static String clip(String s, int max) {
+        if (s == null) return "";
+        return s.length() > max ? s.substring(0, max) : s;
+    }
+
+    private static String formEncode(JSONObject obj) throws Exception {
+        StringBuilder sb = new StringBuilder();
+        for (Iterator<String> it = obj.keys(); it.hasNext(); ) {
+            String k = it.next();
+            if (sb.length() > 0) sb.append('&');
+            sb.append(URLEncoder.encode(k, "UTF-8")).append('=').append(URLEncoder.encode(String.valueOf(obj.get(k)), "UTF-8"));
+        }
+        return sb.toString();
+    }
+
+    private static byte[] readBytes(InputStream is, int maxBytes) throws IOException {
+        ByteArrayOutputStream bos = new ByteArrayOutputStream();
+        byte[] buf = new byte[8192];
+        int n, total = 0;
+        while ((n = is.read(buf)) != -1) {
+            total += n;
+            if (total > maxBytes) throw new IOException("响应过大");
+            bos.write(buf, 0, n);
+        }
+        return bos.toByteArray();
+    }
+
+    private static String readUtf8(InputStream is, int maxBytes) throws IOException {
+        return new String(readBytes(is, maxBytes), StandardCharsets.UTF_8);
+    }
+
+    private static final String LX_PRELOAD_JS =
+        "'use strict';\n"
+        + "globalThis.__antunes_setup__ = (key, scriptInfo) => {\n"
+        + "  delete globalThis.__antunes_setup__;\n"
+        + "  const host = globalThis.__antunes_android_host__;\n"
+        + "  const send = (action, data) => host.call(key, action, JSON.stringify(data === undefined ? null : data));\n"
+        + "  const utf8Encode = (t) => Array.from(new TextEncoder().encode(String(t)));\n"
+        + "  const utf8Decode = (b) => new TextDecoder().decode(new Uint8Array(b));\n"
+        + "  const b64Encode = (bytes) => { let bin=''; for(let i=0;i<bytes.length;i++) bin+=String.fromCharCode(bytes[i]); return btoa(bin); };\n"
+        + "  const b64Decode = (text) => { const clean=String(text).replace(/[^A-Za-z0-9+/_-]/g,'').replace(/-/g,'+').replace(/_/g,'/'); const bin=atob(clean); const out=new Uint8Array(bin.length); for(let i=0;i<bin.length;i++) out[i]=bin.charCodeAt(i); return out; };\n"
+        + "  const toBytes = (d) => { if(typeof d==='string') return utf8Encode(d); if(Array.isArray(d)||ArrayBuffer.isView(d)) return Array.from(d); if(d instanceof ArrayBuffer) return Array.from(new Uint8Array(d)); throw new Error('Unsupported data type'); };\n"
+        + "  const pendingRequests = new Map(); let reqSeq = 1;\n"
+        + "  const request = (url, options, callback) => {\n"
+        + "    if (typeof options === 'function') { callback = options; options = {}; }\n"
+        + "    const { method='get', timeout, headers, body, form, formData, binary } = options || {};\n"
+        + "    const id = String(reqSeq++);\n"
+        + "    pendingRequests.set(id, callback);\n"
+        + "    send('request', { id, url:String(url), method:String(method).toUpperCase(), timeout:typeof timeout==='number'&&timeout>0?timeout:0, headers:headers||{}, body:body===undefined?null:body, form:form||null, formData:formData||null, binary:binary===true });\n"
+        + "    return () => { pendingRequests.delete(id); };\n"
+        + "  };\n"
+        + "  const handleResponse = ({ id, error, response }) => {\n"
+        + "    const cb = pendingRequests.get(id); if (!pendingRequests.delete(id) || typeof cb !== 'function') return;\n"
+        + "    if (error) return cb(new Error(error), null, null);\n"
+        + "    if (response.bodyBase64 != null) { response.body = b64Decode(response.bodyBase64); delete response.bodyBase64; }\n"
+        + "    else if (typeof response.body === 'string') { try { response.body = JSON.parse(response.body); } catch (_) {} }\n"
+        + "    cb(null, response, response.body);\n"
+        + "  };\n"
+        + "  const EVENT_NAMES = { request:'request', inited:'inited', updateAlert:'updateAlert' };\n"
+        + "  const PLATFORMS = ['kw','kg','tx','wy','mg'];\n"
+        + "  let requestHandler = null, isInited = false, isAlerted = false;\n"
+        + "  const handleInited = (info) => {\n"
+        + "    const sources = {}, declared = (info && info.sources) || {};\n"
+        + "    for (const p of PLATFORMS) {\n"
+        + "      const s = declared[p]; if (!s || s.type !== 'music') continue;\n"
+        + "      sources[p] = { name:typeof s.name==='string'?s.name:'', actions:Array.isArray(s.actions)?s.actions.filter(a=>typeof a==='string'):[], qualitys:Array.isArray(s.qualitys)?s.qualitys.filter(q=>typeof q==='string'):[] };\n"
+        + "    }\n"
+        + "    send('inited', { sources });\n"
+        + "  };\n"
+        + "  const handleCall = ({ id, source, action, info }) => {\n"
+        + "    const fail = (err) => send('reply', { id, ok:false, error:String((err&&err.message)||err||'failed').slice(0,300) });\n"
+        + "    if (!requestHandler) return fail('The script did not register a request handler');\n"
+        + "    try {\n"
+        + "      Promise.resolve(requestHandler.call(globalThis.lx, { source, action, info })).then(result => {\n"
+        + "        if (action !== 'musicUrl') throw new Error('Unsupported action');\n"
+        + "        if (typeof result !== 'string' || result.length > 4096 || !/^https?:/i.test(result)) throw new Error('Invalid music URL');\n"
+        + "        send('reply', { id, ok:true, url:result });\n"
+        + "      }).catch(fail);\n"
+        + "    } catch (err) { fail(err); }\n"
+        + "  };\n"
+        + "  const utils = {\n"
+        + "    crypto: {\n"
+        + "      md5(text) { return host.md5(String(text)); },\n"
+        + "      randomBytes(size) { const b=new Uint8Array(size); for(let i=0;i<size;i++) b[i]=Math.floor(Math.random()*256); return b; },\n"
+        + "      aesEncrypt(buf, mode, k, iv) { const r=host.aesEncrypt(b64Encode(toBytes(buf)), b64Encode(toBytes(k)), iv==null?'':b64Encode(toBytes(iv)), String(mode)); if(r==null) throw new Error('aesEncrypt failed'); return b64Decode(r); },\n"
+        + "      rsaEncrypt(buf, pub) { const r=host.rsaEncrypt(b64Encode(toBytes(buf)), String(pub)); if(r==null) throw new Error('rsaEncrypt failed'); return b64Decode(r); }\n"
+        + "    },\n"
+        + "    buffer: {\n"
+        + "      from(input, enc) {\n"
+        + "        if (typeof input === 'string') {\n"
+        + "          if (enc==='base64') return b64Decode(input);\n"
+        + "          if (enc==='hex') return new Uint8Array((input.match(/.{1,2}/g)||[]).map(x=>parseInt(x,16)));\n"
+        + "          if (enc==='binary'||enc==='latin1') return new Uint8Array(Array.from(input, c=>c.charCodeAt(0)&0xff));\n"
+        + "          return new Uint8Array(utf8Encode(input));\n"
+        + "        }\n"
+        + "        if (Array.isArray(input)||ArrayBuffer.isView(input)) return new Uint8Array(input);\n"
+        + "        if (input instanceof ArrayBuffer) return new Uint8Array(input);\n"
+        + "        throw new Error('Unsupported input type');\n"
+        + "      },\n"
+        + "      bufToString(buf, fmt) {\n"
+        + "        const b = toBytes(buf);\n"
+        + "        if (fmt==='hex') return b.map(x=>x.toString(16).padStart(2,'0')).join('');\n"
+        + "        if (fmt==='base64') return b64Encode(b);\n"
+        + "        if (fmt==='binary'||fmt==='latin1') return b.map(x=>String.fromCharCode(x)).join('');\n"
+        + "        return utf8Decode(b);\n"
+        + "      }\n"
+        + "    }\n"
+        + "  };\n"
+        + "  const lx = {\n"
+        + "    EVENT_NAMES, request, utils, currentScriptInfo: scriptInfo, version:'2.0.0', env:'mobile',\n"
+        + "    send(eventName, data) {\n"
+        + "      return new Promise((resolve, reject) => {\n"
+        + "        if (eventName === EVENT_NAMES.inited) { if (isInited) return reject(new Error('Script is inited')); isInited = true; handleInited(data); return resolve(); }\n"
+        + "        if (eventName === EVENT_NAMES.updateAlert) { if (isAlerted) return reject(new Error('Already alerted')); isAlerted = true; send('updateAlert', { log:String(data&&data.log||'').slice(0,1024), updateUrl:typeof(data&&data.updateUrl)==='string'&&/^https?:\\/\\//i.test(data.updateUrl)?data.updateUrl.slice(0,1024):null }); return resolve(); }\n"
+        + "        reject(new Error('Unsupported event: ' + eventName));\n"
+        + "      });\n"
+        + "    },\n"
+        + "    on(eventName, handler) { if (eventName !== EVENT_NAMES.request) return Promise.reject(new Error('Unsupported event')); requestHandler = handler; return Promise.resolve(); }\n"
+        + "  };\n"
+        + "  Object.defineProperty(globalThis, 'lx', { value: lx, writable: false, configurable: false, enumerable: true });\n"
+        + "  Object.defineProperty(globalThis, '__antunes_native__', {\n"
+        + "    enumerable:false, configurable:false, writable:false,\n"
+        + "    value: (callerKey, action, payload) => {\n"
+        + "      if (callerKey !== key) return;\n"
+        + "      const data = payload == null ? null : JSON.parse(payload);\n"
+        + "      if (action === 'response') return handleResponse(data);\n"
+        + "      if (action === 'call') return handleCall(data);\n"
+        + "    }\n"
+        + "  });\n"
+        + "};\n";
+}

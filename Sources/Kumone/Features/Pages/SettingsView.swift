@@ -75,6 +75,7 @@ struct SettingsView: View {
     @AppStorage("libraryShowsCollections") private var libraryShowsCollections = true
     @AppStorage("libraryShowsDownloads") private var libraryShowsDownloads = true
     @AppStorage("libraryShowsCloud") private var libraryShowsCloud = true
+    @StateObject private var customSourcesPresentation = CustomSourcesPresentation()
     @EnvironmentObject private var settings: SettingsManager
     @EnvironmentObject private var account: AccountStore
     @ObservedObject private var qqAuth = QQMusicAuth.shared
@@ -124,9 +125,11 @@ struct SettingsView: View {
             .background(SettingsWindowToolbar(onClose: { navigationPath.removeAll() }))
             .frame(width: 520, height: 620)
             .overlay(alignment: .top) { SettingsToastOverlay() }
+            .modifier(CustomSourcesPresenter(presentation: customSourcesPresentation))
         #else
         // Navigation lives in `SettingsSheet`, which observes no settings.
         settingsForm
+            .modifier(CustomSourcesPresenter(presentation: customSourcesPresentation))
         #endif
     }
 
@@ -409,6 +412,7 @@ struct SettingsView: View {
                 Text("播放")
                 #endif
             }
+            CustomSourcesSection(presentation: customSourcesPresentation)
             #if os(macOS)
             AutoMixSettingsSection()
 

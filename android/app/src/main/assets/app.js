@@ -755,6 +755,8 @@ const tabViewCache=new Map();
 const CACHEABLE_TABS=['home','explore','library'];
 function cacheTabView(kind,html,scrollTop,page){
   if(!CACHEABLE_TABS.includes(kind)||!html)return;
+  // 骨架屏或空状态/失败兜底页绝不能写入缓存，否则切回页面时会被 10 分钟 TTL 原样还原并跳过请求
+  if(page&&(page.querySelector('.skeleton')||page.querySelector('.empty')))return;
   // 连带把这段 HTML 里引用到的回调一起存下来：离开后 pruneCallbacks 会把它们删掉，
   // 只还原 DOM 不还原回调，回来的页面就会「点不动」。
   const bindings=[];
@@ -2795,7 +2797,7 @@ function openAlbumForTrack(t){
 }
 function trackMenu(t,index){
   const curLrcSrc=getTrackLyricSource(t);
-  const items=[[(liked.has(t.id)?'取消喜欢':'喜欢'),'heart',()=>likeTrack(t)],['查看评论','chat',()=>{closeOverlay();openComments(t);}],['歌词来源 · '+lyricSourceLabel(curLrcSrc),'lyric',()=>openLyricSourcePicker(t)],['下一首播放','next',async()=>{let q=[...player.queue];if(!q.length){await play([t]);}else{q.splice(player.index+1,0,t);await native('control',{action:'replaceQueue',queue:q,index:player.index});}toast('已添加到下一首播放');closeOverlay();}],['添加到歌单','plus',()=>addToPlaylist(t)],['下载','download',()=>downloadTrack(t)],['随机播放',player.mode==='shuffle'?'tick':'shuffle',()=>setMode(player.mode==='shuffle'?'list':'shuffle')],['列表循环',player.mode==='list'?'tick':'repeat',()=>setMode('list')],['单曲循环',player.mode==='single'?'tick':'repeat',()=>setMode('single')],['音效','eq',()=>openEQ()],['睡眠定时','clock',()=>openSleep()],['专辑','album',()=>{openAlbumForTrack(t);}],['歌手','artist',()=>{const a=t.artists?.[0];if(a){closeOverlay(true);navigate({kind:'artist',id:a.mid||a.id,mid:a.mid||'',platform:t.platform});}}]];
+  const items=[[(liked.has(t.id)?'取消喜欢':'喜欢'),'heart',()=>likeTrack(t)],['查看评论','chat',()=>{closeOverlay();openComments(t);}],['播放来源 · '+(playbackSourceLabels[playbackSourcesState.mode]||'自动'),'music',()=>openPlaybackSourcePicker()],['歌词来源 · '+lyricSourceLabel(curLrcSrc),'lyric',()=>openLyricSourcePicker(t)],['下一首播放','next',async()=>{let q=[...player.queue];if(!q.length){await play([t]);}else{q.splice(player.index+1,0,t);await native('control',{action:'replaceQueue',queue:q,index:player.index});}toast('已添加到下一首播放');closeOverlay();}],['添加到歌单','plus',()=>addToPlaylist(t)],['下载','download',()=>downloadTrack(t)],['随机播放',player.mode==='shuffle'?'tick':'shuffle',()=>setMode(player.mode==='shuffle'?'list':'shuffle')],['列表循环',player.mode==='list'?'tick':'repeat',()=>setMode('list')],['单曲循环',player.mode==='single'?'tick':'repeat',()=>setMode('single')],['音效','eq',()=>openEQ()],['睡眠定时','clock',()=>openSleep()],['专辑','album',()=>{openAlbumForTrack(t);}],['歌手','artist',()=>{const a=t.artists?.[0];if(a){closeOverlay(true);navigate({kind:'artist',id:a.mid||a.id,mid:a.mid||'',platform:t.platform});}}]];
   if(route.kind==='downloads')items.push(['删除本地下载','trash',()=>confirmAction('删除下载','仅删除这首歌的本地下载文件。',async()=>{await native('deleteDownload',{id:t.id,platform:t.platform});downloaded.delete(String(t.id));closeOverlay(true);render();}),true]);
   if(route.kind==='playlist'&&isOwnPlaylist(detail))items.push(['从歌单移除','trash',()=>confirmAction('移除歌曲','确认将这首歌从此歌单中移除？',async()=>{
     const pid=detail.id;
@@ -3636,7 +3638,120 @@ function collectionCoverSettingsRows(){
     selectRow('横屏歌单封面风格','collectionCoverStyleLandscape',[...choices,['gradientFlow','渐变封面流光']],renderCover);
 }
 let playbackSourcesState={mode:'automatic'};
-const playbackSourceLabels={automatic:'自动',official:'官方',accounts:'其他已登录平台'};
+const playbackSourceLabels={automatic:'自动',official:'官方',accounts:'其他已登录平台',custom:'自定义音源'};
+let customSourcesList=[],customSourceBusy=false,customSourceMeasuring=false;
+const CS_PLAT_NAMES={wy:'网易云',tx:'QQ 音乐',kg:'酷狗',kw:'酷我',mg:'咪咕'};
+const CS_TOKEN_ORDER=['128k','320k','flac','flac24bit'];
+async function loadCustomSources(){
+  try{
+    const list=await native('customSourcesList');
+    if(Array.isArray(list))customSourcesList=list;
+    if(overlayKind==='settings')refreshSettings();
+  }catch{}
+}
+function csDetailText(s){
+  const v=(s.version||'').trim();
+  const vt=v?(/^[vV]/.test(v)?v:'v'+v):'';
+  return [vt,s.author||''].filter(Boolean).join(' · ');
+}
+function csCapSummary(caps){
+  if(!caps||typeof caps!=='object')return '';
+  const names=['wy','tx','kg','kw','mg'].filter(k=>caps[k]!=null).map(k=>CS_PLAT_NAMES[k]);
+  if(!names.length)return '';
+  const allVals=Object.values(caps);
+  const best=[...CS_TOKEN_ORDER].reverse().find(t=>allVals.some(arr=>Array.isArray(arr)&&arr.includes(t)));
+  return names.join('、')+(best?` · 最高 ${best}`:'');
+}
+function csLatencyHTML(s){
+  if(s.measuring)return '<span class="cs-lat muted">检测中…</span>';
+  if(typeof s.latencyMs==='number'){
+    const cls=s.latencyMs<1000?'ok':s.latencyMs<3000?'warn':'bad';
+    return `<span class="cs-lat ${cls}">${s.latencyMs} ms</span>`;
+  }
+  if(s.latencyError)return '<span class="cs-lat bad">检测失败</span>';
+  return '';
+}
+function openCustomSourceLinkImport(){
+  formSheet('从链接导入',`<p class="notice">输入音源脚本的下载地址</p><label class="field"><span>链接</span><input name="url" type="url" required placeholder="https://" autocomplete="off"></label>`,'导入',async fd=>{
+    const url=String(fd.get('url')||'').trim();
+    if(!url)throw new Error('请输入链接');
+    customSourceBusy=true;
+    try{
+      const item=await native('customSourceImportUrl',{url});
+      closeOverlay();
+      await loadCustomSources();
+      if(item?.status==='failed'&&item.error)toast(`已导入「${item.name||'音源'}」，加载失败：${item.error}`);
+      else toast(`已导入「${item?.name||'音源'}」`);
+    }finally{customSourceBusy=false;}
+  });
+}
+async function importCustomSourceFiles(){
+  if(customSourceBusy)return;
+  customSourceBusy=true;refreshSettings();
+  try{
+    const res=await native('customSourcePickFile');
+    if(!res)return;
+    if(Array.isArray(res.sources))customSourcesList=res.sources;
+    if(res.errors)toast(`已导入 ${res.count||0} 个，部分失败：${res.errors}`);
+    else if(res.count)toast(`已导入 ${res.count} 个音源`);
+  }catch(err){errorToast(err);}
+  finally{customSourceBusy=false;if(overlayKind==='settings')refreshSettings();}
+}
+async function exportCustomSourcesToClipboard(){
+  try{
+    const res=await native('customSourceExport');
+    toast(`已复制 ${res?.count||customSourcesList.length} 个音源到剪贴板`);
+  }catch(err){errorToast(err);}
+}
+async function importCustomSourcesFromClipboard(){
+  if(customSourceBusy)return;
+  customSourceBusy=true;refreshSettings();
+  try{
+    const res=await native('customSourceImportClipboard');
+    if(Array.isArray(res?.sources))customSourcesList=res.sources;
+    toast(`已从剪贴板导入 ${res?.count||1} 个音源`);
+  }catch(err){errorToast(err);}
+  finally{customSourceBusy=false;if(overlayKind==='settings')refreshSettings();}
+}
+async function measureAllCustomSources(){
+  if(customSourceMeasuring)return;
+  customSourceMeasuring=true;refreshSettings();
+  try{
+    const list=await native('customSourceMeasureAll');
+    if(Array.isArray(list))customSourcesList=list;
+  }catch(err){errorToast(err);}
+  finally{customSourceMeasuring=false;if(overlayKind==='settings')refreshSettings();}
+}
+function openCustomSourceMenu(s,index){
+  const items=[
+    ['重新加载','refresh',async()=>{try{customSourcesList=await native('customSourceReload',{id:s.id});if(overlayKind==='settings')refreshSettings();}catch(err){errorToast(err);}}],
+    ...(s.isEnabled?[['检测延迟','clock',async()=>{try{s.measuring=true;refreshSettings();const updated=await native('customSourceMeasureLatency',{id:s.id});const i=customSourcesList.findIndex(x=>x.id===s.id);if(i>=0&&updated)customSourcesList[i]=updated;if(overlayKind==='settings')refreshSettings();}catch(err){errorToast(err);}}]]:[]),
+    ...(s.sourceURL?[['重新下载','download',async()=>{try{await native('customSourceImportUrl',{url:s.sourceURL});await loadCustomSources();toast(`已更新「${s.name}」`);}catch(err){errorToast(err);}}]]:[]),
+    ...(index>0?[['上移','up',async()=>{customSourcesList=await native('customSourceMove',{id:s.id,delta:-1});refreshSettings();}]]:[]),
+    ...(index<customSourcesList.length-1?[['下移','down',async()=>{customSourcesList=await native('customSourceMove',{id:s.id,delta:1});refreshSettings();}]]:[]),
+    ['删除','trash',()=>confirmAction('删除音源？',`将删除「${s.name}」，之后需要重新导入才能使用。`,async()=>{customSourcesList=await native('customSourceRemove',{id:s.id});if(overlayKind==='settings')refreshSettings();toast(`已删除「${s.name}」`);}),true]
+  ];
+  menu(s.name,items);
+}
+function customSourcesSectionHTML(){
+  const hasEnabled=customSourcesList.some(s=>s.isEnabled);
+  const rows=customSourcesList.map((s,i)=>{
+    const dotCls=!s.isEnabled?'idle':(s.status==='ready'?'ready':s.status==='failed'?'failed':'idle');
+    const detail=csDetailText(s);
+    const cap=csCapSummary(s.capabilities);
+    const statusSub=s.status==='loading'?'<small class="cs-sub">正在加载…</small>'
+      :(s.status==='failed'&&s.error?`<small class="cs-sub bad">${e(s.error)}</small>`
+      :(cap?`<small class="cs-sub">${e(cap)}</small>`:'')+(s.latencyError?`<small class="cs-sub bad">${e(s.latencyError)}</small>`:''));
+    return `<div class="list-row cs-row"><div class="cs-info" ${bind(()=>openCustomSourceMenu(s,i))}><div class="cs-title"><i class="cs-dot ${dotCls}"></i><strong>${e(s.name)}</strong>${csLatencyHTML(s)}</div>${detail?`<small class="cs-sub">${e(detail)}</small>`:''}${statusSub}</div><input class="toggle" type="checkbox" aria-label="启用 ${e(s.name)}" ${s.isEnabled?'checked':''} ${bindChange(async ev=>{try{customSourcesList=await native('customSourceToggle',{id:s.id,enabled:ev.target.checked});refreshSettings();}catch(err){errorToast(err);}})}>${button(icon('more'),()=>openCustomSourceMenu(s,i),'row-menu','更多操作')}</div>`;
+  }).join('');
+  const actions=
+    (hasEnabled?button(`${icon('clock')}<span>${customSourceMeasuring?'正在检测延迟…':'检测延迟'}</span>`,measureAllCustomSources,'list-row cs-action'):'')+
+    button(`${icon('plus')}<span>从文件导入</span>`,importCustomSourceFiles,'list-row cs-action')+
+    button(`${icon('link')}<span>从链接导入</span>`,openCustomSourceLinkImport,'list-row cs-action')+
+    button(`${icon('up')}<span>导出音源到剪贴板</span>`,exportCustomSourcesToClipboard,`list-row cs-action${customSourcesList.length?'':' disabled'}`)+
+    button(`${icon('download')}<span>从剪贴板导入音源</span>`,importCustomSourcesFromClipboard,'list-row cs-action');
+  return `<div class="group-label">自定义音源</div><div class="group">${rows}${actions}</div><p class="group-note">Antunes 不提供、也不推荐任何音源，导入的脚本及其访问的服务由你自行选择并承担责任，请遵守所在地法律法规。下载内容仅供个人学习和欣赏，请勿传播。</p>`;
+}
 async function loadPlaybackSources(){
   const data=await native('playbackSources');
   if(data)playbackSourcesState=data;
@@ -3644,13 +3759,24 @@ async function loadPlaybackSources(){
 async function setPlaybackSourceOptions(change){
   try{
     playbackSourcesState=await native('playbackSourceOptions',{...playbackSourcesState,...change});
-    refreshSettings();
+    if(overlayKind==='settings')refreshSettings();
     if(player.queue[player.index]){
       player.quality='';player.local=false;player.borrowed=false;
       control('reload',{value:player.position||0,force:playbackSourcesState.mode!=='automatic'});
       updateNowPlaying(true);
     }
-  }catch(err){errorToast(err);refreshSettings();}
+  }catch(err){errorToast(err);if(overlayKind==='settings')refreshSettings();}
+}
+function openPlaybackSourcePicker(){
+  menu('播放来源',Object.entries(playbackSourceLabels).map(([mode,label])=>[
+    label,
+    playbackSourcesState.mode===mode?'tick':'music',
+    async()=>{
+      if(playbackSourcesState.mode===mode)return;
+      await setPlaybackSourceOptions({mode});
+      toast('播放来源已切换为：'+label);
+    }
+  ]));
 }
 function playbackSourceRows(){
   const showMode=()=>menu('播放来源',Object.entries(playbackSourceLabels).map(([mode,label])=>
@@ -3662,6 +3788,7 @@ function settingsHTML(expanded=new Set()){
   // 音质七档（与备用源码 MeloX 一致）：选到的档位拿不到时自动往下降。
   const qOpts=currentQualityOptions();
   let html=`<div class="group-label">播放与音效</div><div class="group">${playbackSourceRows()}${selectRow('音质','quality',qOpts,async v=>{await native('quality',{value:v}).catch(()=>{});if(player.queue[player.index]){player.quality='';control('reload',{value:player.position||0,force:true});updateNowPlaying(true);}})}${selectRow('下载音质','downloadQuality',qOpts,v=>native('downloadQuality',{value:v}).catch(()=>{}))}${listRow('音效','eq',openEQ)}${listRow('睡眠定时','clock',openSleep)}</div>`;
+  html+=customSourcesSectionHTML();
   const expLabel=isExtraMode()?'探索':'精选';
   html+=`<div class="group-label">启动</div><div class="group">${selectRow('冷启动板块','startTab',[['auto','自动（第一个板块）'],['home','推荐'],['explore',expLabel],['fm','漫游'],['library','我的'],['search','搜索']])}</div>`;
   const sectionGroup=(title,content,note='')=>`<details data-section-group="${title}"${expanded.has(title)?' open':''}><summary>${title}</summary>${content}${note?`<p class="group-note">${note}</p>`:''}</details>`;
@@ -3686,16 +3813,17 @@ function settingsHTML(expanded=new Set()){
   html+=`<div class="group-label">玻璃</div><div class="group">${selectRow('玻璃样式','glassStyle',[['native','原生磨砂'],['frost','高透磨砂'],['clear','清透玻璃'],['off','关闭']],applyTheme)}</div>`;
   html+=`<div class="group-label">外观</div><div class="group">${collectionCoverSettingsRows()}${selectRow('主题','appearance',[['system','跟随系统'],['light','浅色'],['dark','深色']])}${toggleRow('底栏歌词','lyricBar',()=>{lyricsBar=prefs.lyricBar;if(!lyricsBar)tabsExpanded=false;renderChrome();})}${selectRow('歌词对齐','lyricAlignMode',[['left','居左'],['center','居中'],['right','居右']],()=>{chromeKey='';renderChrome();})}${toggleRow('底栏文字','tabLabels',applyTheme)}${toggleRow('我的页搜索按钮','librarySearch',()=>{if(route.kind==='library')render();})}${toggleRow('点击封面打开专辑','artworkLink')}${toggleRow('显示歌词翻译','translation')}${toggleRow('逐字歌词（卡拉OK）','karaoke',()=>{const t=player.queue[player.index];if(t)loadLyrics(t.id);})}${selectRow('日文歌词读音','annotation',[['none','无'],['romaji','罗马音']])}${toggleRow('主界面环境色','ambient',()=>{refreshSettings();refreshAmbient();})}${prefs.ambient?ambientIntensityRow():''}</div>`;
   html+=`<div class="group-label">存储</div><div class="group">${listRow('存储空间','download',openStorage)}${listRow('已下载','music',()=>{closeOverlay(true);navigate({kind:'downloads'});})}</div><div class="group-label">账号</div>${accountSettingsRows()}`;
-  html+=`<div class="group-label">关于</div><div class="group">${listRow('Antunes','music',openAbout,'<small>2.9</small>')}${listRow('开源许可','album',openLicenses)}</div>`;
+  html+=`<div class="group-label">关于</div><div class="group">${listRow('Antunes','music',openAbout,'<small>3.0</small>')}${listRow('开源许可','album',openLicenses)}</div>`;
   return html;
 }
 function openSettings(){
   showOverlay('settings',settingsHTML(),{title:'设置'});
   void loadPlaybackSources().then(()=>{if(overlayKind==='settings')refreshSettings();}).catch(()=>{});
+  void loadCustomSources();
   void loadSavedAccounts().catch(err=>toast(err.message));
   void loadQQStatus();
 }
-function openAbout(){showOverlay('about',`<div class="about"><img src="icon.png" alt="Antunes 图标"><h2>Antunes</h2><p>随心而听的第三方聚合音乐客户端</p><div class="group about-meta"><div class="list-row about-row"><span class="about-row-icon">${icon('user')}</span><strong>作者</strong><small>Anyu</small></div><div class="list-row about-row"><span class="about-row-icon">${icon('album')}</span><strong>当前版本</strong><small>2.9</small></div><div class="list-row about-row" role="button" tabindex="0" data-open-repo><span class="about-row-icon">${icon('link')}</span><strong>仓库</strong><small>Anyu1014/Antunes ›</small></div></div><p class="notice" style="margin-top:16px">许可证：LGPL-3.0-only</p></div>`,{title:'关于'});const repo=$('[data-open-repo]');if(repo)repo.onclick=()=>native('openUrl',{url:'https://github.com/Anyu1014/Antunes'}).catch(()=>{});}
+function openAbout(){showOverlay('about',`<div class="about"><img src="icon.png" alt="Antunes 图标"><h2>Antunes</h2><p>随心而听的第三方聚合音乐客户端</p><div class="group about-meta"><div class="list-row about-row"><span class="about-row-icon">${icon('user')}</span><strong>作者</strong><small>Anyu</small></div><div class="list-row about-row"><span class="about-row-icon">${icon('album')}</span><strong>当前版本</strong><small>3.0</small></div><div class="list-row about-row" role="button" tabindex="0" data-open-repo><span class="about-row-icon">${icon('link')}</span><strong>仓库</strong><small>Anyu1014/Antunes ›</small></div></div><p class="notice" style="margin-top:16px">许可证：LGPL-3.0-only</p></div>`,{title:'关于'});const repo=$('[data-open-repo]');if(repo)repo.onclick=()=>native('openUrl',{url:'https://github.com/Anyu1014/Antunes'}).catch(()=>{});}
 function openLicenses(){showOverlay('licenses',`<div class="pad"><h3>Kumone</h3><p class="notice">Copyright © missuo / MOE AI LLC 与贡献者。源码与改动适用 LGPL-3.0-only；发行源码包含完整 LICENSE、COPYING。Anyu 磨砂样式由本机 Anyu 项目复用。</p><h3>QRCode</h3><p class="notice">node-qrcode · Copyright © 2012–2015 Ryan Day, 2015–2017 Soldair, 2016–2017 Enrico La Monica · MIT License。完整文本随应用 QRCODE-LICENSE.txt 附带。</p></div>`,{title:'开源许可'});}
 async function openStorage(replace=false){
   const items=await native('downloads');const stats=(await native('lyricStats'))||{count:0,bytes:0};
@@ -4240,7 +4368,7 @@ async function boot(){applyTheme();if(!prefs.ambientOffMigrated){prefs.ambient=f
   // 一次性迁移默认板块顺序（仅替换未改动的旧默认值，不动用户自定义排序；
   // 回滚只需删除 sectionOrderV2Migrated 或在设置中手动调整）。
   if(!prefs.sectionOrderV2Migrated){const oldLib='liked,daily,recents,rank,collections,downloads,cloud',newLib=['liked','daily','recents','collections','downloads','cloud','rank'],newTab=['showHome','showExplore','showFM','showSearch','showLibrary'];if(!Array.isArray(prefs.libraryOrder)||prefs.libraryOrder.join(',')===oldLib)prefs.libraryOrder=newLib.slice();if(prefs.accountSections&&typeof prefs.accountSections==='object'){for(const s of Object.values(prefs.accountSections)){if(!s||typeof s!=='object')continue;if(Array.isArray(s.libraryOrder)&&s.libraryOrder.join(',')===oldLib)s.libraryOrder=newLib.slice();if(Array.isArray(s.tabOrder)&&(s.tabOrder.join(',')==='home,explore,library,search'||s.tabOrder.join(',')==='showHome,showExplore,showLibrary,showSearch'))s.tabOrder=newTab.slice();}}prefs.sectionOrderV2Migrated=true;savePrefs();}
-  if(!prefs.searchOffMigrated){prefs.showSearch=false;prefs.searchOffMigrated=true;write('preferences',prefs);}if(!prefs.losslessDefault){prefs.losslessDefault=true;if(prefs.quality==='exhigh')prefs.quality='lossless';savePrefs();}if(!prefs.downloadQuality)prefs.downloadQuality='lossless';try{native('quality',{value:prefs.quality}).catch(()=>{});const status=await native('status');supportsAccountSwitching=status.accountSwitching===true;loggedIn=status.loggedIn;await loadQQStatus();await loadExtraStatus();const restored=await native('state');player={...player,...restored};player.fm=!!prefs.fm&&!!(player.queue&&player.queue[player.index]);const cur0=player.queue&&player.queue[player.index];if(cur0){loadLyrics(cur0.id);if(player.position>0)control('seek',{value:player.position});}await native('quality',{value:prefs.quality});await native('downloadQuality',{value:prefs.downloadQuality});await native('eq',{bands:prefs.eqBands,enabled:prefs.eqEnabled});await syncDownloadedIDs();if(loggedIn)loadAccount().then(()=>{if(['library','home','rank','messages','chat'].includes(route.kind))render();}).catch(errorToast);else if(qqAccount.loggedIn)loadQQLibrary().then(()=>{if(['library','home'].includes(route.kind))render();});else if(extraAccount.loggedIn)loadExtraLibrary().then(()=>{if(['library','home'].includes(route.kind))render();});if(!loggedIn)void refreshActiveNickname();await render();}catch(err){$('#page').innerHTML=header('Antunes')+empty('启动失败',err.message,'wifi',button('重试',boot,'primary'));}}
+  if(!prefs.searchOffMigrated){prefs.showSearch=false;prefs.searchOffMigrated=true;write('preferences',prefs);}if(!prefs.losslessDefault){prefs.losslessDefault=true;if(prefs.quality==='exhigh')prefs.quality='lossless';savePrefs();}if(!prefs.downloadQuality)prefs.downloadQuality='lossless';try{native('quality',{value:prefs.quality}).catch(()=>{});const status=await native('status');supportsAccountSwitching=status.accountSwitching===true;loggedIn=status.loggedIn;await loadQQStatus();await loadExtraStatus();const restored=await native('state');player={...player,...restored};player.fm=!!prefs.fm&&!!(player.queue&&player.queue[player.index]);const cur0=player.queue&&player.queue[player.index];if(cur0){loadLyrics(cur0.id);if(player.position>0)control('seek',{value:player.position});}await native('quality',{value:prefs.quality});await native('downloadQuality',{value:prefs.downloadQuality});await native('eq',{bands:prefs.eqBands,enabled:prefs.eqEnabled});await syncDownloadedIDs();void loadPlaybackSources().catch(()=>{});if(loggedIn)loadAccount().then(()=>{if(['library','home','rank','messages','chat'].includes(route.kind))render();}).catch(errorToast);else if(qqAccount.loggedIn)loadQQLibrary().then(()=>{if(['library','home'].includes(route.kind))render();});else if(extraAccount.loggedIn)loadExtraLibrary().then(()=>{if(route.kind==='library')render();});if(!loggedIn)void refreshActiveNickname();await render();}catch(err){$('#page').innerHTML=header('Antunes')+empty('启动失败',err.message,'wifi',button('重试',boot,'primary'));}}
 boot();
 
 // 顶栏歌单名：等导航条和「播放全部」那行吸附成一块之后才显示，

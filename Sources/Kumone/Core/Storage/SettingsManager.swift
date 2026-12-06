@@ -952,17 +952,19 @@ struct SavedPlaybackAccount {
 @MainActor
 final class PlaybackSources: ObservableObject {
     enum Mode: String, CaseIterable {
-        case automatic, official, accounts
+        case automatic, official, accounts, custom
 
         var title: String {
             switch self {
             case .automatic: "自动"
             case .official: "官方"
             case .accounts: "其他已登录平台"
+            case .custom: "自定义音源"
             }
         }
         var allowsOfficial: Bool { self == .automatic || self == .official }
         var allowsAccounts: Bool { self == .automatic || self == .accounts }
+        var allowsCustom: Bool { self == .automatic || self == .custom }
     }
     static let shared = PlaybackSources()
     static let modeKey = "playbackSourceSelection.v3"
@@ -1021,25 +1023,25 @@ final class PlaybackSources: ObservableObject {
         UserDefaults.standard.removeObject(forKey: "playbackSourceSelection.v2")
     }
 
-    static func matches(_ original: Track, _ candidate: Track) -> Bool {
+    nonisolated static func matches(_ original: Track, _ candidate: Track) -> Bool {
         !candidate.noCopyright && matches(original, title: candidate.name, artist: candidate.artistNames,
                                           durationMS: Double(candidate.durationMS))
     }
 
     /// 文本归一：去空白、小写（跨平台比对歌名/歌手用）。
-    static func key(_ value: String) -> String {
+    nonisolated static func key(_ value: String) -> String {
         value.trimmingCharacters(in: .whitespacesAndNewlines)
             .replacingOccurrences(of: " ", with: "")
             .lowercased()
     }
 
     /// 只接受 https 直链。
-    static func mediaURL(_ value: String) -> URL? {
+    nonisolated static func mediaURL(_ value: String) -> URL? {
         guard let url = URL(string: value), url.scheme?.lowercased() == "https" else { return nil }
         return url
     }
 
-    static func matches(_ original: Track, title: String, artist: String, durationMS: Double) -> Bool {
+    nonisolated static func matches(_ original: Track, title: String, artist: String, durationMS: Double) -> Bool {
         guard !original.isCloud, !key(original.name).isEmpty else { return false }
         guard sameTitle(original.name, title) else { return false }
         // 歌手跨平台拼法差异很大（酷狗用「、」，其它用「/」），两端都有信息时只要有一个名字相同就算同一首；
@@ -1050,7 +1052,7 @@ final class PlaybackSources: ObservableObject {
         return abs(Double(original.durationMS) - durationMS) <= 10_000
     }
 
-    private static func artistNames(_ value: String) -> Set<String> {
+    nonisolated private static func artistNames(_ value: String) -> Set<String> {
         let separators = CharacterSet(charactersIn: "、/,，;；&")
         var names: Set<String> = []
         for part in value.components(separatedBy: separators) {
@@ -1060,7 +1062,7 @@ final class PlaybackSources: ObservableObject {
         return names
     }
 
-    private static func sameTitle(_ actual: String, _ candidate: String) -> Bool {
+    nonisolated private static func sameTitle(_ actual: String, _ candidate: String) -> Bool {
         let a = key(actual), b = key(candidate)
         if a == b { return true }
         let (shorter, longer) = a.count <= b.count ? (a, b) : (b, a)
