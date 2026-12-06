@@ -1,6 +1,14 @@
 import SwiftUI
 
 @MainActor
+/// 文件大小展示：与 Coda 的 storage 页一致，逐级到 TB。
+private func format(_ bytes: Int64) -> String {
+    let formatter = ByteCountFormatter()
+    formatter.countStyle = .file
+    formatter.allowedUnits = [.useMB, .useGB]
+    return formatter.string(fromByteCount: max(0, bytes))
+}
+
 struct StorageSpaceView: View {
     let onManageDownloads: () -> Void
     @StateObject private var model = StorageSpaceModel()
@@ -237,11 +245,10 @@ struct StorageSpaceView: View {
     }
     private func size(_ category: StorageCategory) -> String {
         guard let snapshot = model.snapshot, !snapshot.unavailableCategories.contains(category) else { return "—" }
-        return format(snapshot[category])
+        return CacheUsage.formatted(snapshot[category])
     }
-    private func format(_ bytes: Int64) -> String { ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file) }
     private func capacityText(_ capacity: DeviceStorageCapacity) -> some View {
-        Text("已用 \(format(capacity.used))，共 \(format(capacity.total))")
+        Text("已用 \(CacheUsage.formatted(capacity.used))，共 \(CacheUsage.formatted(capacity.total))")
             .font(.subheadline).foregroundStyle(.secondary).monospacedDigit()
     }
     private func usageRow(_ title: LocalizedStringKey, icon: String, category: StorageCategory) -> some View {

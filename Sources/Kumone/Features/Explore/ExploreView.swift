@@ -102,7 +102,7 @@ final class ExploreViewModel: ObservableObject {
 }
 
 struct ExploreView: View {
-    @StateObject private var model = ExploreViewModel.shared
+    @ObservedObject private var model = ExploreViewModel.shared
     @EnvironmentObject private var player: PlayerService
     @EnvironmentObject private var account: AccountStore
     @ObservedObject private var qqAuth = QQMusicAuth.shared

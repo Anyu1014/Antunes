@@ -14,7 +14,6 @@ import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.Button;
-import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 import org.json.JSONObject;
@@ -50,9 +49,9 @@ final class QishuiPassportWeb {
     private final Activity activity;
     private final ViewGroup container;
     private final Handler ui = new Handler(Looper.getMainLooper());
-    private WebView webView;
+    private volatile WebView webView;
     private Dialog verifyDialog;
-    private boolean initialized = false;
+    private volatile boolean initialized = false;
     private final AtomicInteger seq = new AtomicInteger(0);
     private final Map<String, CompletableFuture<String>> pending = new ConcurrentHashMap<>();
     private final String deviceId = String.valueOf(1_000_000_000_000_000L + Math.abs(new SecureRandom().nextLong() % 8_000_000_000_000_000L));
@@ -462,36 +461,29 @@ final class QishuiPassportWeb {
         });
     }
 
+    private void teardownWebViewOnUi() {
+        initialized = false;
+        if (webView != null) {
+            try {
+                ViewGroup parent = (ViewGroup) webView.getParent();
+                if (parent != null) parent.removeView(webView);
+                webView.stopLoading();
+                webView.destroy();
+            } catch (Exception ignored) {}
+            webView = null;
+        }
+    }
+
     void close() {
         dismissVerificationDialog();
-        ui.post(() -> {
-            initialized = false;
-            if (webView != null) {
-                try {
-                    ViewGroup parent = (ViewGroup) webView.getParent();
-                    if (parent != null) parent.removeView(webView);
-                    webView.stopLoading();
-                    webView.destroy();
-                } catch (Exception ignored) {}
-                webView = null;
-            }
-        });
+        ui.post(this::teardownWebViewOnUi);
     }
 
     private void closeSync() {
         dismissVerificationDialog();
         CompletableFuture<Void> done = new CompletableFuture<>();
         ui.post(() -> {
-            initialized = false;
-            if (webView != null) {
-                try {
-                    ViewGroup parent = (ViewGroup) webView.getParent();
-                    if (parent != null) parent.removeView(webView);
-                    webView.stopLoading();
-                    webView.destroy();
-                } catch (Exception ignored) {}
-                webView = null;
-            }
+            teardownWebViewOnUi();
             done.complete(null);
         });
         try { done.get(3, TimeUnit.SECONDS); } catch (Exception ignored) {}
@@ -871,14 +863,16 @@ final class QishuiPassportWeb {
                     cm.flush();
                 }
                 String contentType = conn.getContentType();
-                InputStream is = status < 400 ? conn.getInputStream() : conn.getErrorStream();
                 ByteArrayOutputStream bos = new ByteArrayOutputStream();
-                if (is != null) {
-                    byte[] buf = new byte[8192];
-                    int n;
-                    while ((n = is.read(buf)) >= 0) bos.write(buf, 0, n);
+                try (InputStream is = status < 400 ? conn.getInputStream() : conn.getErrorStream()) {
+                    if (is != null) {
+                        byte[] buf = new byte[8192];
+                        int n;
+                        while ((n = is.read(buf)) >= 0) bos.write(buf, 0, n);
+                    }
+                } finally {
+                    conn.disconnect();
                 }
-                conn.disconnect();
                 return new JSONObject()
                     .put("status", status)
                     .put("contentType", contentType != null ? contentType : "")

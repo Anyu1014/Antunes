@@ -89,8 +89,3 @@ enum MusicMembership: String, Codable {
         Date(timeIntervalSince1970: number > 100_000_000_000 ? number / 1000 : number)
     }
 }
-
-struct MusicMembershipSnapshot: Codable {
-    let membership: MusicMembership
-    let checkedAt: Date
-}

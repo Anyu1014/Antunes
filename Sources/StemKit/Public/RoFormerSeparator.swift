@@ -67,18 +67,6 @@ public enum RoFormerStage: String, Sendable {
     case writing = "Writing output"
 }
 
-/// Progress update during vocal separation.
-public struct RoFormerProgress: Sendable {
-    /// Overall progress fraction from 0.0 to 1.0.
-    public let fraction: Float
-
-    /// Current processing stage.
-    public let stage: RoFormerStage
-
-    /// Elapsed time since separation started (seconds).
-    public let elapsedSeconds: Double
-}
-
 // MARK: - RoFormerSeparator
 
 /// Kim Mel-RoFormer vocal separator.

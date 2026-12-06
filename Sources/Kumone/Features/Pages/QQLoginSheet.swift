@@ -6,28 +6,6 @@ import UIKit
 import AppKit
 #endif
 
-struct QQLoginSheet: View {
-    @Environment(\.dismiss) private var dismiss
-
-    var body: some View {
-        NavigationStack {
-            QQLoginEmbeddedView(onSuccess: { dismiss() })
-                .navigationTitle("QQ 音乐登录")
-                #if os(iOS)
-                .navigationBarTitleDisplayMode(.inline)
-                #endif
-                .toolbar {
-                    ToolbarItem(placement: .cancellationAction) {
-                        Button("关闭") { dismiss() }
-                    }
-                }
-        }
-        #if os(macOS)
-        .frame(minWidth: 520, minHeight: 620)
-        #endif
-    }
-}
-
 struct QQLoginEmbeddedView: View {
     var onSuccess: () -> Void
 

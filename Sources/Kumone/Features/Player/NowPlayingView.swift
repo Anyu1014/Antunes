@@ -2488,14 +2488,58 @@ struct NowPlayingScrubber: View {
         }
     }
 
-    /// 实时显示「实际在播的档位」（`servedQuality`），解析中回落到设置里的档位；
-    /// 仅当实际档位**低于**所选档位（发生降质）时才附加「↓」。
+    /// 实时显示「实际在播的档位」（`servedQuality`），解析中回落到设置里的档位：
+    /// - 本地下载：本地 + 实际音质
+    /// - 借源 / 跨平台在线：实际音源平台 + 实际音质
+    /// - 当前平台在线：实际音质
+    /// 仅当在线播放的实际档位**低于**所选档位（发生降质）时才附加「↓」。
     private var currentQualityName: String {
         let selected = settings.audioQuality.normalized
         let served = player.servedQuality.flatMap(AudioQuality.init(rawValue:))?.normalized
-        let name = (served ?? selected).displayName
+        let effective = served ?? selected
+        if player.playingOffline {
+            return "本地 " + effective.displayName
+        }
+        let name: String
+        if let tag = player.borrowedPlatform {
+            name = tag + " " + Self.platformQualityName(tag: tag, quality: effective)
+        } else {
+            name = effective.displayName
+        }
         if let served, served.tierRank < selected.tierRank { return name + " ↓" }
         return name
+    }
+
+    /// 各平台对同一档位的叫法不同（QQ 的 exhigh 叫 HQ、lossless 叫 SQ 等）。
+    private static func platformQualityName(tag: String, quality: AudioQuality) -> String {
+        switch tag {
+        case "QQ音乐":
+            switch quality {
+            case .standard, .higher: return "标准"
+            case .exhigh: return "HQ"
+            case .lossless: return "SQ"
+            case .hires: return "Hi-Res"
+            case .jyeffect: return "臻品音质"
+            case .sky: return "臻品全景声"
+            case .jymaster: return "臻品母带"
+            }
+        case "酷狗":
+            switch quality {
+            case .standard, .higher: return "标准"
+            case .exhigh: return "高品"
+            case .lossless, .jyeffect, .sky: return "无损"
+            case .hires: return "Hi-Res"
+            case .jymaster: return "臻品母带"
+            }
+        case "波点":
+            switch quality {
+            case .standard, .higher: return "标准"
+            case .exhigh: return "高品"
+            case .lossless, .hires, .jyeffect, .sky, .jymaster: return "无损"
+            }
+        default:
+            return quality.displayName
+        }
     }
 
     private var qualityPicker: some View {

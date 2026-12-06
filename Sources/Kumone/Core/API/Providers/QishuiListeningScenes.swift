@@ -53,49 +53,6 @@ struct QishuiPlayedMedia {
     }
 }
 
-@MainActor
-final class QishuiQueueContinuation {
-    private var task: Task<Void, Never>?
-    private var history: [QishuiPlayedMedia] = []
-
-    func cancel() {
-        task?.cancel()
-        task = nil
-    }
-
-    func reset() {
-        cancel()
-        history.removeAll()
-    }
-
-    func record(_ track: Track?, position: TimeInterval) {
-        guard let media = QishuiPlayedMedia(track: track, position: position) else { return }
-        history.removeAll { $0.id == media.id }
-        history.insert(media, at: 0)
-        if history.count > 20 { history.removeLast() }
-    }
-
-    func load(_ state: QishuiFeedState, excluding tracks: [Track], played: [QishuiPlayedMedia]? = nil,
-              completion: @escaping (Result<(tracks: [Track], state: QishuiFeedState), Error>) -> Void) {
-        let context = MusicProviderContext.shared
-        guard task == nil, ExtraPlatformRouter.shared.activePlatform == .qishui else { return }
-        let ticket = context.ticket
-        let ids = Set(tracks.compactMap { $0.platformSong?.qishui?.trackID })
-        let played = played ?? history
-        task = Task {
-            defer { if !Task.isCancelled { task = nil } }
-            do {
-                let page = try await QishuiMusicAPI.shared.continueFeed(state, excluding: ids, played: played)
-                try context.check(ticket)
-                completion(.success((ExtraPlatformRouter.shared.tracks(page.songs), page.state)))
-            } catch {
-                guard !Task.isCancelled, context.ticket == ticket else { return }
-                completion(.failure(error))
-            }
-        }
-    }
-}
-
 extension QishuiMusicAPI {
     func listeningScenes() async throws -> [QishuiListeningScene] {
         let body = try await signedPCPost(path: "/luna/pc/feed/mode", payload: [:])
@@ -148,21 +105,6 @@ extension QishuiMusicAPI {
         next.hasMore = body["has_more"].map(Self.boolean) ?? true
         next.cursor = Self.string(body["next_cursor"] ?? body["cursor"])
         return .init(songs: try Self.feedSongs(body), state: next)
-    }
-
-    // A response may contain only tracks the listener already has. Move through
-    // a few such pages, then leave the next request to an explicit retry.
-    func continueFeed(_ state: QishuiFeedState, excluding ids: Set<String>,
-                      played: [QishuiPlayedMedia]) async throws -> QishuiFeedPage {
-        var next = state
-        for _ in 0..<3 where next.hasMore {
-            try Task.checkCancellation()
-            let page = try await feedPage(next, played: played)
-            next = page.state
-            let fresh = page.songs.filter { $0.qishui.map { !ids.contains($0.trackID) } ?? false }
-            if !fresh.isEmpty { return .init(songs: fresh, state: next) }
-        }
-        return .init(songs: [], state: next)
     }
 
     static func feedSongs(_ body: [String: Any]) throws -> [ProviderSong] {

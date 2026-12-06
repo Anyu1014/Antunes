@@ -858,7 +858,7 @@ final class QQMusicAuth: ObservableObject {
         guard !smid.isEmpty else { return nil }
         let mmid = mediaMid.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? smid : mediaMid.trimmingCharacters(in: .whitespacesAndNewlines)
         let currentUin = isLoggedIn && !activeUin.isEmpty ? activeUin : "0"
-        let header = isLoggedIn ? cookieHeader : "uin=0; qqmusic_fromtag=66"
+        let header = effectiveCookieHeader
         let g = guid()
 
         let tiers: [(prefix: String, ext: String, level: String)]
@@ -1010,7 +1010,7 @@ final class QQMusicAuth: ObservableObject {
         guard !smid.isEmpty,
               let encoded = smid.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed)
         else { return nil }
-        let header = isLoggedIn ? cookieHeader : "uin=0; qqmusic_fromtag=66"
+        let header = effectiveCookieHeader
         let urlString = "https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg?songmid=\(encoded)&format=json&nobase64=1&g_tk=5381"
         guard let root = await Self.httpGetJSON(urlString, cookieHeader: header, referer: "https://y.qq.com/") else { return nil }
         let lyric = Self.unescapeHTML(root["lyric"] as? String ?? "")
@@ -1055,7 +1055,7 @@ final class QQMusicAuth: ObservableObject {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("https://y.qq.com/", forHTTPHeaderField: "Referer")
         req.setValue(Self.apiUserAgent, forHTTPHeaderField: "User-Agent")
-        req.setValue(cookieOverride ?? (isLoggedIn ? cookieHeader : "uin=0; qqmusic_fromtag=66"), forHTTPHeaderField: "Cookie")
+        req.setValue(cookieOverride ?? (effectiveCookieHeader), forHTTPHeaderField: "Cookie")
         do {
             let (respData, response) = try await URLSession.shared.data(for: req)
             guard (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
@@ -1119,7 +1119,7 @@ final class QQMusicAuth: ObservableObject {
     }
 
     private func fetchDissByTag(categoryId: Int, sortId: Int, sin: Int, ein: Int) async -> [PlaylistSummary] {
-        let header = isLoggedIn ? cookieHeader : "uin=0; qqmusic_fromtag=66"
+        let header = effectiveCookieHeader
         let url = "https://c.y.qq.com/splcloud/fcgi-bin/fcg_get_diss_by_tag.fcg?picmid=1&rnd=\(Double.random(in: 0...1))&g_tk=5381&loginUin=0&hostUin=0&format=json&inCharset=utf8&outCharset=utf-8&notice=0&platform=yqq.json&needNewCode=0&categoryId=\(categoryId)&sortId=\(sortId)&sin=\(sin)&ein=\(ein)"
         guard let root = await Self.httpGetJSON(url, cookieHeader: header, referer: "https://y.qq.com/"),
               let data = root["data"] as? [String: Any],
@@ -1138,7 +1138,7 @@ final class QQMusicAuth: ObservableObject {
     }
 
     private func fetchTopLists() async -> [PlaylistSummary] {
-        let header = isLoggedIn ? cookieHeader : "uin=0; qqmusic_fromtag=66"
+        let header = effectiveCookieHeader
         guard let root = await Self.httpGetJSON("https://c.y.qq.com/v8/fcg-bin/fcg_myqq_toplist.fcg?format=json", cookieHeader: header, referer: "https://y.qq.com/"),
               let data = root["data"] as? [String: Any],
               let list = data["topList"] as? [[String: Any]]
@@ -1226,7 +1226,7 @@ final class QQMusicAuth: ObservableObject {
     }
 
     func fetchToplistDetail(topId: String) async throws -> PlaylistDetail {
-        let header = isLoggedIn ? cookieHeader : "uin=0; qqmusic_fromtag=66"
+        let header = effectiveCookieHeader
         let url = "https://c.y.qq.com/v8/fcg-bin/fcg_v8_toplist_cp.fcg?format=json&page=detail&type=top&topid=\(topId)&song_begin=0&song_num=100"
         guard let root = await Self.httpGetJSON(url, cookieHeader: header, referer: "https://y.qq.com/") else {
             return PlaylistDetail(tracks: [], playCount: 0, description: "")
@@ -1465,7 +1465,28 @@ final class QQMusicAuth: ObservableObject {
         }
     }
 
-    func playbackFromSavedAccount(_ account: SavedPlaybackAccount, track: Track, query: String) async -> ResolvedAudio? {
+    /// canonical 档位 → QQ 文件名前缀序列（从目标档开始逐级下降）。
+    fileprivate static func tierPrefixes(for quality: AudioQuality?) -> [(prefix: String, ext: String, level: String)] {
+        let all: [(String, String, String)] = [
+            ("AI00", "flac", "jymaster"), ("Q000", "flac", "jyeffect"), ("RS01", "flac", "hires"),
+            ("F000", "flac", "lossless"), ("M800", "mp3", "exhigh"), ("M500", "mp3", "standard"), ("C400", "m4a", "standard"),
+        ]
+        let start: Int
+        switch quality {
+        case .some(.jymaster): start = 0
+        case .some(.sky), .some(.jyeffect): start = 1
+        case .some(.hires): start = 2
+        case .some(.lossless): start = 3
+        case .some(.exhigh), .some(.higher): start = 4
+        default: start = 5
+        }
+        return all[start...].map { (prefix: $0.0, ext: $0.1, level: $0.2) }
+    }
+
+    /// 借源时按所选档位取地址（拿不到才逐级下降）。
+    func playbackFromSavedAccount(_ account: SavedPlaybackAccount, track: Track, query: String,
+                                  quality: AudioQuality? = nil) async -> ResolvedAudio? {
+        let tiers = Self.tierPrefixes(for: quality)
         let cookie = Self.buildCookieHeader(account.credentials)
         guard !cookie.isEmpty else { return nil }
         let rows = await searchSongRows(query: query, limit: 10, cookieOverride: cookie)
@@ -1476,11 +1497,11 @@ final class QQMusicAuth: ObservableObject {
             let file = song["file"] as? [String: Any]
             let variant = (file?["media_mid"] ?? song["strMediaMid"]) as? String ?? mid
             let media = variant.isEmpty ? mid : variant
-            for (prefix, ext) in [("M500", "mp3"), ("C400", "m4a")] {
-                if let url = await Self.requestVkeyURL(songmid: mid, filename: prefix + media + "." + ext,
+            for tier in tiers {
+                if let url = await Self.requestVkeyURL(songmid: mid, filename: tier.prefix + media + "." + tier.ext,
                     uin: account.id, guid: guid(), cookieHeader: cookie),
                     !url.path.lowercased().contains("trial") {
-                    return ResolvedAudio(url: url, fileType: ext, level: "standard")
+                    return ResolvedAudio(url: url, fileType: tier.ext, level: tier.level)
                 }
             }
             break
@@ -1727,7 +1748,7 @@ final class QQMusicAuth: ObservableObject {
     }
 
     func fetchComments(songID: Int, pagenum: Int = 0, pagesize: Int = 30) async -> SongCommentsPage {
-        let header = isLoggedIn ? cookieHeader : "uin=0; qqmusic_fromtag=66"
+        let header = effectiveCookieHeader
         let page = max(0, pagenum)
         let size = max(1, min(50, pagesize))
         let url = "https://c.y.qq.com/base/fcgi-bin/fcg_global_comment_h5.fcg?format=json&cid=205360772&reqtype=2&biztype=1&topid=\(songID)&cmd=8&needmusiccrit=0&pagenum=\(page)&pagesize=\(size)"
@@ -1821,6 +1842,16 @@ final class QQMusicAuth: ObservableObject {
             .filter { !$0.value.isEmpty }
             .map { "\($0.key)=\($0.value)" }
             .joined(separator: "; ")
+    }
+
+    /// 优先当前激活的 QQ 账号，未激活时复用任意已保存的 QQ 账号 Cookie（供跨平台搜索/详情/播放使用）。
+    private var effectiveCookieHeader: String {
+        if isLoggedIn, !cookieHeader.isEmpty { return cookieHeader }
+        if let saved = records.first(where: { !$0.cookies.isEmpty }) {
+            let built = Self.buildCookieHeader(saved.cookies)
+            if !built.isEmpty { return built }
+        }
+        return "uin=0; qqmusic_fromtag=66"
     }
 
     // MARK: - Profile & VIP Fetch

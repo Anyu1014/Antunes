@@ -159,6 +159,22 @@ final class ExtraPlatformAuth {
         return findAccount(activeId);
     }
 
+    private synchronized JSONObject recordForPlatform(String platform) {
+        if (platform == null || platform.isEmpty()) return activeRecord();
+        JSONObject active = activeRecord();
+        if (active != null && platform.equals(active.optString("platform"))) return active;
+        for (int i = 0; i < savedAccounts.length(); i++) {
+            JSONObject o = savedAccounts.optJSONObject(i);
+            if (o != null && platform.equals(o.optString("platform"))) return o;
+        }
+        return null;
+    }
+
+    private synchronized JSONObject credentialsForPlatform(String platform) {
+        JSONObject rec = recordForPlatform(platform);
+        return rec != null ? rec.optJSONObject("credentials") : null;
+    }
+
     private String activeQishuiCookie() {
         JSONObject rec = activeRecord();
         JSONObject creds = rec != null ? rec.optJSONObject("credentials") : null;
@@ -195,14 +211,6 @@ final class ExtraPlatformAuth {
             }
         } catch (Exception ignored) {}
         return out;
-    }
-
-    private static String readAll(java.io.InputStream in) throws java.io.IOException {
-        java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
-        byte[] buf = new byte[8192];
-        int n;
-        while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
-        return out.toString("UTF-8");
     }
 
     JSONObject refreshActiveProfile(String expectedId) throws Exception {
@@ -893,21 +901,26 @@ final class ExtraPlatformAuth {
         headers.put("Content-Type", "application/json");
         String b64 = android.util.Base64.encodeToString(encrypted, android.util.Base64.NO_WRAP);
         HttpURLConnection conn = (HttpURLConnection) new URL(url).openConnection();
-        conn.setRequestMethod("POST");
-        conn.setConnectTimeout(15000);
-        conn.setReadTimeout(20000);
-        conn.setDoOutput(true);
-        for (Map.Entry<String, String> e : headers.entrySet()) conn.setRequestProperty(e.getKey(), e.getValue());
-        try (OutputStream os = conn.getOutputStream()) { os.write(b64.getBytes(StandardCharsets.UTF_8)); }
-        int code = conn.getResponseCode();
-        InputStream is = (code >= 200 && code < 300) ? conn.getInputStream() : conn.getErrorStream();
-        if (is == null) throw new IOException("HTTP " + code);
-        ByteArrayOutputStream bos = new ByteArrayOutputStream();
-        byte[] buf = new byte[8192];
-        int n;
-        while ((n = is.read(buf)) != -1) bos.write(buf, 0, n);
-        is.close();
-        byte[] raw = bos.toByteArray();
+        byte[] raw;
+        try {
+            conn.setRequestMethod("POST");
+            conn.setConnectTimeout(15000);
+            conn.setReadTimeout(20000);
+            conn.setDoOutput(true);
+            for (Map.Entry<String, String> e : headers.entrySet()) conn.setRequestProperty(e.getKey(), e.getValue());
+            try (OutputStream os = conn.getOutputStream()) { os.write(b64.getBytes(StandardCharsets.UTF_8)); }
+            int code = conn.getResponseCode();
+            try (InputStream is = (code >= 200 && code < 300) ? conn.getInputStream() : conn.getErrorStream()) {
+                if (is == null) throw new IOException("HTTP " + code);
+                ByteArrayOutputStream bos = new ByteArrayOutputStream();
+                byte[] buf = new byte[8192];
+                int n;
+                while ((n = is.read(buf)) != -1) bos.write(buf, 0, n);
+                raw = bos.toByteArray();
+            }
+        } finally {
+            conn.disconnect();
+        }
         byte[] dec = aesCBCDecrypt(raw, password);
         String text = dec != null ? new String(dec, StandardCharsets.UTF_8) : new String(raw, StandardCharsets.UTF_8);
         JSONObject json = new JSONObject(text);
@@ -1741,7 +1754,7 @@ final class ExtraPlatformAuth {
         if (tracks.length() == 0) {
             // 退回与「歌单/榜单」同一条取歌链路（电台在接口里常以 playlist 形态出现）。
             try {
-                JSONObject fallback = fetchPlaylistDetail(id, true, "", "", 0);
+                JSONObject fallback = fetchPlaylistDetail(id, true, "", "", 0, "");
                 JSONArray fbTracks = fallback.optJSONArray("tracks");
                 if (fbTracks != null) tracks = fbTracks;
                 for (String k : new String[]{"name", "coverUrl", "description"}) {
@@ -2032,22 +2045,27 @@ final class ExtraPlatformAuth {
             + "&p=" + bytesToHex(envelope).toUpperCase(Locale.ROOT);
 
         HttpURLConnection conn = (HttpURLConnection) new URL(url).openConnection();
-        conn.setRequestMethod("POST");
-        conn.setConnectTimeout(15000);
-        conn.setReadTimeout(20000);
-        conn.setDoOutput(true);
-        conn.setRequestProperty("User-Agent", KG_UA);
-        conn.setRequestProperty("Content-Type", "application/octet-stream");
-        try (OutputStream os = conn.getOutputStream()) { os.write(bodyBytes); }
-        int code = conn.getResponseCode();
-        InputStream is = (code >= 200 && code < 300) ? conn.getInputStream() : conn.getErrorStream();
-        if (is == null) throw new IOException("HTTP " + code);
-        ByteArrayOutputStream bos = new ByteArrayOutputStream();
-        byte[] buf = new byte[8192];
-        int n;
-        while ((n = is.read(buf)) != -1) bos.write(buf, 0, n);
-        is.close();
-        byte[] raw = bos.toByteArray();
+        byte[] raw;
+        try {
+            conn.setRequestMethod("POST");
+            conn.setConnectTimeout(15000);
+            conn.setReadTimeout(20000);
+            conn.setDoOutput(true);
+            conn.setRequestProperty("User-Agent", KG_UA);
+            conn.setRequestProperty("Content-Type", "application/octet-stream");
+            try (OutputStream os = conn.getOutputStream()) { os.write(bodyBytes); }
+            int code = conn.getResponseCode();
+            try (InputStream is = (code >= 200 && code < 300) ? conn.getInputStream() : conn.getErrorStream()) {
+                if (is == null) throw new IOException("HTTP " + code);
+                ByteArrayOutputStream bos = new ByteArrayOutputStream();
+                byte[] buf = new byte[8192];
+                int n;
+                while ((n = is.read(buf)) != -1) bos.write(buf, 0, n);
+                raw = bos.toByteArray();
+            }
+        } finally {
+            conn.disconnect();
+        }
         byte[] dec = aesCBCDecrypt(raw, password);
         String text = dec != null ? new String(dec, StandardCharsets.UTF_8) : new String(raw, StandardCharsets.UTF_8);
         return new JSONObject(text);
@@ -2365,12 +2383,17 @@ final class ExtraPlatformAuth {
         return result;
     }
 
-    JSONObject search(String query, int type, int limit) throws Exception {
-        return search(query,type,limit,null);
+    JSONObject search(String query, int type, int limit, String platformOverride) throws Exception {
+        return search(query, type, limit, null, platformOverride);
     }
 
     JSONObject search(String query, int type, int limit, PlaybackSources.Account account) throws Exception {
-        String p = account == null ? activePlatform() : account.platform();
+        return search(query, type, limit, account, "");
+    }
+
+    private JSONObject search(String query, int type, int limit, PlaybackSources.Account account, String platformOverride) throws Exception {
+        String p = account != null ? account.platform()
+            : (platformOverride != null && !platformOverride.isEmpty() ? platformOverride : activePlatform());
         JSONObject out = new JSONObject();
         out.put("songs", new JSONArray());
         out.put("playlists", new JSONArray());
@@ -2385,8 +2408,7 @@ final class ExtraPlatformAuth {
             pr.put("keyword", kw);
             pr.put("page", "1");
             pr.put("pagesize", String.valueOf(ps));
-            JSONObject rec = account == null ? activeRecord() : null;
-            JSONObject creds = account != null ? account.credentials() : rec != null ? rec.optJSONObject("credentials") : null;
+            JSONObject creds = account != null ? account.credentials() : credentialsForPlatform("kugou");
             if (type == 1) {
                 JSONArray songs = new JSONArray();
                 try {
@@ -2452,10 +2474,12 @@ final class ExtraPlatformAuth {
                 pr.put("cursor", "");
                 pr.put("count", String.valueOf(Math.max(10, Math.min(limit, 30))));
                 JSONObject resp;
-                if (account == null) resp=qishuiSignedPcRequest("/luna/pc/search/" + entityType, pr, null);
-                else {
-                    pr.put("aid","386088");
-                    resp=qishuiPlaybackGet("/luna/pc/search/" + entityType,pr,account.credentials().optString("cookie"));
+                try {
+                    resp = qishuiSignedPcRequest("/luna/pc/search/" + entityType, pr, null);
+                } catch (Exception signErr) {
+                    if (account == null) throw signErr;
+                    pr.put("aid", "386088");
+                    resp = qishuiPlaybackGet("/luna/pc/search/" + entityType, pr, account.credentials().optString("cookie"));
                 }
                 JSONArray groups = resp.optJSONArray("result_groups");
                 JSONArray flat = new JSONArray();
@@ -2602,23 +2626,15 @@ final class ExtraPlatformAuth {
         }
     }
 
-    JSONObject fetchPlaylistDetail(String id) throws Exception {
-        return fetchPlaylistDetail(id, false);
-    }
-
-    JSONObject fetchPlaylistDetail(String id, boolean isToplist) throws Exception {
-        return fetchPlaylistDetail(id, isToplist, "", "", 0);
-    }
-
-    JSONObject fetchPlaylistDetail(String id, boolean isToplist, String listId, String specialId, int sourceType) throws Exception {
-        String p = activePlatform();
+    JSONObject fetchPlaylistDetail(String id, boolean isToplist, String listId, String specialId, int sourceType, String platformOverride) throws Exception {
+        String p = (platformOverride != null && !platformOverride.isEmpty()) ? platformOverride : activePlatform();
         JSONObject out = new JSONObject();
         out.put("id", id);
         out.put("name", "歌单");
         out.put("coverUrl", "");
         out.put("description", "");
         out.put("tracks", new JSONArray());
-        JSONObject rec = activeRecord();
+        JSONObject rec = recordForPlatform(p);
         JSONObject creds = rec != null ? rec.optJSONObject("credentials") : null;
 
         if ("kugou".equals(p)) {
@@ -2782,7 +2798,7 @@ final class ExtraPlatformAuth {
                 }
                 out.put("tracks", parseQishuiTracks(resp));
             } else {
-                String cookie = activeQishuiCookie();
+                String cookie = creds != null ? creds.optString("cookie", "") : "";
                 JSONArray tracks;
                 try { tracks = fetchQishuiPlaylistPages(id, out, cookie, true, sourceType); }
                 catch (IOException invalid) { tracks = fetchQishuiPlaylistPages(id, out, cookie, false, sourceType); }
@@ -3500,8 +3516,7 @@ final class ExtraPlatformAuth {
 
     ResolvedAudio resolveAudio(JSONObject track, String quality, PlaybackSources.Account account) throws Exception {
         String p = account != null ? account.platform() : track != null && !track.optString("platform").isEmpty() ? track.optString("platform") : activePlatform();
-        JSONObject rec = account == null ? activeRecord() : null;
-        JSONObject creds = account != null ? account.credentials() : rec != null ? rec.optJSONObject("credentials") : null;
+        JSONObject creds = account != null ? account.credentials() : credentialsForPlatform(p);
 
         if ("kugou".equals(p) && track != null) {
             String hash = track.optString("kugouHash", "");
@@ -4917,17 +4932,21 @@ final class ExtraPlatformAuth {
     }
 
     private static String readResponse(HttpURLConnection conn) throws Exception {
-        int code = conn.getResponseCode();
-        InputStream is = (code >= 200 && code < 300) ? conn.getInputStream() : conn.getErrorStream();
-        if (is == null) throw new IOException("HTTP " + code);
-        ByteArrayOutputStream bos = new ByteArrayOutputStream();
-        byte[] buf = new byte[8192];
-        int n;
-        while ((n = is.read(buf)) != -1) bos.write(buf, 0, n);
-        is.close();
-        String text = bos.toString("UTF-8");
-        if (code < 200 || code >= 300) throw new IOException("HTTP " + code + ": " + text);
-        return text;
+        try {
+            int code = conn.getResponseCode();
+            try (InputStream is = (code >= 200 && code < 300) ? conn.getInputStream() : conn.getErrorStream()) {
+                if (is == null) throw new IOException("HTTP " + code);
+                ByteArrayOutputStream bos = new ByteArrayOutputStream();
+                byte[] buf = new byte[8192];
+                int n;
+                while ((n = is.read(buf)) != -1) bos.write(buf, 0, n);
+                String text = bos.toString("UTF-8");
+                if (code < 200 || code >= 300) throw new IOException("HTTP " + code + ": " + text);
+                return text;
+            }
+        } finally {
+            conn.disconnect();
+        }
     }
 
     private static Map<String, String> parseCookieString(String raw) {

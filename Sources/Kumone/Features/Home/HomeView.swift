@@ -251,7 +251,7 @@ struct HomeView: View {
     @EnvironmentObject private var player: PlayerService
     @ObservedObject private var qqAuth = QQMusicAuth.shared
     @ObservedObject private var extraAuth = ExtraPlatformAuthStore.shared
-    @StateObject private var model = HomeViewModel.shared
+    @ObservedObject private var model = HomeViewModel.shared
     @AppStorage(HomeFeed.hiddenSectionsKey) private var hiddenHomeSections = ""
 
     var body: some View {

@@ -177,10 +177,9 @@ extension Track {
         if let pl = privilege?.pl, pl > 0 { return .playable }
         if isLoggedIn, privilege?.cs == true { return .playable }
         let effectiveFee = privilege?.fee ?? fee
-        if effectiveFee == 1 {
-            return vipType > 0 ? .playable : .vipOnly
-        }
-        if effectiveFee == 4 { return .paidAlbum }
+        // VIP 专属/付费专辑一律当作可播：借源可以把这首从别的已登录平台补回来，
+        // 灰掉反而让用户点不动、也没机会走跨平台回退。
+        if effectiveFee == 1 || effectiveFee == 4 { return .playable }
         if noCopyright { return .noCopyright }
         if let st = privilege?.st, st < 0, isLoggedIn { return .delisted }
         return .playable

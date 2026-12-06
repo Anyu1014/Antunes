@@ -6,12 +6,12 @@ public struct KumoneApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @AppStorage(SettingsManager.Keys.menuBarPlayer) private var showMenuBarPlayer = false
 
-    @StateObject private var player = PlayerService.shared
-    @StateObject private var account = AccountStore.shared
-    @StateObject private var qqAuth = QQMusicAuth.shared
-    @StateObject private var settings = SettingsManager.shared
-    @StateObject private var toasts = ToastCenter.shared
-    @StateObject private var shortcuts = ShortcutManager.shared
+    @ObservedObject private var player = PlayerService.shared
+    @ObservedObject private var account = AccountStore.shared
+    @ObservedObject private var qqAuth = QQMusicAuth.shared
+    @ObservedObject private var settings = SettingsManager.shared
+    @ObservedObject private var toasts = ToastCenter.shared
+    @ObservedObject private var shortcuts = ShortcutManager.shared
     @Environment(\.openWindow) private var openWindow
 
     public init() {}

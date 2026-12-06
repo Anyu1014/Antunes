@@ -192,7 +192,7 @@ final class QishuiHomeViewModel: ObservableObject {
 struct QishuiHomeView: View {
     @EnvironmentObject private var account: AccountStore
     @EnvironmentObject private var player: PlayerService
-    @StateObject private var model = QishuiHomeViewModel.shared
+    @ObservedObject private var model = QishuiHomeViewModel.shared
     @AppStorage(HomeFeed.hiddenSectionsKey) private var hiddenHomeSections = ""
 
     private func shows(_ key: String) -> Bool {
@@ -399,7 +399,7 @@ final class KugouHomeViewModel: ObservableObject {
 struct KugouHomeView: View {
     @EnvironmentObject private var account: AccountStore
     @EnvironmentObject private var player: PlayerService
-    @StateObject private var model = KugouHomeViewModel.shared
+    @ObservedObject private var model = KugouHomeViewModel.shared
     @AppStorage(HomeFeed.hiddenSectionsKey) private var hiddenHomeSections = ""
 
     private func shows(_ key: String) -> Bool {
@@ -471,7 +471,9 @@ struct KugouExploreView: View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: Theme.Layout.sectionSpacing) {
                 ForEach(KugouMusicAPI.PlaylistSort.allCases, id: \.rawValue) { sort in
-                    KugouExploreShelf(sort: sort) {
+                    ExtraExploreShelf(platform: .kugou, category: sort.title, fetch: {
+                        (try await ExtraPlatformRouter.shared.kugouExplorePlaylists(sort: sort), false)
+                    }) {
                         selectedSort = sort
                     }
                 }
@@ -491,8 +493,10 @@ struct KugouExploreView: View {
     }
 }
 
-private struct KugouExploreShelf: View {
-    let sort: KugouMusicAPI.PlaylistSort
+private struct ExtraExploreShelf: View {
+    let platform: MusicPlatform
+    let category: String
+    let fetch: () async throws -> (playlists: [PlaylistSummary], hasMore: Bool)
     let onOpenAll: () -> Void
     @EnvironmentObject private var account: AccountStore
     @EnvironmentObject private var player: PlayerService
@@ -501,12 +505,12 @@ private struct KugouExploreShelf: View {
     @State private var errorMessage: String?
 
     private var playlists: [PlaylistSummary] {
-        cache.entry(platform: .kugou, category: sort.title)?.playlists ?? []
+        cache.entry(platform: platform, category: category)?.playlists ?? []
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            SectionHeader(title: LocalizedStringKey(sort.title), action: onOpenAll)
+            SectionHeader(title: LocalizedStringKey(category), action: onOpenAll)
                 .padding(.horizontal, Theme.Layout.contentInset)
 
             if playlists.isEmpty, let error = errorMessage {
@@ -540,8 +544,8 @@ private struct KugouExploreShelf: View {
     }
 
     private func load(force: Bool) async {
-        if !force, cache.isFresh(platform: .kugou, category: sort.title) { return }
-        let k = cache.key(platform: .kugou, category: sort.title)
+        if !force, cache.isFresh(platform: platform, category: category) { return }
+        let k = cache.key(platform: platform, category: category)
         guard cache.begin(k) else { return }
         isLoading = true
         errorMessage = nil
@@ -550,8 +554,8 @@ private struct KugouExploreShelf: View {
             cache.end(k)
         }
         do {
-            let fresh = try await ExtraPlatformRouter.shared.kugouExplorePlaylists(sort: sort)
-            cache.store(platform: .kugou, category: sort.title, playlists: fresh)
+            let page = try await fetch()
+            cache.store(platform: platform, category: category, playlists: page.playlists, hasMore: page.hasMore)
         } catch {
             if !(error is CancellationError) { errorMessage = error.localizedDescription }
         }
@@ -645,7 +649,7 @@ final class BodianHomeViewModel: ObservableObject {
 struct BodianHomeView: View {
     @EnvironmentObject private var account: AccountStore
     @EnvironmentObject private var player: PlayerService
-    @StateObject private var model = BodianHomeViewModel.shared
+    @ObservedObject private var model = BodianHomeViewModel.shared
     @AppStorage(HomeFeed.hiddenSectionsKey) private var hiddenHomeSections = ""
 
     private func shows(_ key: String) -> Bool {
@@ -715,7 +719,9 @@ struct BodianExploreView: View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: Theme.Layout.sectionSpacing) {
                 ForEach(categories, id: \.self) { category in
-                    BodianExploreShelf(category: category) {
+                    ExtraExploreShelf(platform: .bodian, category: category, fetch: {
+                        try await ExtraPlatformRouter.shared.bodianExplorePlaylists(category: category, limit: 30, offset: 0)
+                    }) {
                         selectedCategory = category
                     }
                 }
@@ -731,73 +737,6 @@ struct BodianExploreView: View {
             if let category = selectedCategory {
                 BodianExploreCategoryView(category: category)
             }
-        }
-    }
-}
-
-private struct BodianExploreShelf: View {
-    let category: String
-    let onOpenAll: () -> Void
-    @EnvironmentObject private var account: AccountStore
-    @EnvironmentObject private var player: PlayerService
-    @ObservedObject private var cache = ExtraExploreCache.shared
-    @State private var isLoading = false
-    @State private var errorMessage: String?
-
-    private var playlists: [PlaylistSummary] {
-        cache.entry(platform: .bodian, category: category)?.playlists ?? []
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            SectionHeader(title: LocalizedStringKey(category), action: onOpenAll)
-                .padding(.horizontal, Theme.Layout.contentInset)
-
-            if playlists.isEmpty, let error = errorMessage {
-                ErrorStateView(message: error) { Task { await load(force: true) } }
-                    .padding(.horizontal, Theme.Layout.contentInset)
-            } else if playlists.isEmpty && isLoading {
-                ProgressView().frame(maxWidth: .infinity, minHeight: 120)
-            } else if !playlists.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    LazyHStack(alignment: .top, spacing: 14) {
-                        ForEach(playlists) { playlist in
-                            NavigationLink(value: Destination.playlist(playlist.id)) {
-                                ExtraCoverCard(
-                                    coverURL: playlist.coverURL?.resizedImageURL(640),
-                                    title: playlist.name
-                                ) {
-                                    ExtraDiscoveryPlayback.playPlaylist(playlist.id, player: player)
-                                }
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                    .padding(.horizontal, Theme.Layout.contentInset)
-                }
-            }
-        }
-        .task(id: account.offlineScope ?? "") {
-            cache.syncScope(account.offlineScope)
-            await load(force: false)
-        }
-    }
-
-    private func load(force: Bool) async {
-        if !force, cache.isFresh(platform: .bodian, category: category) { return }
-        let k = cache.key(platform: .bodian, category: category)
-        guard cache.begin(k) else { return }
-        isLoading = true
-        errorMessage = nil
-        defer {
-            isLoading = false
-            cache.end(k)
-        }
-        do {
-            let page = try await ExtraPlatformRouter.shared.bodianExplorePlaylists(category: category, limit: 30, offset: 0)
-            cache.store(platform: .bodian, category: category, playlists: page.playlists, hasMore: page.hasMore)
-        } catch {
-            if !(error is CancellationError) { errorMessage = error.localizedDescription }
         }
     }
 }

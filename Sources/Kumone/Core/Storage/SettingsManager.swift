@@ -952,40 +952,43 @@ struct SavedPlaybackAccount {
 @MainActor
 final class PlaybackSources: ObservableObject {
     enum Mode: String, CaseIterable {
-        case automatic, official, accounts, imported
+        case automatic, official, accounts
 
         var title: String {
             switch self {
             case .automatic: "自动"
             case .official: "官方"
             case .accounts: "其他已登录平台"
-            case .imported: "第三方音源"
             }
         }
         var allowsOfficial: Bool { self == .automatic || self == .official }
         var allowsAccounts: Bool { self == .automatic || self == .accounts }
-        var allowsImported: Bool { self == .automatic || self == .imported }
     }
     static let shared = PlaybackSources()
-    struct Song: Codable {
-        let title: String
-        let artist: String
-        let url: String
-    }
-    struct Manifest: Codable {
-        let name: String
-        let tracks: [Song]
-    }
-    struct Entry: Codable, Identifiable {
-        var id = UUID()
-        var enabled = true
-        let manifest: Manifest
+    static let modeKey = "playbackSourceSelection.v3"
+
+    /// 播放来源跟着账号走：每个账号各记一份选择。
+    private var scopeKey: String {
+        if let platform = ExtraPlatformAuthStore.shared.activePlatform, !ExtraPlatformAuthStore.shared.activeAccountID.isEmpty {
+            return "\(platform.rawValue):\(ExtraPlatformAuthStore.shared.activeAccountID)"
+        }
+        return "netease:\(AccountStore.shared.authenticatedAccountID ?? 0)"
     }
 
-    static let modeKey = "playbackSourceSelection.v2"
-    private let storageKey = "playbackSourceManifests"
-    @Published private(set) var entries: [Entry] = []
-    var mode: Mode { Mode(rawValue: UserDefaults.standard.string(forKey: Self.modeKey) ?? "") ?? .automatic }
+    private var selection: [String: String] {
+        (UserDefaults.standard.dictionary(forKey: Self.modeKey) as? [String: String]) ?? [:]
+    }
+
+    var mode: Mode {
+        Mode(rawValue: selection[scopeKey] ?? "") ?? .automatic
+    }
+
+    func setMode(_ value: Mode) {
+        objectWillChange.send()
+        var map = selection
+        map[scopeKey] = value.rawValue
+        UserDefaults.standard.set(map, forKey: Self.modeKey)
+    }
 
     func savedAccounts(excluding platform: ProviderSongSource) -> [SavedPlaybackAccount] {
         (AccountStore.shared.savedPlaybackAccounts() + QQMusicAuth.shared.savedPlaybackAccounts() +
@@ -1004,64 +1007,18 @@ final class PlaybackSources: ObservableObject {
                 accounts[index].isMember = fresh.vipType > 0
             }
         }
-        return accounts.sorted { $0.isMember == true && $1.isMember != true }
+        // 会员优先：已知 VIP 最前，未刷新（nil）居中，明确非会员最后。
+        func rank(_ account: SavedPlaybackAccount) -> Int {
+            guard let member = account.isMember else { return 1 }
+            return member ? 2 : 0
+        }
+        return accounts.sorted { rank($0) > rank($1) }
     }
 
     private init() {
-        if let data = UserDefaults.standard.data(forKey: storageKey),
-           let saved = try? JSONDecoder().decode([Entry].self, from: data) { entries = saved }
-    }
-
-    func add(_ data: Data) throws {
-        guard data.count <= 128 * 1024, entries.count < 20,
-              let manifest = try? JSONDecoder().decode(Manifest.self, from: data),
-              Self.validText(manifest.name, limit: 80), (1...200).contains(manifest.tracks.count),
-              manifest.tracks.allSatisfy({ Self.validText($0.title, limit: 250) &&
-                  Self.validText($0.artist, limit: 250) && Self.mediaURL($0.url) != nil }) else {
-            throw CocoaError(.fileReadCorruptFile)
-        }
-        entries.append(Entry(manifest: manifest))
-        save()
-    }
-
-    func toggle(_ id: UUID) {
-        guard let index = entries.firstIndex(where: { $0.id == id }) else { return }
-        entries[index].enabled.toggle()
-        save()
-    }
-
-    func remove(_ id: UUID) {
-        entries.removeAll { $0.id == id }
-        save()
-    }
-
-    private func save() {
-        if let data = try? JSONEncoder().encode(entries) { UserDefaults.standard.set(data, forKey: storageKey) }
-    }
-
-    private static func validText(_ value: String, limit: Int) -> Bool {
-        value.utf8.count <= limit * 4 && value.count <= limit && !key(value).isEmpty
-    }
-
-    static func key(_ str: String) -> String {
-        str.precomposedStringWithCompatibilityMapping.split(whereSeparator: \.isWhitespace)
-            .joined(separator: " ").lowercased()
-    }
-
-    static func mediaURL(_ value: String) -> URL? {
-        guard value.utf8.count <= 2048, let parts = URLComponents(string: value),
-              parts.scheme?.lowercased() == "https", parts.user == nil, parts.password == nil,
-              parts.port == nil || parts.port == 443, parts.fragment == nil,
-              let host = parts.host?.lowercased(), host.range(of: #"^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$"#, options: .regularExpression) != nil,
-              !host.hasSuffix(".local"), !host.hasSuffix(".internal"), !host.hasSuffix(".localhost") else { return nil }
-        return parts.url
-    }
-
-    func importedURL(for track: Track, excluding tried: Set<String>) -> URL? {
-        guard !track.artistNames.isEmpty else { return nil }
-        return entries.lazy.filter(\.enabled).flatMap { $0.manifest.tracks }
-            .filter { Self.key($0.title) == Self.key(track.name) && Self.key($0.artist) == Self.key(track.artistNames) }
-            .compactMap { Self.mediaURL($0.url) }.first { !tried.contains($0.absoluteString) }
+        // 自定义音源已移除：清掉旧版本保存的音源清单与全局选择。
+        UserDefaults.standard.removeObject(forKey: "playbackSourceManifests")
+        UserDefaults.standard.removeObject(forKey: "playbackSourceSelection.v2")
     }
 
     static func matches(_ original: Track, _ candidate: Track) -> Bool {
@@ -1069,10 +1026,48 @@ final class PlaybackSources: ObservableObject {
                                           durationMS: Double(candidate.durationMS))
     }
 
+    /// 文本归一：去空白、小写（跨平台比对歌名/歌手用）。
+    static func key(_ value: String) -> String {
+        value.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: " ", with: "")
+            .lowercased()
+    }
+
+    /// 只接受 https 直链。
+    static func mediaURL(_ value: String) -> URL? {
+        guard let url = URL(string: value), url.scheme?.lowercased() == "https" else { return nil }
+        return url
+    }
+
     static func matches(_ original: Track, title: String, artist: String, durationMS: Double) -> Bool {
-        !original.isCloud && !key(original.artistNames).isEmpty &&
-            key(original.name) == key(title) && key(original.artistNames) == key(artist) &&
-            original.durationMS > 0 && durationMS > 0 && abs(Double(original.durationMS) - durationMS) <= 3_000
+        guard !original.isCloud, !key(original.name).isEmpty else { return false }
+        guard sameTitle(original.name, title) else { return false }
+        // 歌手跨平台拼法差异很大（酷狗用「、」，其它用「/」），两端都有信息时只要有一个名字相同就算同一首；
+        // 一端缺失（搜索结果常见）则交给歌名 + 时长判断。
+        let wanted = artistNames(original.artistNames), found = artistNames(artist)
+        if !wanted.isEmpty && !found.isEmpty && wanted.isDisjoint(with: found) { return false }
+        guard original.durationMS > 0, durationMS > 0 else { return true }
+        return abs(Double(original.durationMS) - durationMS) <= 10_000
+    }
+
+    private static func artistNames(_ value: String) -> Set<String> {
+        let separators = CharacterSet(charactersIn: "、/,，;；&")
+        var names: Set<String> = []
+        for part in value.components(separatedBy: separators) {
+            let name = key(part)
+            if !name.isEmpty { names.insert(name) }
+        }
+        return names
+    }
+
+    private static func sameTitle(_ actual: String, _ candidate: String) -> Bool {
+        let a = key(actual), b = key(candidate)
+        if a == b { return true }
+        let (shorter, longer) = a.count <= b.count ? (a, b) : (b, a)
+        guard shorter.count >= 4, longer.contains(shorter) else { return false }
+        // 候选多出 remix / dj / 伴奏 / cover 这类版本标记时不是同一首，避免借到别的版本。
+        let tags = ["remix", "dj", "instrumental", "karaoke", "伴奏", "纯音乐", "cover", "翻唱", "女声版", "男声版", "片段"]
+        return !tags.contains { longer.contains($0) && !shorter.contains($0) }
     }
 }
 #endif

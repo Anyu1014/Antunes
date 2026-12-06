@@ -14,26 +14,30 @@ final class SearchViewModel: ObservableObject {
 
     var query: String
     @Published var tab: Tab = .all
+    @Published var platform: MusicPlatform
     @Published var songs: [Track] = []
     @Published var artists: [ArtistSummary] = []
     @Published var albums: [AlbumSummary] = []
     @Published var playlists: [PlaylistSummary] = []
+    @Published var qqArtists: [QQMusicAuth.ArtistSummary] = []
+    @Published var qqAlbums: [QQMusicAuth.AlbumSummary] = []
+    @Published var qqPlaylists: [QQMusicAuth.PlaylistSummary] = []
     @Published var loadedTabs: Set<Tab> = []
     @Published private var loadingTabs: Set<Tab> = []
     @Published private(set) var failedTabs: Set<Tab> = []
-    /// Bumped on every query change so responses to an older query are dropped.
+    private var hasUserSelectedPlatform = false
+    /// Bumped on every query or platform change so responses to an older request are dropped.
     private var generation = 0
     private var requests: [Tab: UUID] = [:]
 
     var isLoading: Bool { loadingTabs.contains(tab) }
 
-    init(query: String) {
+    init(query: String, platform: MusicPlatform) {
         self.query = query
+        self.platform = platform
     }
 
-    func setQuery(_ newQuery: String) {
-        guard newQuery != query else { return }
-        query = newQuery
+    private func resetResults() {
         generation &+= 1
         requests.removeAll()
         loadedTabs.removeAll()
@@ -43,6 +47,31 @@ final class SearchViewModel: ObservableObject {
         artists = []
         albums = []
         playlists = []
+        qqArtists = []
+        qqAlbums = []
+        qqPlaylists = []
+    }
+
+    func setQuery(_ newQuery: String) {
+        guard newQuery != query else { return }
+        query = newQuery
+        resetResults()
+    }
+
+    func setPlatform(_ newPlatform: MusicPlatform) {
+        hasUserSelectedPlatform = true
+        guard newPlatform != platform else { return }
+        platform = newPlatform
+        resetResults()
+    }
+
+    func syncDefaultPlatform(_ activePlatform: MusicPlatform) {
+        let isEmptyQuery = query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        guard !hasUserSelectedPlatform || isEmptyQuery else { return }
+        hasUserSelectedPlatform = false
+        guard activePlatform != platform else { return }
+        platform = activePlatform
+        resetResults()
     }
 
     func load(tab: Tab) async {
@@ -51,11 +80,12 @@ final class SearchViewModel: ObservableObject {
         guard !loadedTabs.contains(tab), !Task.isCancelled else { return }
         failedTabs.remove(tab)
         let requestGeneration = generation
+        let targetPlatform = platform
         let request = UUID()
         requests[tab] = request
         loadingTabs.insert(tab)
         func isCurrent() -> Bool {
-            generation == requestGeneration && requests[tab] == request && !Task.isCancelled
+            generation == requestGeneration && platform == targetPlatform && requests[tab] == request && !Task.isCancelled
         }
         defer {
             if requests[tab] == request {
@@ -64,14 +94,56 @@ final class SearchViewModel: ObservableObject {
             }
         }
 
+        if targetPlatform == .qq {
+            let qq = QQMusicAuth.shared
+            switch tab {
+            case .all:
+                async let s = qq.searchSongs(query: trimmed, limit: 12)
+                async let ar = qq.searchArtists(query: trimmed, limit: 10)
+                async let al = qq.searchAlbums(query: trimmed, limit: 10)
+                async let p = qq.searchPlaylists(query: trimmed, limit: 10)
+                let (songRes, artistRes, albumRes, playlistRes) = await (s, ar, al, p)
+                guard isCurrent() else { return }
+                songs = songRes
+                qqArtists = artistRes
+                qqAlbums = albumRes
+                qqPlaylists = playlistRes
+            case .songs:
+                let res = await qq.searchSongs(query: trimmed, limit: 50)
+                guard isCurrent() else { return }
+                songs = res
+            case .artists:
+                let res = await qq.searchArtists(query: trimmed, limit: 30)
+                guard isCurrent() else { return }
+                qqArtists = res
+            case .albums:
+                let res = await qq.searchAlbums(query: trimmed, limit: 30)
+                guard isCurrent() else { return }
+                qqAlbums = res
+            case .playlists:
+                let res = await qq.searchPlaylists(query: trimmed, limit: 30)
+                guard isCurrent() else { return }
+                qqPlaylists = res
+            }
+            loadedTabs.insert(tab)
+            return
+        }
+
+        func fetch(type: MusicAPI.SearchType, limit: Int) async -> MusicAPI.SearchResult? {
+            if targetPlatform == .netease {
+                return try? await MusicAPI.search(trimmed, type: type, limit: limit, useActivePlatform: false)
+            }
+            return try? await ExtraPlatformRouter.shared.search(trimmed, type: type, limit: limit, offset: 0, platform: targetPlatform)
+        }
+
         // A failed request leaves the tab unloaded so submitting again retries
         // instead of keeping an empty result for this query.
         switch tab {
         case .all:
-            async let songsTask = try? MusicAPI.search(trimmed, type: .songs, limit: 12)
-            async let artistsTask = try? MusicAPI.search(trimmed, type: .artists, limit: 10)
-            async let albumsTask = try? MusicAPI.search(trimmed, type: .albums, limit: 10)
-            async let playlistsTask = try? MusicAPI.search(trimmed, type: .playlists, limit: 10)
+            async let songsTask = fetch(type: .songs, limit: 12)
+            async let artistsTask = fetch(type: .artists, limit: 10)
+            async let albumsTask = fetch(type: .albums, limit: 10)
+            async let playlistsTask = fetch(type: .playlists, limit: 10)
             let (songResult, artistResult, albumResult, playlistResult) =
                 await (songsTask, artistsTask, albumsTask, playlistsTask)
             guard isCurrent() else { return }
@@ -83,19 +155,19 @@ final class SearchViewModel: ObservableObject {
                 markFailed(tab)
             }
         case .songs:
-            let result = try? await MusicAPI.search(trimmed, type: .songs, limit: 100)
+            let result = await fetch(type: .songs, limit: 100)
             guard isCurrent() else { return }
             if let result { songs = result.songs ?? songs } else { markFailed(tab) }
         case .artists:
-            let result = try? await MusicAPI.search(trimmed, type: .artists, limit: 50)
+            let result = await fetch(type: .artists, limit: 50)
             guard isCurrent() else { return }
             if let result { artists = result.artists ?? artists } else { markFailed(tab) }
         case .albums:
-            let result = try? await MusicAPI.search(trimmed, type: .albums, limit: 50)
+            let result = await fetch(type: .albums, limit: 50)
             guard isCurrent() else { return }
             if let result { albums = result.albums ?? albums } else { markFailed(tab) }
         case .playlists:
-            let result = try? await MusicAPI.search(trimmed, type: .playlists, limit: 50)
+            let result = await fetch(type: .playlists, limit: 50)
             guard isCurrent() else { return }
             if let result { playlists = result.playlists ?? playlists } else { markFailed(tab) }
         }
@@ -109,21 +181,24 @@ final class SearchViewModel: ObservableObject {
 }
 
 struct SearchView: View {
+    private struct LoadKey: Equatable {
+        let tab: SearchViewModel.Tab
+        let platform: MusicPlatform
+    }
+
     @StateObject private var model: SearchViewModel
     @State private var searchText: String = ""
     @EnvironmentObject private var account: AccountStore
     @ObservedObject private var qqAuth = QQMusicAuth.shared
+    @ObservedObject private var extraAuth = ExtraPlatformAuthStore.shared
     @Environment(\.closeSearch) private var closeSearch
 
     init(query: String) {
-        _model = StateObject(wrappedValue: SearchViewModel(query: query))
+        _model = StateObject(wrappedValue: SearchViewModel(query: query, platform: AccountStore.shared.activePlatform))
         _searchText = State(initialValue: query)
     }
 
     var body: some View {
-        if qqAuth.isLoggedIn && !account.hasAuthCookie {
-            QQSearchView(query: searchText)
-        } else {
         searchContent
         #if os(iOS)
         // iPad enters SearchView from the sidebar, where the desktop window
@@ -166,9 +241,11 @@ struct SearchView: View {
             }
         }
         #endif
-        .task(id: model.tab) {
-            await model.load(tab: model.tab)
+        .onChange(of: account.activePlatform) { newPlatform in
+            model.syncDefaultPlatform(newPlatform)
         }
+        .task(id: LoadKey(tab: model.tab, platform: model.platform)) {
+            await model.load(tab: model.tab)
         }
     }
 
@@ -178,7 +255,7 @@ struct SearchView: View {
         if model.tab == .songs, !searchText.trimmingCharacters(in: .whitespaces).isEmpty {
             TrackListScrollView(trackIDs: model.songs.map(\.id)) {
                 VStack(spacing: 20) {
-                    tabPicker
+                    filterControls
                     resultStatus
                 }
             } rows: { layout in
@@ -199,7 +276,7 @@ struct SearchView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
                 if !searchText.trimmingCharacters(in: .whitespaces).isEmpty {
-                    tabPicker
+                    filterControls
 
                     if !currentEmpty { tabContent }
                     resultStatus
@@ -208,6 +285,13 @@ struct SearchView: View {
                 }
                 PlayerClearanceSpacer()
             }
+        }
+    }
+
+    private var filterControls: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            tabPicker
+            platformPicker
         }
     }
 
@@ -221,6 +305,31 @@ struct SearchView: View {
         .labelsHidden()
         .padding(.horizontal, Theme.Layout.contentInset)
         .padding(.top, 12)
+    }
+
+    private var platformPicker: some View {
+        HStack(spacing: 6) {
+            ForEach(MusicPlatform.allCases) { item in
+                let selected = model.platform == item
+                Button {
+                    model.setPlatform(item)
+                } label: {
+                    Text(item.shortBadge)
+                        .font(.system(size: 13, weight: selected ? .semibold : .medium))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 30)
+                        .foregroundStyle(selected ? .white : .secondary)
+                        .background(
+                            Capsule()
+                                .fill(selected ? Theme.accent : Color.primary.opacity(0.06))
+                        )
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, Theme.Layout.contentInset)
     }
 
     private var emptySearchPrompt: some View {
@@ -241,6 +350,16 @@ struct SearchView: View {
     }
 
     private var currentEmpty: Bool {
+        if model.platform == .qq {
+            switch model.tab {
+            case .all: return model.songs.isEmpty && model.qqArtists.isEmpty
+                && model.qqAlbums.isEmpty && model.qqPlaylists.isEmpty
+            case .songs: return model.songs.isEmpty
+            case .artists: return model.qqArtists.isEmpty
+            case .albums: return model.qqAlbums.isEmpty
+            case .playlists: return model.qqPlaylists.isEmpty
+            }
+        }
         switch model.tab {
         case .all: return model.songs.isEmpty && model.artists.isEmpty
             && model.albums.isEmpty && model.playlists.isEmpty
@@ -269,51 +388,122 @@ struct SearchView: View {
 
     @ViewBuilder
     private var tabContent: some View {
+        if model.platform == .qq {
+            renderTabContent(
+                artists: model.qqArtists,
+                albums: model.qqAlbums,
+                playlists: model.qqPlaylists,
+                artistView: qqArtistCards,
+                albumView: qqAlbumCards,
+                playlistView: qqPlaylistCards
+            )
+        } else {
+            renderTabContent(
+                artists: model.artists,
+                albums: model.albums,
+                playlists: model.playlists,
+                artistView: artistCards,
+                albumView: albumCards,
+                playlistView: playlistCards
+            )
+        }
+    }
+
+    @ViewBuilder
+    private func renderTabContent<A, Al, P, AV: View, AlV: View, PV: View>(
+        artists: [A],
+        albums: [Al],
+        playlists: [P],
+        @ViewBuilder artistView: (ArraySlice<A>) -> AV,
+        @ViewBuilder albumView: (ArraySlice<Al>) -> AlV,
+        @ViewBuilder playlistView: (ArraySlice<P>) -> PV
+    ) -> some View {
         switch model.tab {
         case .all:
             if !model.songs.isEmpty {
                 VStack(alignment: .leading, spacing: 10) {
-                    SectionHeader(title: "单曲") {
-                        model.tab = .songs
-                    }
-                    .padding(.horizontal, Theme.Layout.contentInset)
+                    SectionHeader(title: "单曲") { model.tab = .songs }
+                        .padding(.horizontal, Theme.Layout.contentInset)
                     TrackListView(tracks: Array(model.songs.prefix(6)))
                         .padding(.horizontal, Theme.Layout.contentInset - 10)
                 }
             }
-            if !model.artists.isEmpty {
-                Shelf(title: "歌手", seeAll: { model.tab = .artists }) {
-                    artistCards(model.artists.prefix(8))
-                }
+            if !artists.isEmpty {
+                let pane = artistView(artists.prefix(8))
+                Shelf(title: "歌手", seeAll: { model.tab = .artists }) { pane }
             }
-            if !model.albums.isEmpty {
-                Shelf(title: "专辑", seeAll: { model.tab = .albums }) {
-                    albumCards(model.albums.prefix(8))
-                }
+            if !albums.isEmpty {
+                let pane = albumView(albums.prefix(8))
+                Shelf(title: "专辑", seeAll: { model.tab = .albums }) { pane }
             }
-            if !model.playlists.isEmpty {
-                Shelf(title: "歌单", seeAll: { model.tab = .playlists }) {
-                    playlistCards(model.playlists.prefix(8))
-                }
+            if !playlists.isEmpty {
+                let pane = playlistView(playlists.prefix(8))
+                Shelf(title: "歌单", seeAll: { model.tab = .playlists }) { pane }
             }
         case .songs:
             TrackListView(tracks: model.songs)
                 .padding(.horizontal, Theme.Layout.contentInset - 10)
         case .artists:
-            CardGrid(minWidth: 140) {
-                artistCards(model.artists)
-            }
-            .padding(.horizontal, Theme.Layout.contentInset)
+            let artistPane = artistView(artists[...])
+            CardGrid(minWidth: 140) { artistPane }
+                .padding(.horizontal, Theme.Layout.contentInset)
         case .albums:
-            CardGrid {
-                albumCards(model.albums)
-            }
-            .padding(.horizontal, Theme.Layout.contentInset)
+            let albumPane = albumView(albums[...])
+            CardGrid { albumPane }
+                .padding(.horizontal, Theme.Layout.contentInset)
         case .playlists:
-            CardGrid {
-                playlistCards(model.playlists)
+            let playlistPane = playlistView(playlists[...])
+            CardGrid { playlistPane }
+                .padding(.horizontal, Theme.Layout.contentInset)
+        }
+    }
+
+    private func qqArtistCards(_ items: some Collection<QQMusicAuth.ArtistSummary>) -> some View {
+        ForEach(Array(items)) { artist in
+            NavigationLink {
+                QQArtistDetailView(artist: artist)
+            } label: {
+                VStack(spacing: 10) {
+                    CachedAsyncImage(url: URL(string: artist.coverURL))
+                        .frame(width: 128, height: 128)
+                        .clipShape(Circle())
+                    Text(artist.name)
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                }
+                .frame(width: 140)
             }
-            .padding(.horizontal, Theme.Layout.contentInset)
+            .buttonStyle(.plain)
+        }
+    }
+
+    private func qqAlbumCards(_ items: some Collection<QQMusicAuth.AlbumSummary>) -> some View {
+        ForEach(Array(items)) { album in
+            NavigationLink {
+                QQAlbumDetailView(album: album)
+            } label: {
+                CoverCardBody(
+                    coverURL: URL(string: album.coverURL),
+                    title: album.name,
+                    subtitle: album.artistName
+                )
+            }
+            .buttonStyle(.plain)
+        }
+    }
+
+    private func qqPlaylistCards(_ items: some Collection<QQMusicAuth.PlaylistSummary>) -> some View {
+        ForEach(Array(items)) { item in
+            NavigationLink {
+                QQPlaylistDetailView(playlist: item)
+            } label: {
+                CoverCardBody(
+                    coverURL: URL(string: item.coverURL),
+                    title: item.name
+                )
+            }
+            .buttonStyle(.plain)
         }
     }
 

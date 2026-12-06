@@ -66,6 +66,38 @@ final class ExtraPlatformRouter {
         return item
     }
 
+    func hasSong(_ id: Int) -> Bool {
+        ensureLoaded()
+        return catalog.songs[id] != nil
+    }
+
+    func hasPlaylist(_ id: Int) -> Bool {
+        ensureLoaded()
+        return catalog.playlists[id] != nil || catalog.kugouCharts[id] != nil || catalog.bodianCharts[id] != nil || catalog.qishuiCharts[id] != nil
+    }
+
+    func hasAlbum(_ id: Int) -> Bool {
+        ensureLoaded()
+        return catalog.albums[id] != nil
+    }
+
+    func hasArtist(_ id: Int) -> Bool {
+        ensureLoaded()
+        return catalog.artists[id] != nil
+    }
+
+    private func provider(for source: ProviderSongSource) -> MusicPlatform? {
+        source.isExtraPlatform ? MusicPlatform(rawValue: source.rawValue) : activePlatform
+    }
+
+    private func playlistProvider(for id: Int, item: ProviderPlaylist?) -> MusicPlatform? {
+        if catalog.kugouCharts[id] != nil { return .kugou }
+        if catalog.qishuiCharts[id] != nil { return .qishui }
+        if catalog.bodianCharts[id] != nil { return .bodian }
+        if let src = item?.source, src.isExtraPlatform { return MusicPlatform(rawValue: src.rawValue) }
+        return activePlatform
+    }
+
     func register(_ song: ProviderSong) -> Track {
         ensureLoaded()
         let provider: MusicPlatform = MusicPlatform(rawValue: song.source.rawValue) ?? (activePlatform ?? .kugou)
@@ -486,9 +518,9 @@ final class ExtraPlatformRouter {
 
     func playlistDetail(id: Int) async throws -> MusicAPI.PlaylistDetailResponse {
         ensureLoaded()
-        guard let provider = activePlatform else { throw MusicProviderError.unsupported }
-        let ticket = MusicProviderContext.shared.ticket
         let item = catalog.playlists[id]
+        guard let provider = playlistProvider(for: id, item: item) else { throw MusicProviderError.unsupported }
+        let ticket = MusicProviderContext.shared.ticket
         let songs: [ProviderSong]
 
         switch provider {
@@ -574,7 +606,7 @@ final class ExtraPlatformRouter {
 
     func album(id: Int) async throws -> AlbumDetailResponse {
         ensureLoaded()
-        guard let provider = activePlatform, let item = catalog.albums[id] else { throw MusicProviderError.missingTrack }
+        guard let item = catalog.albums[id], let provider = provider(for: item.source) else { throw MusicProviderError.missingTrack }
         let ticket = MusicProviderContext.shared.ticket
         let songs: [ProviderSong]
         switch provider {
@@ -607,7 +639,7 @@ final class ExtraPlatformRouter {
 
     func artist(id: Int) async throws -> MusicAPI.ArtistResponse {
         ensureLoaded()
-        guard let provider = activePlatform, let item = catalog.artists[id] else { throw MusicProviderError.missingTrack }
+        guard let item = catalog.artists[id], let provider = provider(for: item.source) else { throw MusicProviderError.missingTrack }
         let ticket = MusicProviderContext.shared.ticket
         let songs: [ProviderSong]
         switch provider {
@@ -639,7 +671,7 @@ final class ExtraPlatformRouter {
 
     func artistAlbums(id: Int, limit: Int = 30, offset: Int = 0) async throws -> MusicAPI.ArtistAlbumsResponse {
         ensureLoaded()
-        guard let provider = activePlatform, let item = catalog.artists[id] else {
+        guard let item = catalog.artists[id], let provider = provider(for: item.source) else {
             return try PlatformMusicAPI.decode(MusicAPI.ArtistAlbumsResponse.self, ["hotAlbums": [], "more": false])
         }
         let ticket = MusicProviderContext.shared.ticket
@@ -664,8 +696,8 @@ final class ExtraPlatformRouter {
 
     // MARK: - Search
 
-    func search(_ keyword: String, type: MusicAPI.SearchType, limit: Int, offset: Int) async throws -> MusicAPI.SearchResult {
-        guard let provider = activePlatform else { throw MusicProviderError.unsupported }
+    func search(_ keyword: String, type: MusicAPI.SearchType, limit: Int, offset: Int, platform: MusicPlatform? = nil) async throws -> MusicAPI.SearchResult {
+        guard let provider = platform ?? activePlatform, provider.isExtraPlatform else { throw MusicProviderError.unsupported }
         let ticket = MusicProviderContext.shared.ticket
         let page = max(1, offset / max(1, limit) + 1)
         var payload: [String: Any] = [:]
@@ -724,7 +756,6 @@ final class ExtraPlatformRouter {
     // MARK: - Playback & Lyrics & Comments
 
     func songURLs(ids: [Int], level: String) async throws -> [SongURLData] {
-        guard let provider = activePlatform else { throw MusicProviderError.unsupported }
         let ticket = MusicProviderContext.shared.ticket
         let requestedQuality = AudioQuality(rawValue: level)
         let providerQuality: ProviderAudioQuality = {
@@ -741,6 +772,7 @@ final class ExtraPlatformRouter {
         var result: [SongURLData] = []
         for id in ids {
             let item = try song(id)
+            guard let provider = provider(for: item.source) else { throw MusicProviderError.unsupported }
             switch provider {
             case .qishui:
                 guard let trackID = item.qishui?.trackID else { throw MusicProviderError.missingTrack }
@@ -809,9 +841,9 @@ final class ExtraPlatformRouter {
     }
 
     func lyric(id: Int) async throws -> LyricResponse {
-        guard let provider = activePlatform else { throw MusicProviderError.unsupported }
         let ticket = MusicProviderContext.shared.ticket
         let item = try song(id)
+        guard let provider = provider(for: item.source) else { throw MusicProviderError.unsupported }
         switch provider {
         case .qishui:
             guard let trackID = item.qishui?.trackID else { throw MusicProviderError.missingTrack }
@@ -834,9 +866,9 @@ final class ExtraPlatformRouter {
 
     func songComments(songID: Int, limit: Int, offset: Int) async throws -> SongCommentsPage {
         ensureLoaded()
-        guard let provider = activePlatform else { throw MusicProviderError.unsupported }
         let ticket = MusicProviderContext.shared.ticket
         let item = try song(songID)
+        guard let provider = provider(for: item.source) else { throw MusicProviderError.unsupported }
         let encodeSongComment: (SongComment) -> [String: Any] = { c in
             [
                 "commentId": c.id,
@@ -997,7 +1029,8 @@ final class ExtraPlatformRouter {
         if track.platformSong?.kugouCloud != nil {
             throw OfflineAudioError.unavailable
         }
-        guard let provider = activePlatform,
+        let provider = track.platformSong?.source ?? activePlatform?.source ?? .netease
+        guard provider.isExtraPlatform,
               let resolved = try await songURLs(ids: [track.id], level: level).first,
               let rawURL = resolved.url,
               let url = URL(string: rawURL) else {

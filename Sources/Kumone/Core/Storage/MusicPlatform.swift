@@ -1,4 +1,3 @@
-import Combine
 import CryptoKit
 import Foundation
 import Security
@@ -49,6 +48,9 @@ enum MusicPlatform: String, Codable, CaseIterable, Identifiable, Sendable {
         case .netease, .qq: return false
         }
     }
+
+    /// 与 `ProviderSongSource` 互转：两套枚举取值一致，用来兼容旧的 provider 接口。
+    var source: ProviderSongSource { ProviderSongSource(rawValue: rawValue) ?? .netease }
 }
 
 /// 统一多账号槽位策略：五大平台共享 5 个槽位，允许同一平台重复登录多个账号。

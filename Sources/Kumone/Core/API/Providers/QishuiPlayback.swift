@@ -260,7 +260,8 @@ extension QishuiMusicAPI {
     }
 
     #if os(iOS)
-    func firstPartyPlaybackForAlternateAccount(track: Track, query: String) async throws -> PlaybackResource? {
+    func firstPartyPlaybackForAlternateAccount(track: Track, query: String,
+                                               quality: AudioQuality? = nil) async throws -> PlaybackResource? {
         guard isLoggedIn else { return nil }
         let found = try await send(host: .pc, path: "/luna/pc/search/track",
                                    query: ["aid": "386088", "q": query, "count": "10", "cursor": ""],
@@ -276,8 +277,12 @@ extension QishuiMusicAPI {
                                   cookie: Self.accountCookie(credentials), timeout: 8, protectsAccount: true).0
         let seo = body["seo_track"] as? [String: Any]
         guard let player = (body["track_player"] ?? seo?["track_player"]) as? [String: Any] else { return nil }
-        return try Self.playbackResources(track: Self.track(in: body), player: player)
-            .first { $0.playAuth.isEmpty }
+        let offered = try Self.playbackResources(track: Self.track(in: body), player: player)
+        // 优先挑用户所选档位；没有就退回第一个可直接播放的。
+        if let quality, let exact = offered.first(where: { $0.playAuth.isEmpty && $0.level == quality }) {
+            return exact
+        }
+        return offered.first { $0.playAuth.isEmpty }
     }
     #endif
 

@@ -210,6 +210,21 @@ final class QQMusicAuth {
         return c == null ? "" : buildCookieHeader(c);
     }
 
+    /** 优先当前激活的 QQ 账号，未激活时复用任意已保存的 QQ 账号 Cookie（供跨平台搜索/详情/播放使用）。 */
+    synchronized String effectiveCookieHeader() {
+        String active = cookieHeader();
+        if (!active.isEmpty()) return active;
+        for (int i = 0; i < savedAccounts.length(); i++) {
+            JSONObject row = savedAccounts.optJSONObject(i);
+            JSONObject auth = row != null ? row.optJSONObject("cookies") : null;
+            if (auth != null && hasCredential(auth)) {
+                String built = buildCookieHeader(auth);
+                if (!built.isEmpty()) return built;
+            }
+        }
+        return "uin=0; qqmusic_fromtag=66";
+    }
+
     JSONObject loginWithCookieHeader(String rawHeader, int otherPlatformCount) throws Exception {
         return completeLogin(parseCookieString(rawHeader), false, otherPlatformCount);
     }
@@ -433,6 +448,11 @@ final class QQMusicAuth {
 
     private static String defaultNickname(String uin) {
         return uin == null || uin.isEmpty() ? "QQ音乐用户" : ("QQ音乐用户 " + uin);
+    }
+
+    /** 跨平台借源时要带该账号的 Cookie，否则 QQ 的 vkey 直链会 403。 */
+    static String cookieHeaderFor(PlaybackSources.Account account) {
+        return account == null ? "" : buildCookieHeader(account.credentials());
     }
 
     private static String buildCookieHeader(JSONObject obj) {
@@ -931,32 +951,35 @@ final class QQMusicAuth {
         }
     }
 
-    ResolvedAudio resolveSavedAudio(String songmid, String mediaMid, PlaybackSources.Account account) throws Exception {
-        if (songmid.isBlank()) throw new IOException("缺少 QQ 音乐歌曲标识");
-        String media=mediaMid.isBlank()?songmid:mediaMid;
-        String header=buildCookieHeader(account.credentials());
-        if (header.isBlank()) throw new IOException("QQ 音乐账号未登录");
-        String guid=guid();
-        for(String[] tier:new String[][]{{"M500","mp3"},{"C400","m4a"}}) {
-            String url=requestVkeyURL(songmid,tier[0]+media+"."+tier[1],account.id(),guid,header);
-            if(url!=null&&!url.isEmpty()&&!java.net.URI.create(url).getPath().toLowerCase(Locale.ROOT).contains("trial"))
-                return new ResolvedAudio(url,tier[1],"standard");
+    ResolvedAudio resolveAudio(String songmid, String mediaMid, String preferredQuality) throws Exception {
+        final String uin;
+        final String cookie;
+        synchronized (this) {
+            uin = isLoggedIn() && !activeUin.isEmpty() ? activeUin : "0";
+            cookie = effectiveCookieHeader();
         }
-        throw new IOException("QQ 音乐没有返回可播放音源");
+        return resolveAudioAs(songmid, mediaMid, preferredQuality, uin, cookie);
     }
 
-    ResolvedAudio resolveAudio(String songmid, String mediaMid, String preferredQuality) throws Exception {
+    /**
+     * 以指定账号身份取地址。跨平台回退时活跃平台可能不是 QQ，不能依赖全局登录态，
+     * 否则会以「未登录」身份请求 vkey，任何档位都拿不到。
+     */
+    ResolvedAudio resolveAudio(String songmid, String mediaMid, String preferredQuality,
+                               PlaybackSources.Account account) throws Exception {
+        String header = account == null ? "" : buildCookieHeader(account.credentials());
+        String uin = account == null ? "" : account.credentials().optString("uin", account.id());
+        if (header.isBlank() || uin.isBlank()) return resolveAudio(songmid, mediaMid, preferredQuality);
+        return resolveAudioAs(songmid, mediaMid, preferredQuality, uin, header);
+    }
+
+    private ResolvedAudio resolveAudioAs(String songmid, String mediaMid, String preferredQuality,
+                                         String currentUin, String cookieHeader) throws Exception {
         if (songmid == null || songmid.trim().isEmpty()) {
             throw new IOException("缺少 QQ 音乐歌曲标识");
         }
         String smid = songmid.trim();
         String mmid = (mediaMid == null || mediaMid.trim().isEmpty()) ? smid : mediaMid.trim();
-        String currentUin;
-        String cookieHeader;
-        synchronized (this) {
-            currentUin = isLoggedIn() && !activeUin.isEmpty() ? activeUin : "0";
-            cookieHeader = isLoggedIn() ? cookieHeader() : "uin=0; qqmusic_fromtag=66";
-        }
         String guid = guid();
 
         String[][] tiers;
@@ -1035,10 +1058,6 @@ final class QQMusicAuth {
             return new ResolvedAudio(fallback, type, "standard");
         }
         throw new IOException("QQ 音乐暂无可用音源（可能需要 VIP 或无版权）");
-    }
-
-    String resolveAudioURL(String songmid, String mediaMid, String preferredQuality) throws Exception {
-        return resolveAudio(songmid, mediaMid, preferredQuality).url;
     }
 
     private static boolean isReachableAudioUrl(String url) {
@@ -1143,7 +1162,7 @@ final class QQMusicAuth {
         if (songmid == null || songmid.trim().isEmpty()) {
             throw new IOException("缺少 QQ 音乐歌曲标识");
         }
-        String cookieHeader = isLoggedIn() ? cookieHeader() : "uin=0; qqmusic_fromtag=66";
+        String cookieHeader = effectiveCookieHeader();
         String url = "https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg?songmid="
             + java.net.URLEncoder.encode(songmid.trim(), "UTF-8")
             + "&format=json&nobase64=1&g_tk=5381";
@@ -1184,7 +1203,7 @@ final class QQMusicAuth {
             con.setRequestProperty("Content-Type", "application/json");
             con.setRequestProperty("Referer", "https://y.qq.com/");
             con.setRequestProperty("User-Agent", API_UA);
-            String cookieHeader = savedCookie != null ? savedCookie : isLoggedIn() ? cookieHeader() : "uin=0; qqmusic_fromtag=66";
+            String cookieHeader = savedCookie != null ? savedCookie : effectiveCookieHeader();
             con.setRequestProperty("Cookie", cookieHeader);
             try (OutputStream out = con.getOutputStream()) {
                 out.write(payload.toString().getBytes(StandardCharsets.UTF_8));
@@ -1261,7 +1280,7 @@ final class QQMusicAuth {
     }
 
     private JSONArray fetchDissByTag(int categoryId, int sortId, int sin, int ein) throws JSONException {
-        String cookieHeader = isLoggedIn() ? cookieHeader() : "uin=0; qqmusic_fromtag=66";
+        String cookieHeader = effectiveCookieHeader();
         String url = "https://c.y.qq.com/splcloud/fcgi-bin/fcg_get_diss_by_tag.fcg?picmid=1&rnd="
             + Math.random() + "&g_tk=5381&loginUin=0&hostUin=0&format=json&inCharset=utf8&outCharset=utf-8&notice=0&platform=yqq.json&needNewCode=0"
             + "&categoryId=" + categoryId + "&sortId=" + sortId + "&sin=" + sin + "&ein=" + ein;
@@ -1287,7 +1306,7 @@ final class QQMusicAuth {
     }
 
     private JSONArray fetchTopLists() throws JSONException {
-        String cookieHeader = isLoggedIn() ? cookieHeader() : "uin=0; qqmusic_fromtag=66";
+        String cookieHeader = effectiveCookieHeader();
         JSONObject res = httpGetJson("https://c.y.qq.com/v8/fcg-bin/fcg_myqq_toplist.fcg?format=json", cookieHeader, "https://y.qq.com/");
         JSONObject data = res != null ? res.optJSONObject("data") : null;
         JSONArray list = data != null ? data.optJSONArray("topList") : null;
@@ -1397,7 +1416,7 @@ final class QQMusicAuth {
     }
 
     JSONObject fetchToplistDetail(int topId) throws Exception {
-        String cookieHeader = isLoggedIn() ? cookieHeader() : "uin=0; qqmusic_fromtag=66";
+        String cookieHeader = effectiveCookieHeader();
         String url = "https://c.y.qq.com/v8/fcg-bin/fcg_v8_toplist_cp.fcg?format=json&page=detail&type=top&topid="
             + topId + "&song_begin=0&song_num=100";
         JSONObject res = httpGetJson(url, cookieHeader, "https://y.qq.com/");
@@ -1501,8 +1520,12 @@ final class QQMusicAuth {
                     .put("grp", 1)
                     .put("remoteplace", "txt.newclient.top")));
         JSONObject res = postMusicu(payload,account==null?null:buildCookieHeader(account.credentials()));
-        JSONObject body = res != null && res.optJSONObject("req") != null && res.optJSONObject("req").optJSONObject("data") != null
-            ? res.optJSONObject("req").optJSONObject("data").optJSONObject("body") : null;
+        JSONObject reqObj = res != null ? res.optJSONObject("req") : null;
+        if (reqObj != null && reqObj.optInt("code", 0) == 2001) {
+            throw new IOException("QQ 音乐搜索需先登录 QQ 音乐账号");
+        }
+        JSONObject body = reqObj != null && reqObj.optJSONObject("data") != null
+            ? reqObj.optJSONObject("data").optJSONObject("body") : null;
         JSONObject result = new JSONObject();
 
         if (antunesType == 1) {
@@ -1575,7 +1598,7 @@ final class QQMusicAuth {
     }
 
     JSONObject fetchAlbumDetail(String albumMid) throws Exception {
-        String cookieHeader = isLoggedIn() ? cookieHeader() : "uin=0; qqmusic_fromtag=66";
+        String cookieHeader = effectiveCookieHeader();
         String url = "https://c.y.qq.com/v8/fcg-bin/fcg_v8_album_info_cp.fcg?albummid="
             + java.net.URLEncoder.encode(albumMid, "UTF-8") + "&format=json";
         JSONObject res = httpGetJson(url, cookieHeader, "https://y.qq.com/");
@@ -1685,7 +1708,7 @@ final class QQMusicAuth {
     }
 
     JSONObject fetchComments(long songId, int pageNum) throws Exception {
-        String cookieHeader = isLoggedIn() ? cookieHeader() : "uin=0; qqmusic_fromtag=66";
+        String cookieHeader = effectiveCookieHeader();
         int page = Math.max(0, pageNum);
         int pageSize = 30;
         String url = "https://c.y.qq.com/base/fcgi-bin/fcg_global_comment_h5.fcg?format=json&cid=205360772&reqtype=2&biztype=1&topid="

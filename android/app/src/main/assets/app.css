@@ -111,21 +111,13 @@
 :root[data-tab-labels=off] .tab{gap:0}
 /* 全局隐藏 VIP 标识 */
 .vip,.playlist-vip{display:none!important}
-/* 行尾四件套固定宽度，逐行对齐 */
-.playlist-track{gap:6px}
-.playlist-downloaded{width:18px;flex:0 0 18px}
-.playlist-heart,.playlist-heart-space{width:26px;flex:0 0 26px;height:44px}
-.playlist-duration{width:40px;flex:0 0 40px;height:44px;display:flex;align-items:center;justify-content:flex-end;font-size:12px;color:color-mix(in srgb,var(--secondary) 65%,transparent);font-variant-numeric:tabular-nums}
-.playlist-more{width:26px;flex:0 0 26px;height:44px}
-.playlist-track.is-downloaded .playlist-duration{color:var(--secondary)}
-.playlist-duration{margin-left:6px}
-.playlist-more{margin-left:2px}
-/* 行尾：心 / 时长 / 点 三件套等间距 8px，心再右移一档 */
+/* 行尾：心 / 时长 / 点 三件套等间距 8px，逐行对齐 */
 .playlist-track{gap:8px}
-.playlist-heart,.playlist-heart-space{width:24px;flex:0 0 24px;margin-left:0}
-.playlist-duration{width:36px;flex:0 0 36px;margin-left:0}
-.playlist-more{width:24px;flex:0 0 24px;margin-left:0}
-.list-row.accent-row span{color:var(--accent)}
+.playlist-downloaded{width:18px;flex:0 0 18px}
+.playlist-heart,.playlist-heart-space{width:24px;flex:0 0 24px;height:44px;margin-left:0}
+.playlist-duration{width:36px;flex:0 0 36px;height:44px;margin-left:0;display:flex;align-items:center;justify-content:flex-end;font-size:12px;color:color-mix(in srgb,var(--secondary) 65%,transparent);font-variant-numeric:tabular-nums}
+.playlist-more{width:24px;flex:0 0 24px;height:44px;margin-left:0}
+.playlist-track.is-downloaded .playlist-duration{color:var(--secondary)}
 .list-row.liked-row>svg:first-child{color:#ff4d6d!important}
 :root[data-platform=qq] .library-music-group .list-row:not(.liked-row)>svg:first-child,:root[data-platform=qq] .qq-music-group .list-row:not(.liked-row)>svg:first-child{color:var(--ink)!important}
 .playlist-heart{color:#ff4d6d}
@@ -1212,3 +1204,9 @@ body.chrome-hidden #chrome{display:none}
 [data-glass=clear] #page .group:has(>.profile-row){background:rgba(250,250,252,.46);backdrop-filter:blur(9px);-webkit-backdrop-filter:blur(9px);box-shadow:inset 0 0 0 .5px rgba(0,0,0,.06),0 6px 18px rgba(0,0,0,.06)}
 :root[data-theme=dark][data-glass=clear] #page .group:has(>.profile-row){background:rgba(20,22,26,.5);box-shadow:inset 0 0 0 .5px rgba(255,255,255,.10)}
 [data-glass=off] #page .group:has(>.profile-row){background:var(--group);backdrop-filter:none;-webkit-backdrop-filter:none;box-shadow:none}
+
+#search-engines .search-engine-chips{padding:0 20px 10px;gap:6px}
+#search-engines .search-engine-chips .chip{flex:1;display:flex;align-items:center;justify-content:center;padding:6px 6px;min-height:30px;font-size:12.5px}
+#search-filters .search-type-chips{padding:4px 20px 16px}
+.group-label{display:flex;align-items:center}
+.group-label .row-value{margin-left:auto}

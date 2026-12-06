@@ -198,6 +198,7 @@ final class QishuiAudio {
         if (parent != null && !parent.exists()) parent.mkdirs();
         File tmp = new File(parent, destination.getName() + ".tmp." + System.nanoTime());
         SecretKeySpec secretKey = new SecretKeySpec(key, "AES");
+        Cipher cipher = Cipher.getInstance("AES/CTR/NoPadding");
         try (FileOutputStream out = new FileOutputStream(tmp)) {
             writeClear(out, bytes, 0, media.payloadStart, entry.start + 4, original);
             int position = media.payloadStart;
@@ -211,7 +212,6 @@ final class QishuiAudio {
                 info += ivLength;
                 int sampleEnd = position + size;
 
-                Cipher cipher = Cipher.getInstance("AES/CTR/NoPadding");
                 cipher.init(Cipher.DECRYPT_MODE, secretKey, new IvParameterSpec(iv));
                 if ((flags & 2L) == 0) {
                     byte[] plain = cipher.doFinal(bytes, position, size);

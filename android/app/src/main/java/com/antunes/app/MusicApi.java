@@ -14,11 +14,10 @@ import java.io.*;
 import java.net.*;
 import java.nio.charset.StandardCharsets;
 import java.security.*;
-import java.util.Arrays;
-import java.util.Collections;
 import java.util.*;
 
 final class MusicApi {
+    private static final SecureRandom RANDOM = new SecureRandom();
     private static MusicApi shared;
     static synchronized MusicApi shared(Context context) throws Exception { if(shared==null)shared=new MusicApi(context.getApplicationContext());return shared; }
     private final SharedPreferences prefs;
@@ -358,7 +357,7 @@ final class MusicApi {
             // eapi 优先：token 与 App 通道的登录态同源；拿不到再走 weapi。
             // eapi 与 weapi 都可能下发 token；只认纯 ASCII、非空的，哪条能给就用哪条。
             JSONObject slot = null;
-            String slotToken = null, slotKey = null;
+            String slotToken = null;
             Object slotId = null;
             String[][] attempts = {{"eapi", "1"}, {"weapi", "0"}};
             for (String[] attempt : attempts) {
@@ -478,7 +477,7 @@ final class MusicApi {
         boolean web = plain || webEncrypted;
         String host = web ? "music.163.com" : "interface.music.163.com";
         boolean media = path.startsWith("/song/enhance/");
-        JSONObject header = new JSONObject().put("osver", "Microsoft-Windows-10-Professional-build-19045-64bit").put("deviceId", prefs.getString("device", "")).put("os", "pc").put("appver", media ? "2.9.7" : "3.1.17.204416").put("versioncode", media ? "100" : "140").put("mobilename", "").put("buildver", "" + System.currentTimeMillis()/1000).put("resolution", "1920x1080").put("channel", "netease").put("requestId", System.currentTimeMillis()+"_"+new SecureRandom().nextInt(10000)).put("__csrf", jar.optString("__csrf"));
+        JSONObject header = new JSONObject().put("osver", "Microsoft-Windows-10-Professional-build-19045-64bit").put("deviceId", prefs.getString("device", "")).put("os", "pc").put("appver", media ? "2.9.7" : "3.1.17.204416").put("versioncode", media ? "100" : "140").put("mobilename", "").put("buildver", "" + System.currentTimeMillis()/1000).put("resolution", "1920x1080").put("channel", "netease").put("requestId", System.currentTimeMillis()+"_"+RANDOM.nextInt(10000)).put("__csrf", jar.optString("__csrf"));
         for (Iterator<String> keys = jar.keys(); keys.hasNext();) { String k = keys.next(); header.put(k, jar.get(k)); }
         String body;
         if (webEncrypted) {
@@ -561,18 +560,22 @@ final class MusicApi {
     }
 
     /** 上一次 audioURL 实际拿到的档位（阶梯降档后会变），供播放服务展示。 */
-    volatile String lastResolvedLevel = "";
+    private final ThreadLocal<String> lastResolvedLevel = ThreadLocal.withInitial(() -> "");
+    String lastResolvedLevel() { return lastResolvedLevel.get(); }
     private final ThreadLocal<Boolean> lastResolvedPreview = ThreadLocal.withInitial(() -> false);
     boolean lastResolvedWasPreview() { return lastResolvedPreview.get(); }
 
     /** 上一次 audioURL 实际拿到的文件类型（mp3 / flac），用来决定要不要走本地整曲播放。 */
-    volatile String lastResolvedType = "";
+    private final ThreadLocal<String> lastResolvedType = ThreadLocal.withInitial(() -> "");
+    String lastResolvedType() { return lastResolvedType.get(); }
 
     String audioURL(long id, String requestedQuality) throws Exception {
         return audioURL(id, requestedQuality, sessionEpoch());
     }
 
     String audioURL(long id, String requestedQuality, long submittedSession) throws Exception {
+        lastResolvedLevel.set("");
+        lastResolvedType.set("");
         lastResolvedPreview.set(false);
         // 该档拿不到地址时逐档下降；只对「没有 url」降档，拿到地址就用。
         for (String quality : qualityFallbacks(requestedQuality)) {
@@ -584,8 +587,8 @@ final class MusicApi {
             String url = found.optString("url", "");
             if (!url.isEmpty() && !url.equals("null")) {
                 // 结合请求档位、服务端 level 与码率推断真实档位，且不超过用户所选档位上限。
-                lastResolvedLevel = servedLevel(found.optInt("br",0), found.optString("type",""), found.optString("level",""), requestedQuality);
-                lastResolvedType = found.optString("type","");
+                lastResolvedLevel.set(servedLevel(found.optInt("br",0), found.optString("type",""), found.optString("level",""), requestedQuality));
+                lastResolvedType.set(found.optString("type",""));
                 lastResolvedPreview.set(!found.isNull("freeTrialInfo"));
                 return checkedMediaURL(url);
             }
@@ -595,7 +598,7 @@ final class MusicApi {
             JSONObject found = legacy.getJSONArray("data").getJSONObject(0);
             String url = found.optString("url", "");
             if (!url.isEmpty() && !url.equals("null")) {
-                lastResolvedLevel = "exhigh";
+                lastResolvedLevel.set("exhigh");
                 lastResolvedPreview.set(!found.isNull("freeTrialInfo"));
                 return checkedMediaURL(url);
             }

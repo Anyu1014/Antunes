@@ -4,57 +4,7 @@ import Combine
 #endif
 
 #if os(iOS)
-import UniformTypeIdentifiers
-
-private struct PlaybackSourcesPage: View {
-    @ObservedObject private var store = PlaybackSources.shared
-    @State private var importing = false
-    @State private var importFailed = false
-
-    var body: some View {
-        Form {
-            Section {
-                Button("导入 JSON 音源") { importing = true }
-                if store.entries.isEmpty { Text("还没有导入音源").foregroundStyle(.secondary) }
-                ForEach(store.entries) { entry in
-                    Toggle(entry.manifest.name, isOn: Binding(get: { entry.enabled }, set: { _ in store.toggle(entry.id) }))
-                        .swipeActions { Button("删除", role: .destructive) { store.remove(entry.id) } }
-                }
-            } footer: {
-                Text("导入你有权播放的 HTTPS 音频直链。格式：name 为音源名，tracks 为包含 title、artist、url 的数组。多位歌手用“ / ”分隔。")
-            }
-            Section {
-                Text("自动顺序：当前平台官方 → 其他已登录平台（会员优先）→ 已导入音源。单独选择某一类时只使用该类，不切换登录账号。")
-                    .foregroundStyle(.secondary)
-            }
-        }
-        .navigationTitle("管理/导入音源")
-        .fileImporter(isPresented: $importing, allowedContentTypes: [.json]) { result in
-            do {
-                let url = try result.get()
-                let accessing = url.startAccessingSecurityScopedResource()
-                defer { if accessing { url.stopAccessingSecurityScopedResource() } }
-                let handle = try FileHandle(forReadingFrom: url)
-                defer { try? handle.close() }
-                try store.add(handle.read(upToCount: 128 * 1024 + 1) ?? Data())
-            } catch { importFailed = true }
-        }
-        .alert("音源导入失败", isPresented: $importFailed) {
-            Button("好", role: .cancel) {}
-        } message: {
-            Text("请检查 JSON 格式、HTTPS 地址和文件大小。")
-        }
-    }
-}
-
-/// The iOS Settings sheet: its navigation stack, title and 完成 button around
-/// `SettingsView`. Present it from the app's root (`presentSettingsSheet`).
-///
-/// Presented from inside the Library tab, the sheet was re-hosted whenever
-/// the tab view updated, so changing a setting from a pushed page (picking a
-/// sound effect, say) reset the stack and popped the page back to the root.
-/// It also keeps the stack apart from `SettingsView`, which re-renders on
-/// every settings change.
+@MainActor
 struct SettingsSheet: View {
     var titleDisplayMode: NavigationBarItem.TitleDisplayMode = .automatic
     @Environment(\.dismiss) private var dismiss
@@ -80,8 +30,6 @@ struct SettingsSheet: View {
                         }
                     case .soundEffects:
                         SoundEffectsPage()
-                    case .playbackSources:
-                        PlaybackSourcesPage()
                     case .about:
                         AboutView()
                     }
@@ -95,7 +43,19 @@ struct SettingsSheet: View {
 
 struct SettingsView: View {
     #if os(iOS)
-    @AppStorage(PlaybackSources.modeKey) private var playbackSourceMode = "automatic"
+    @ObservedObject private var playbackSources = PlaybackSources.shared
+    private var playbackSourceMode: Binding<String> {
+        Binding(
+            get: { playbackSources.mode.rawValue },
+            set: { newValue in
+                let next = PlaybackSources.Mode(rawValue: newValue) ?? .automatic
+                guard playbackSources.mode != next else { return }
+                playbackSources.setMode(next)
+                PlayerService.shared.reloadCurrentTrackForSourceChange()
+            }
+        )
+    }
+
     private var coverPreference = CollectionCoverPreference()
     #endif
     @AppStorage("tabBarShowsLabels") private var showsTabBarLabels = false
@@ -140,7 +100,6 @@ struct SettingsView: View {
         case about
         #if os(iOS)
         case soundEffects
-        case playbackSources
         #endif
         #if os(macOS)
         case shortcuts
@@ -395,16 +354,21 @@ struct SettingsView: View {
         Form {
             Section {
                 #if os(iOS)
-                Picker("播放来源", selection: $playbackSourceMode) {
+                Picker("播放来源", selection: playbackSourceMode) {
                     ForEach(PlaybackSources.Mode.allCases, id: \.rawValue) { mode in
                         Text(mode.title).tag(mode.rawValue)
                     }
                 }
-                NavigationLink("管理/导入音源", value: SettingsPage.playbackSources)
                 #endif
                 Picker("音质", selection: Binding(
                     get: { settings.audioQuality.normalized },
-                    set: { settings.audioQuality = $0 }
+                    set: { newValue in
+                        guard settings.audioQuality.normalized != newValue else { return }
+                        settings.audioQuality = newValue
+                        #if os(iOS)
+                        PlayerService.shared.reloadCurrentTrackForQualityChange()
+                        #endif
+                    }
                 )) {
                     ForEach(AudioQuality.selectable) { quality in
                         Text(quality.displayName).tag(quality)

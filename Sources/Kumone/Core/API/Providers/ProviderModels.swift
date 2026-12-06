@@ -44,6 +44,31 @@ enum ProviderSongSource: String, Codable, Sendable {
         let raw = try decoder.singleValueContainer().decode(String.self)
         self = ProviderSongSource(rawValue: raw) ?? .netease
     }
+
+    /// 与 `MusicPlatform` 互转：取值一致。
+    var platform: MusicPlatform { MusicPlatform(rawValue: rawValue) ?? .netease }
+
+    /// 音源缓存/文件名前缀（ne / qq / kg / qs / bd）。
+    var scopePrefix: String { platform.scopePrefix }
+
+    /// 是否属于「第三方平台」（酷狗 / 汽水 / 波点）。网易云与 QQ 走各自的原生实现。
+    var isExtraPlatform: Bool {
+        switch self {
+        case .kugou, .qishui, .bodian: return true
+        case .netease, .qq: return false
+        }
+    }
+
+    /// 播放页音质胶囊里用的短标签：只有「借了别的平台」时才显示。
+    var displayTag: String {
+        switch self {
+        case .netease: return "网易云"
+        case .qq: return "QQ音乐"
+        case .kugou: return "酷狗"
+        case .qishui: return "汽水"
+        case .bodian: return "波点"
+        }
+    }
 }
 
 struct KugouCloudReference: Hashable, Codable, Sendable {
@@ -286,15 +311,6 @@ struct ProviderPlaylist: Identifiable, Hashable, Codable, Sendable {
 
 }
 
-/// QQ 峰尖榜总览项
-struct QQTopInfo: Identifiable, Hashable {
-    let id: Int
-    let name: String
-    let subTitle: String
-    let topSongNames: [String]
-    let coverURL: URL?
-}
-
 /// 酷狗官方排行榜总览项
 struct KugouTopInfo: Identifiable, Hashable {
     let id: Int
@@ -337,18 +353,4 @@ struct ProviderSongComment: Identifiable, Hashable {
         likedCount = json["likedCount"] as? Int ?? 0
         self.isHot = isHot
     }
-}
-
-struct QQMusicCatalogOption: Identifiable, Hashable {
-    let id: Int
-    let name: String
-}
-
-struct QQMusicRecommendationMode: Identifiable, Hashable {
-    let id: String
-    let name: String
-    let poolID: String?
-
-    /// QQ's own "guess you like" radio, played when no scene pool is chosen.
-    static let guessYouLike = Self(id: "guess-you-like", name: String(localized: "猜你喜欢"), poolID: nil)
 }

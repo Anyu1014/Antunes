@@ -518,7 +518,7 @@ enum MusicAPI {
     /// page its hot comments too.
     static func songComments(songID: Int, limit: Int = 20, offset: Int = 0,
                              using client: MusicClient = .shared) async throws -> SongCommentsPage {
-        if await ExtraPlatformRouter.shared.activePlatform != nil {
+        if await ExtraPlatformRouter.shared.hasSong(songID) {
             return try await ExtraPlatformRouter.shared.songComments(songID: songID, limit: limit, offset: offset)
         }
         guard songID > 0 else {
@@ -547,7 +547,7 @@ enum MusicAPI {
     }
 
     static func playlistDetail(id: Int) async throws -> PlaylistDetailResponse {
-        if await ExtraPlatformRouter.shared.activePlatform != nil {
+        if await ExtraPlatformRouter.shared.hasPlaylist(id) {
             return try await ExtraPlatformRouter.shared.playlistDetail(id: id)
         }
         return try await eapi(PlaylistDetailResponse.self, "/v6/playlist/detail",
@@ -852,7 +852,7 @@ enum MusicAPI {
 
     static func songURL(ids: [Int], level: String, using client: MusicClient = .shared,
                         useActivePlatform: Bool = true) async throws -> [SongURLData] {
-        if useActivePlatform, await ExtraPlatformRouter.shared.activePlatform != nil {
+        if useActivePlatform, let first = ids.first, await ExtraPlatformRouter.shared.hasSong(first) {
             return try await ExtraPlatformRouter.shared.songURLs(ids: ids, level: level)
         }
         let idString = "[" + ids.map(String.init).joined(separator: ",") + "]"
@@ -889,7 +889,8 @@ enum MusicAPI {
         if isQQ {
             return try await QQMusicAuth.shared.downloadResource(track: track, level: level, accountScope: accountScope)
         }
-        if await ExtraPlatformRouter.shared.activePlatform != nil {
+        let routedToExtra = await ExtraPlatformRouter.shared.hasSong(track.id)
+        if track.platformSong != nil || routedToExtra {
             return try await ExtraPlatformRouter.shared.downloadResource(track: track, level: level, accountScope: accountScope)
         }
         let data = try await songDownloadURL(id: track.id, level: level, client: client)
@@ -935,7 +936,7 @@ enum MusicAPI {
     }
 
     static func lyric(id: Int) async throws -> LyricResponse {
-        if await ExtraPlatformRouter.shared.activePlatform != nil {
+        if await ExtraPlatformRouter.shared.hasSong(id) {
             return try await ExtraPlatformRouter.shared.lyric(id: id)
         }
         // `/song/lyric/v1` also returns verbatim (word-by-word) `yrc`. Fall back
@@ -988,7 +989,7 @@ enum MusicAPI {
     // MARK: - Albums
 
     static func album(id: Int) async throws -> AlbumDetailResponse {
-        if await ExtraPlatformRouter.shared.activePlatform != nil {
+        if await ExtraPlatformRouter.shared.hasAlbum(id) {
             return try await ExtraPlatformRouter.shared.album(id: id)
         }
         return try await eapi(AlbumDetailResponse.self, "/v1/album/\(id)")
@@ -1035,7 +1036,7 @@ enum MusicAPI {
     }
 
     static func artist(id: Int) async throws -> ArtistResponse {
-        if await ExtraPlatformRouter.shared.activePlatform != nil {
+        if await ExtraPlatformRouter.shared.hasArtist(id) {
             return try await ExtraPlatformRouter.shared.artist(id: id)
         }
         return try await eapi(ArtistResponse.self, "/v1/artist/\(id)")
@@ -1047,7 +1048,7 @@ enum MusicAPI {
     }
 
     static func artistAlbums(id: Int, limit: Int = 100, offset: Int = 0) async throws -> ArtistAlbumsResponse {
-        if await ExtraPlatformRouter.shared.activePlatform != nil {
+        if await ExtraPlatformRouter.shared.hasArtist(id) {
             return try await ExtraPlatformRouter.shared.artistAlbums(id: id, limit: limit, offset: offset)
         }
         return try await eapi(ArtistAlbumsResponse.self, "/artist/albums/\(id)",

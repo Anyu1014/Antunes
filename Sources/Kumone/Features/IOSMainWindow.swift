@@ -3,12 +3,12 @@ import SwiftUI
 
 #if os(iOS)
 public struct IOSMainWindow: View {
-    @StateObject private var player = PlayerService.shared
-    @StateObject private var account = AccountStore.shared
-    @StateObject private var qqAuth = QQMusicAuth.shared
-    @StateObject private var settings = SettingsManager.shared
+    @ObservedObject private var player = PlayerService.shared
+    @ObservedObject private var account = AccountStore.shared
+    @ObservedObject private var qqAuth = QQMusicAuth.shared
+    @ObservedObject private var settings = SettingsManager.shared
     @AppStorage("tabBarShowsLabels") private var showsTabBarLabels = false
-    @StateObject private var toasts = ToastCenter.shared
+    @ObservedObject private var toasts = ToastCenter.shared
     @StateObject private var artworkStore = NowPlayingArtworkStore()
     @Namespace private var nowPlayingTransition
     @Environment(\.colorScheme) private var systemColorScheme

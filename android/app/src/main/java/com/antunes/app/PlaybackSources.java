@@ -4,27 +4,31 @@ import android.content.Context;
 import android.content.SharedPreferences;
 import org.json.JSONArray;
 import org.json.JSONObject;
-import java.io.IOException;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.text.Normalizer;
 import java.util.ArrayList;
 import java.util.Locale;
 import java.util.Set;
-import java.util.UUID;
 
 final class PlaybackSources {
-    static final int MAX_BYTES = 128 * 1024;
     private final SharedPreferences prefs;
+    /// 播放来源跟着账号走：MainActivity 在启动/切号时把当前账号写进 scope，
+    /// 每个账号各自记一份选择（selection.v3 = {scope: mode}）。
     PlaybackSources(Context context) {
         prefs = context.getSharedPreferences("playback-sources", Context.MODE_PRIVATE);
+        // 自定义音源已移除：把旧版本的导入记录与全局选择一次性清掉。
+        if (prefs.contains("entries") || prefs.contains("selection.v2")) {
+            prefs.edit().remove("entries").remove("selection.v2").apply();
+        }
     }
+    void setScope(String value) { prefs.edit().putString("scope", value == null ? "" : value).apply(); }
+    private String scope() { return prefs.getString("scope", ""); }
 
     enum Mode {
-        AUTOMATIC, OFFICIAL, ACCOUNTS, IMPORTED;
+        AUTOMATIC, OFFICIAL, ACCOUNTS;
         boolean allowsOfficial() { return this == AUTOMATIC || this == OFFICIAL; }
         boolean allowsAccounts() { return this == AUTOMATIC || this == ACCOUNTS; }
-        boolean allowsImported() { return this == AUTOMATIC || this == IMPORTED; }
     }
     record Account(String platform, String id, Boolean member, JSONObject credentials) {
         String key() { return platform + ":" + id; }
@@ -33,81 +37,29 @@ final class PlaybackSources {
         return !value.isBlank() && !Set.of("非会员","普通会员","会员状态未知").contains(value.trim());
     }
 
-    Mode mode() { return parseMode(prefs.getString("selection.v2","automatic")); }
+    private JSONObject selection() {
+        try { return new JSONObject(prefs.getString("selection.v3", "{}")); }
+        catch (Exception error) { return new JSONObject(); }
+    }
+
+    Mode mode() {
+        String current = scope();
+        return parseMode(selection().optString(current.isEmpty() ? "default" : current, "automatic"));
+    }
+    void setOptions(JSONObject input) throws Exception {
+        JSONObject map = selection();
+        String current = scope();
+        map.put(current.isEmpty() ? "default" : current, parseMode(input.getString("mode")).name().toLowerCase(Locale.ROOT));
+        prefs.edit().putString("selection.v3", map.toString()).apply();
+    }
+
     static Mode parseMode(String value) {
         try { return Mode.valueOf(value.toUpperCase(Locale.ROOT)); }
         catch (IllegalArgumentException error) { return Mode.AUTOMATIC; }
     }
 
     JSONObject settings() throws Exception {
-        JSONArray sources = new JSONArray(), items = entries();
-        for (int i = 0; i < items.length(); i++) {
-            JSONObject item = items.getJSONObject(i);
-            sources.put(new JSONObject().put("id", item.getString("id")).put("name", item.getString("name"))
-                .put("enabled", item.optBoolean("enabled")).put("count", item.getJSONArray("tracks").length()));
-        }
-        return new JSONObject().put("mode", mode().name().toLowerCase(Locale.ROOT)).put("sources", sources);
-    }
-
-    private JSONArray entries() throws Exception {
-        return new JSONArray(prefs.getString("entries", "[]"));
-    }
-
-    void setOptions(JSONObject input) throws Exception {
-        prefs.edit().putString("selection.v2", parseMode(input.getString("mode")).name().toLowerCase(Locale.ROOT)).apply();
-    }
-
-    synchronized void add(String text) throws Exception {
-        if (text.getBytes(StandardCharsets.UTF_8).length > MAX_BYTES) throw new IOException("音源文件过大");
-        JSONObject doc = new JSONObject(text);
-        String name = doc.getString("name").trim();
-        JSONArray tracks = doc.getJSONArray("tracks"), clean = new JSONArray();
-        if (key(name).isEmpty() || name.length() > 80 || tracks.length() < 1 || tracks.length() > 200)
-            throw new IOException("音源名称或歌曲数量无效");
-        for (int i = 0; i < tracks.length(); i++) {
-            JSONObject song = tracks.getJSONObject(i);
-            String title = song.getString("title"), artist = song.getString("artist");
-            String url = mediaURL(song.getString("url"));
-            if (key(title).isEmpty() || key(artist).isEmpty() || title.length() > 250 || artist.length() > 250 || url == null)
-                throw new IOException("请检查歌曲名称、歌手和 HTTPS 直链");
-            clean.put(new JSONObject().put("title", title).put("artist", artist).put("url", url));
-        }
-        JSONArray previous = entries();
-        if (previous.length() >= 20) throw new IOException("最多导入 20 个音源");
-        previous.put(new JSONObject().put("id", UUID.randomUUID().toString()).put("name", name)
-            .put("enabled", true).put("tracks", clean));
-        prefs.edit().putString("entries", previous.toString()).apply();
-    }
-
-    synchronized void update(String id, boolean remove) throws Exception {
-        JSONArray previous = entries();
-        for (int i = 0; i < previous.length(); i++) {
-            JSONObject item = previous.getJSONObject(i);
-            if (id.equals(item.optString("id"))) {
-                if (remove) previous.remove(i);
-                else item.put("enabled", !item.optBoolean("enabled"));
-                prefs.edit().putString("entries", previous.toString()).apply();
-                return;
-            }
-        }
-    }
-
-    String importedURL(JSONObject track, Set<String> tried) throws Exception {
-        String title = key(track.optString("name")), artist = key(artist(track));
-        if (title.isEmpty() || artist.isEmpty() || track.has("kugouCloudAudioId") || track.has("pc")) return null;
-        JSONArray items = entries();
-        for (int i = 0; i < items.length(); i++) {
-            JSONObject item = items.getJSONObject(i);
-            if (!item.optBoolean("enabled")) continue;
-            JSONArray tracks = item.getJSONArray("tracks");
-            for (int j = 0; j < tracks.length(); j++) {
-                JSONObject song = tracks.getJSONObject(j);
-                String url = mediaURL(song.getString("url"));
-                if (url != null && !tried.contains(url) && title.equals(key(song.getString("title")))
-                        && artist.equals(key(song.getString("artist")))) return url;
-            }
-        }
-        return null;
+        return new JSONObject().put("mode", mode().name().toLowerCase(Locale.ROOT)).put("scope", scope());
     }
 
     static String mediaURL(String value) {
@@ -125,7 +77,13 @@ final class PlaybackSources {
     }
 
     static String key(String value) {
-        return Normalizer.normalize(value, Normalizer.Form.NFKC).strip().replaceAll("\\s+", " ").strip().toLowerCase(Locale.ROOT);
+        // 结尾的省略号/间隔号有多种码位（… ⋯ ‥ ・・・ .），统一剥掉再比对，
+        // 否则「ありがとう・・・」与「ありがとう…」会被当成两首歌。
+        String text = Normalizer.normalize(value, Normalizer.Form.NFKC).strip()
+                .replaceAll("\\s+", " ")
+                .replaceAll("[.．·・…⋯‥]+$", "")
+                .strip();
+        return text.toLowerCase(Locale.ROOT);
     }
 
     /** 歌手列表：兼容 ["ar":[{"name":…}]]、["artists":[{"name":…}]]、["artists":"A / B"]、["artist":"A"] 四种形态。 */
@@ -170,33 +128,31 @@ final class PlaybackSources {
      */
     static boolean matches(JSONObject original, JSONObject candidate) {
         String title = key(original.optString("name"));
-        if (title.isEmpty() || candidate.has("pc") || candidate.optBoolean("noCopyright")) return false;
+        if (title.isEmpty()) return false;
+        if (candidate.has("pc") || candidate.optBoolean("noCopyright")) return false;
         if (!sameTitle(original.optString("name"), candidate.optString("name"))) return false;
         var wanted = artistNames(original);
         var found = artistNames(candidate);
-        if (wanted.isEmpty() || found.isEmpty()) return false;
-        if (!sameArtists(wanted, found)) return false;
+        // 歌手信息可能一端缺失（搜索结果里常见），此时靠歌名+时长认；两端都有时只要有交集即可，
+        // 不再要求整串一致（酷狗用「、」、QQ/网易云用「/」，跨平台拼写的歌手表几乎不可能完全相同）。
+        if (!wanted.isEmpty() && !found.isEmpty() && !shareArtist(wanted, found)) return false;
         long a = durationMs(original), b = durationMs(candidate);
-        return a <= 0 || b <= 0 || Math.abs((double) a - b) <= 3500;
+        return a <= 0 || b <= 0 || Math.abs((double) a - b) <= 10_000;
+    }
+
+    private static boolean shareArtist(java.util.List<String> a, java.util.List<String> b) {
+        for (String name : a) if (b.contains(name)) return true;
+        return false;
     }
 
     private static long durationMs(JSONObject track) {
         long value = track.optLong("dt");
         if (value <= 0) value = track.optLong("duration");
         if (value <= 0) value = track.optLong("timelen");
+        // 各平台单位不统一：网易云/QQ/汽水给毫秒，酷狗与本项目部分曲目给秒（如 285）。
+        // 小于 6000 的一律按秒处理，否则「285 vs 288000」会把正确候选全部判成不匹配。
+        if (value > 0 && value < 6_000) value *= 1_000;
         return value;
-    }
-
-    /**
-     * 歌手匹配：完全相等最好；否则要求「首位歌手相同 + 至少一位共同歌手」。
-     * 合作曲在各平台列的歌手数量差别很大（有的缺 feat. 名字），过严会导致 VIP 平台明明有源也认不出。
-     */
-    private static boolean sameArtists(java.util.List<String> a, java.util.List<String> b) {
-        if (new java.util.HashSet<>(a).equals(new java.util.HashSet<>(b))) return true;
-        if (a.isEmpty() || b.isEmpty()) return false;
-        if (!a.get(0).equals(b.get(0))) return false;
-        for (String name : a) if (b.contains(name)) return true;
-        return false;
     }
 
     /**
@@ -205,8 +161,24 @@ final class PlaybackSources {
      * 直接用整串比较会把本来可用的 VIP 音源挡在门外；这里只放宽后缀，前缀与主体必须一致。
      */
     private static boolean sameTitle(String actual, String candidate) {
-        if (key(actual).equals(key(candidate))) return true;
-        return baseTitle(actual).equals(baseTitle(candidate));
+        String a = key(actual), b = key(candidate);
+        if (a.equals(b)) return true;
+        if (baseTitle(actual).equals(baseTitle(candidate))) return true;
+        // 模糊：一方是另一方的前缀/包含关系（短的一方至少 4 个字），但版本关键词不能凭空多出来。
+        String shorter = a.length() <= b.length() ? a : b, longer = a.length() <= b.length() ? b : a;
+        if (shorter.length() >= 4 && longer.contains(shorter) && !addsVersionTag(shorter, longer)) return true;
+        return false;
+    }
+
+    private static final String[] VERSION_TAGS = {
+            "remix", "dj", "instrumental", "karaoke", "伴奏", "纯音乐", "cover", "翻唱", "女声版", "男声版", "片段"
+    };
+
+    private static boolean addsVersionTag(String shorter, String longer) {
+        for (String tag : VERSION_TAGS) {
+            if (longer.contains(tag) && !shorter.contains(tag)) return true;
+        }
+        return false;
     }
 
     /** 去掉括号片段（中英文圆括号/方括号）与结尾的「- Live/Remaster」之类注记后的基础歌名。 */

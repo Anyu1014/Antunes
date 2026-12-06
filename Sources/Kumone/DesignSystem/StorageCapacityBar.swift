@@ -12,7 +12,7 @@ struct StorageCapacityBar: View {
             ProgressView(value: Double(capacity.used), total: Double(max(1, capacity.total)))
                 .progressViewStyle(SegmentedStorageProgressStyle(fractions: capacity.fractions(appBytes: appBytes), height: height))
                 .accessibilityLabel("设备存储占用")
-                .accessibilityValue(Text("已用 \(format(capacity.used))，共 \(format(capacity.total))"))
+                .accessibilityValue(Text("已用 \(CacheUsage.formatted(capacity.used))，共 \(CacheUsage.formatted(capacity.total))"))
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 16) { legend }
                 VStack(alignment: .leading, spacing: 6) { legend }
@@ -34,8 +34,6 @@ struct StorageCapacityBar: View {
             Text(title).foregroundStyle(.secondary)
         }
     }
-
-    private func format(_ bytes: Int64) -> String { ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file) }
 }
 
 private struct SegmentedStorageProgressStyle: ProgressViewStyle {
