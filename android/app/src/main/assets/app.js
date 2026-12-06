@@ -30,7 +30,7 @@ function pruneCallbacks(){
   for(const view of tabViewCache.values()) for(const [id] of view.bindings||[]) alive.add(id);
   for(const id of callbacks.keys()) if(!alive.has(id)) callbacks.delete(id);
 }
-function button(label,fn,cls='',aria=''){return `<button class="${cls}" ${bind(fn)}${aria?` aria-label="${e(aria)}"`:''}>${label}</button>`;}
+function button(label,fn,cls='',aria=''){return `<button type="button" class="${cls}" ${bind(fn)}${aria?` aria-label="${e(aria)}"`:''}>${label}</button>`;}
 function round(name,fn,label,cls=''){return button(icon(name),fn,`round ${cls}`,label);}
 // 预热封面：进详情页前先把这批图的 URL 塞进 WebView 缓存，避免几十上百个
 // 缩略图各自冷加载、错落糊上来（用户看到的「歌曲封面闪烁」）。
@@ -4359,7 +4359,15 @@ document.addEventListener('keydown',event=>{
 });
 document.addEventListener('contextmenu',ev=>{const row=ev.target.closest('.playlist-track');if(!row)return;ev.preventDefault();if(ev.target.closest('.playlist-reorder'))return;const index=listTracks.findIndex(t=>String(t.id)===String(row.dataset.trackId));if(index>=0)trackMenu(listTracks[index],index);});
 document.addEventListener('change',ev=>{const el=ev.target.closest('[data-change]');if(!el)return;const fn=callbacks.get(el.dataset.change);if(fn)Promise.resolve().then(()=>fn(ev)).catch(errorToast);});
-window.addEventListener('android-back',()=>{if(playPanelKind==='queue'){closePlayPanel();return;}if(route.kind===tab&&!history.length&&!overlayKind){toast('Antunes 已在前台，音乐可在后台继续播放');return;}back();});
+window.addEventListener('android-back',()=>{
+  const pop=$('#pop-layer');if(pop&&pop.children.length){closePopover();return;}
+  if(playPanelKind){closePlayPanel();return;}
+  if(overlayKind){closeOverlay();return;}
+  if(selecting){selecting=false;picked.clear();render();return;}
+  if(route.kind==='search'){closeSearch();return;}
+  if(route.kind===tab&&!history.length){void native('moveToBack').catch(()=>{});return;}
+  back();
+});
 async function boot(){applyTheme();if(!prefs.ambientOffMigrated){prefs.ambient=false;prefs.ambientOffMigrated=true;write('preferences',prefs);}
   // 搜索板块改为默认关闭：只在从没迁移过时改一次，之后用户自己开的不会被覆盖。
   // 「我的」只有在其它四个板块都关闭时才允许关闭；老数据里若出现非法组合，启动时纠正。
