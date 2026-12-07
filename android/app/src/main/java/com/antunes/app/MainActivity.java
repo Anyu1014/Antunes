@@ -242,6 +242,10 @@ public class MainActivity extends Activity {
                         }
                         break;
                     }
+                    case "extraQrCancel": {
+                        if(qishuiPassport!=null)qishuiPassport.close();
+                        break;
+                    }
                     case "extraQrPoll": {
                         String p=a.getString("platform");
                         JSONObject polled;
@@ -678,6 +682,7 @@ public class MainActivity extends Activity {
     }
     @Override protected void onResume(){
         super.onResume();
+        if(qishuiPassport!=null)qishuiPassport.onHostResume();
         evaluate("window.dispatchEvent(new Event('app-foreground'))");
     }
     @Override protected void onDestroy(){

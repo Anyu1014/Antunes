@@ -2,6 +2,8 @@ package com.antunes.app;
 
 import android.app.Activity;
 import android.app.Dialog;
+import android.content.Context;
+import android.content.SharedPreferences;
 import android.graphics.Color;
 import android.os.Handler;
 import android.os.Looper;
@@ -46,6 +48,7 @@ import java.util.concurrent.atomic.AtomicInteger;
  */
 final class QishuiPassportWeb {
     private static final String BASE64URL = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    private static final String PREF_PASSPORT = "antunes_qishui_passport";
     private final Activity activity;
     private final ViewGroup container;
     private final Handler ui = new Handler(Looper.getMainLooper());
@@ -54,9 +57,11 @@ final class QishuiPassportWeb {
     private volatile boolean initialized = false;
     private final AtomicInteger seq = new AtomicInteger(0);
     private final Map<String, CompletableFuture<String>> pending = new ConcurrentHashMap<>();
-    private final String deviceId = String.valueOf(1_000_000_000_000_000L + Math.abs(new SecureRandom().nextLong() % 8_000_000_000_000_000L));
-    private final String installId = String.valueOf(100_000_000_000_000L + Math.abs(new SecureRandom().nextLong() % 800_000_000_000_000L));
-    private final String portraitId = UUID.randomUUID().toString().toLowerCase(Locale.ROOT) + ".login";
+    private final Object flowLock = new Object();
+    private volatile long flowGen = 0L;
+    private final String deviceId;
+    private final String installId;
+    private final String portraitId;
     private volatile long nextPollAtMs = 0L;
     private volatile int transientFailures = 0;
     private volatile boolean observedScan = false;
@@ -64,44 +69,82 @@ final class QishuiPassportWeb {
     QishuiPassportWeb(Activity activity, ViewGroup container) {
         this.activity = activity;
         this.container = container;
+        SharedPreferences sp = activity.getSharedPreferences(PREF_PASSPORT, Context.MODE_PRIVATE);
+        this.deviceId = loadOrCreateDigits(sp, "device_id", 16);
+        this.installId = loadOrCreateDigits(sp, "install_id", 15);
+        this.portraitId = loadOrCreatePortraitId(sp);
+    }
+
+    private static String loadOrCreateDigits(SharedPreferences sp, String key, int length) {
+        String saved = sp.getString(key, "");
+        if (saved != null && saved.length() == length) {
+            boolean allDigits = true;
+            for (int i = 0; i < length; i++) {
+                char ch = saved.charAt(i);
+                if (ch < '0' || ch > '9') { allDigits = false; break; }
+            }
+            if (allDigits) return saved;
+        }
+        SecureRandom rng = new SecureRandom();
+        StringBuilder sb = new StringBuilder(length);
+        sb.append((char) ('1' + rng.nextInt(9)));
+        for (int i = 1; i < length; i++) sb.append((char) ('0' + rng.nextInt(10)));
+        String val = sb.toString();
+        sp.edit().putString(key, val).apply();
+        return val;
+    }
+
+    private static String loadOrCreatePortraitId(SharedPreferences sp) {
+        String saved = sp.getString("portrait_id", "");
+        if (saved != null && saved.endsWith(".login") && saved.length() > 10) return saved;
+        String val = UUID.randomUUID().toString().toLowerCase(Locale.ROOT) + ".login";
+        sp.edit().putString("portrait_id", val).apply();
+        return val;
     }
 
     JSONObject startQR() throws Exception {
-        nextPollAtMs = 0L;
-        transientFailures = 0;
-        observedScan = false;
-        closeSync();
-        ensureReady();
-        String url = "https://api.qishui.com/passport/web/get_qrcode/"
-            + "?aid=386088&passport_jssdk_version=2.4.13&passport_jssdk_type=normal"
-            + "&is_from_ttaccountsdk=1&next=https%3A%2F%2Fapi.qishui.com"
-            + "&need_logo=false&need_short_url=false&is_new_login=1";
-        JSONObject resp = sendInPage("GET", url, null);
-        JSONObject data = resp.optJSONObject("data");
-        if (data == null) data = resp;
-        String token = data.optString("token", "");
-        String indexUrl = data.optString("qrcode_index_url", "");
-        if (token.isEmpty() || indexUrl.isEmpty()) {
-            throw new IOException("汽水二维码获取失败，请稍后重试");
+        long gen = ++flowGen;
+        cancelPending();
+        synchronized (flowLock) {
+            if (gen != flowGen) throw new IOException("汽水二维码请求已取消");
+            nextPollAtMs = 0L;
+            transientFailures = 0;
+            observedScan = false;
+            closeSync();
+            clearQishuiPassportCookies();
+            ensureReady();
+            String url = "https://api.qishui.com/passport/web/get_qrcode/"
+                + "?aid=386088&passport_jssdk_version=2.4.13&passport_jssdk_type=normal"
+                + "&is_from_ttaccountsdk=1&next=https%3A%2F%2Fapi.qishui.com"
+                + "&need_logo=false&need_short_url=false&is_new_login=1";
+            JSONObject resp = sendInPage("GET", url, null);
+            JSONObject data = resp.optJSONObject("data");
+            if (data == null) data = resp;
+            String token = data.optString("token", "");
+            String indexUrl = data.optString("qrcode_index_url", "");
+            if (token.isEmpty() || indexUrl.isEmpty()) {
+                throw new IOException("汽水二维码获取失败，请稍后重试");
+            }
+            String scanUrl = rewriteScanLoginUrl(indexUrl);
+            JSONObject out = new JSONObject();
+            out.put("key", token);
+            out.put("url", scanUrl);
+            return out;
         }
-        String scanUrl = rewriteScanLoginUrl(indexUrl);
-        JSONObject out = new JSONObject();
-        out.put("key", token);
-        out.put("url", scanUrl);
-        return out;
     }
 
     /**
      * 与 iOS QishuiMusicAPI.scanLoginURL 完全一致：
      * Passport 返回的 qrcode_index_url 指向已下线的 sdk-next 页面，汽水手机端扫码会报「系统繁忙」；
-     * 必须提取其中的 scan token，改写为 PC 端扫码路由 /light/invoke/scan_login。
+     * 必须提取其中的 scan token，改写为 PC 端扫码路由 /light/invoke/scan_login，并保留 '+' 为 '%2B'。
      */
     private static String rewriteScanLoginUrl(String indexUrl) throws IOException {
         try {
             android.net.Uri src = android.net.Uri.parse(indexUrl);
             String scheme = src.getScheme();
             String host = src.getHost();
-            String scanToken = src.getQueryParameter("token");
+            String scanToken = extractRawQueryParam(src.getEncodedQuery(), "token");
+            if (scanToken == null || scanToken.isEmpty()) scanToken = src.getQueryParameter("token");
             if ("https".equalsIgnoreCase(scheme) && "bff-pc.qishui.com".equalsIgnoreCase(host)
                 && scanToken != null && !scanToken.isEmpty()) {
                 return "https://bff-pc.qishui.com/light/invoke/scan_login"
@@ -112,138 +155,161 @@ final class QishuiPassportWeb {
         return indexUrl;
     }
 
+    private static String extractRawQueryParam(String encodedQuery, String name) {
+        if (encodedQuery == null || encodedQuery.isEmpty()) return null;
+        for (String pair : encodedQuery.split("&")) {
+            int eq = pair.indexOf('=');
+            if (eq <= 0) continue;
+            String k = pair.substring(0, eq);
+            if (!name.equals(k)) continue;
+            String rawVal = pair.substring(eq + 1);
+            try {
+                // 不把 '+' 转成空格，完整保留 token 中的 '+'
+                return java.net.URLDecoder.decode(rawVal.replace("+", "%2B"), "UTF-8");
+            } catch (Exception ignored) {
+                return rawVal;
+            }
+        }
+        return null;
+    }
+
     JSONObject pollQR(String token, ExtraPlatformAuth extraAuth, int otherPlatformCount) throws Exception {
-        ensureReady();
-        long nowMs = System.currentTimeMillis();
-        if (nowMs < nextPollAtMs) {
-            JSONObject out = new JSONObject();
-            out.put("state", observedScan ? "processing" : "waiting");
-            return out;
-        }
-        String baseUrl = "https://api.qishui.com/passport/web/check_qrconnect/"
-            + "?aid=386088&passport_jssdk_version=2.4.13&passport_jssdk_type=normal"
-            + "&is_from_ttaccountsdk=1";
-        String baseForm = "token=" + enc(token)
-            + "&need_logo=false&need_short_url=false&is_frontier=true&is_new_login=1"
-            + "&next=" + enc("https://api.qishui.com");
-        JSONObject resp = sendInPage("POST", baseUrl, baseForm);
-        JSONObject data = resp.optJSONObject("data");
-        if (data == null) data = resp;
-
-        int err = data.optInt("error_code", resp.optInt("error_code", 0));
-        android.util.Log.i("QishuiQR", "poll err=" + err + " status=" + data.optString("status", resp.optString("status", ""))
-            + " desc=" + data.optString("description", resp.optString("description", "")));
-        if (err == 2046) {
-            JSONObject decision = new JSONObject();
-            copyAll(resp, decision);
-            copyAll(data, decision);
-            decision.remove("data");
-            if (decision.optString("verify_portrait_id", "").isEmpty()) {
-                decision.put("verify_portrait_id", portraitId);
-            }
-            JSONObject general = new JSONObject()
-                .put("device_id", deviceId)
-                .put("install_id", installId)
-                .put("did", deviceId)
-                .put("iid", installId)
-                .put("device_platform", "PC")
-                .put("version_code", "3.5.2");
-
-            if ("verify_center".equals(decision.optString("verify_from", ""))) {
-                Map<String, String> packMap = new LinkedHashMap<>();
-                flattenParams(decision, packMap);
-                packMap.put("aid", "386088");
-                packMap.remove("is_login");
-                flattenParams(general, packMap);
-                JSONObject expanded = sendInPage(
-                    "POST",
-                    "https://api.qishui.com/passport/safe/pack_verify_ways_data/?aid=386088",
-                    encodeForm(packMap)
-                );
-                JSONObject expData = expanded.optJSONObject("data");
-                copyAll(expData != null ? expData : expanded, decision);
-            }
-
-            Map<String, String> bizParams = parseBizParams(decision.opt("biz_params"));
-            boolean verified = runInteractiveVerification(decision, general);
-            if (!verified) {
+        synchronized (flowLock) {
+            long gen = flowGen;
+            ensureReady();
+            long nowMs = System.currentTimeMillis();
+            if (nowMs < nextPollAtMs) {
                 JSONObject out = new JSONObject();
-                out.put("state", "expired");
-                out.put("message", "安全验证未完成，请刷新二维码后重试");
+                out.put("state", observedScan ? "processing" : "waiting");
                 return out;
             }
-
-            StringBuilder retryForm = new StringBuilder(baseForm);
-            for (Map.Entry<String, String> e : bizParams.entrySet()) {
-                if ("token".equals(e.getKey()) || "next".equals(e.getKey())) continue;
-                retryForm.append('&').append(enc(e.getKey())).append('=').append(enc(e.getValue()));
-            }
-            resp = sendInPage("POST", baseUrl + "&isResend=true", retryForm.toString());
-            data = resp.optJSONObject("data");
+            String baseUrl = "https://api.qishui.com/passport/web/check_qrconnect/"
+                + "?aid=386088&passport_jssdk_version=2.4.13&passport_jssdk_type=normal"
+                + "&is_from_ttaccountsdk=1";
+            String baseForm = "token=" + enc(token)
+                + "&need_logo=false&need_short_url=false&is_frontier=true&is_new_login=1"
+                + "&next=" + enc("https://api.qishui.com");
+            JSONObject resp = sendInPage("POST", baseUrl, baseForm);
+            if (gen != flowGen) throw new IOException("汽水扫码会话已更新");
+            JSONObject data = resp.optJSONObject("data");
             if (data == null) data = resp;
-            err = data.optInt("error_code", resp.optInt("error_code", 0));
-            android.util.Log.i("QishuiQR", "after2046 resend err=" + err + " status=" + data.optString("status", resp.optString("status", ""))
-                + " desc=" + data.optString("description", resp.optString("description", "")));
-        }
 
-        String status = data.optString("status", data.optString("qr_status", resp.optString("status", ""))).toLowerCase(Locale.ROOT);
-        JSONObject out = new JSONObject();
-        if ("expired".equals(status) || "cancelled".equals(status) || "canceled".equals(status) || "timeout".equals(status) || "-1".equals(status) || err == 2 || err == 10001) {
-            out.put("state", "expired");
-            return out;
-        }
-        if ("1".equals(status) || "scanned".equals(status) || "scaned".equals(status)) {
-            observedScan = true;
-            transientFailures = 0;
-            nextPollAtMs = 0L;
-            out.put("state", "scanned");
-            return out;
-        }
-        if ("confirmed".equals(status) || "3".equals(status) || "success".equals(status) || "confirm".equals(status)) {
-            observedScan = true;
-            transientFailures = 0;
-            nextPollAtMs = 0L;
-            String redirectUrl = data.optString("redirect_url", "");
-            String cookieHeader = collectQishuiCookies(data);
-            if (!hasQishuiSessionCookie(cookieHeader)) {
-                try { Thread.sleep(250); } catch (InterruptedException ignored) {}
-                cookieHeader = collectQishuiCookies(data);
-            }
-            if (!hasQishuiSessionCookie(cookieHeader) && !redirectUrl.isEmpty() && redirectUrl.startsWith("https://")) {
-                try {
-                    touchRedirectInPage(redirectUrl);
-                    Thread.sleep(250);
-                    cookieHeader = collectQishuiCookies(data);
-                } catch (Exception ignored) {}
-            }
-            if (!hasQishuiSessionCookie(cookieHeader)) {
-                out.put("state", "processing");
-                return out;
-            }
-            JSONObject st = extraAuth.cookieLogin("qishui", cookieHeader, otherPlatformCount);
-            close();
-            out.put("state", "success");
-            out.put("status", st);
-            return out;
-        }
-        if (err != 0) {
-            if (err == 7 || (err == 1049 && observedScan)) {
-                transientFailures++;
-                if (transientFailures <= 4) {
-                    nextPollAtMs = System.currentTimeMillis() + 6000L;
-                    out.put("state", observedScan ? "processing" : "waiting");
+            int err = data.optInt("error_code", resp.optInt("error_code", data.optInt("status_code", resp.optInt("status_code", 0))));
+            android.util.Log.i("QishuiQR", "poll err=" + err + " status=" + data.optString("status", resp.optString("status", ""))
+                + " desc=" + data.optString("description", resp.optString("description", "")));
+            if (err == 2046) {
+                JSONObject decision = new JSONObject();
+                copyAll(resp, decision);
+                copyAll(data, decision);
+                decision.remove("data");
+                if (decision.optString("verify_portrait_id", "").isEmpty()) {
+                    decision.put("verify_portrait_id", portraitId);
+                }
+                JSONObject general = new JSONObject()
+                    .put("device_id", deviceId)
+                    .put("install_id", installId)
+                    .put("did", deviceId)
+                    .put("iid", installId)
+                    .put("device_platform", "PC")
+                    .put("version_code", "3.5.2");
+
+                if ("verify_center".equals(decision.optString("verify_from", ""))) {
+                    Map<String, String> packMap = new LinkedHashMap<>();
+                    flattenParams(decision, packMap);
+                    packMap.put("aid", "386088");
+                    packMap.remove("is_login");
+                    flattenParams(general, packMap);
+                    JSONObject expanded = sendInPage(
+                        "POST",
+                        "https://api.qishui.com/passport/safe/pack_verify_ways_data/?aid=386088",
+                        encodeForm(packMap)
+                    );
+                    JSONObject expData = expanded.optJSONObject("data");
+                    copyAll(expData != null ? expData : expanded, decision);
+                }
+
+                Map<String, String> bizParams = parseBizParams(decision.opt("biz_params"));
+                boolean verified = runInteractiveVerification(decision, general);
+                if (!verified) {
+                    JSONObject out = new JSONObject();
+                    out.put("state", "expired");
+                    out.put("message", "安全验证未完成，请刷新二维码后重试");
                     return out;
                 }
+
+                StringBuilder retryForm = new StringBuilder(baseForm);
+                for (Map.Entry<String, String> e : bizParams.entrySet()) {
+                    if ("token".equals(e.getKey()) || "next".equals(e.getKey())) continue;
+                    retryForm.append('&').append(enc(e.getKey())).append('=').append(enc(e.getValue()));
+                }
+                resp = sendInPage("POST", baseUrl + "&isResend=true", retryForm.toString());
+                data = resp.optJSONObject("data");
+                if (data == null) data = resp;
+                err = data.optInt("error_code", resp.optInt("error_code", data.optInt("status_code", resp.optInt("status_code", 0))));
+                android.util.Log.i("QishuiQR", "after2046 resend err=" + err + " status=" + data.optString("status", resp.optString("status", ""))
+                    + " desc=" + data.optString("description", resp.optString("description", "")));
             }
-            String desc = data.optString("description", resp.optString("description", ""));
-            out.put("state", "error");
-            out.put("message", desc.isEmpty() ? ("汽水登录异常 (" + err + ")") : desc);
+
+            String status = data.optString("status", data.optString("qr_status", resp.optString("status", ""))).toLowerCase(Locale.ROOT);
+            JSONObject out = new JSONObject();
+            if ("expired".equals(status) || "cancelled".equals(status) || "canceled".equals(status) || "timeout".equals(status) || "-1".equals(status) || err == 2 || err == 10001) {
+                out.put("state", "expired");
+                return out;
+            }
+            if ("1".equals(status) || "scanned".equals(status) || "scaned".equals(status)) {
+                observedScan = true;
+                transientFailures = 0;
+                nextPollAtMs = 0L;
+                out.put("state", "scanned");
+                return out;
+            }
+            if ("confirmed".equals(status) || "3".equals(status) || "success".equals(status) || "confirm".equals(status)) {
+                observedScan = true;
+                transientFailures = 0;
+                nextPollAtMs = 0L;
+                String redirectUrl = data.optString("redirect_url", "");
+                String cookieHeader = collectQishuiCookies(data);
+                if (!hasQishuiSessionCookie(cookieHeader)) {
+                    try { Thread.sleep(250); } catch (InterruptedException ignored) {}
+                    cookieHeader = collectQishuiCookies(data);
+                }
+                if (!hasQishuiSessionCookie(cookieHeader) && !redirectUrl.isEmpty() && redirectUrl.startsWith("https://")) {
+                    try {
+                        touchRedirectInPage(redirectUrl);
+                        Thread.sleep(250);
+                        cookieHeader = collectQishuiCookies(data);
+                    } catch (Exception ignored) {}
+                }
+                android.util.Log.i("QishuiQR", "confirmed hasSession=" + hasQishuiSessionCookie(cookieHeader));
+                if (!hasQishuiSessionCookie(cookieHeader)) {
+                    out.put("state", "processing");
+                    return out;
+                }
+                JSONObject st = extraAuth.cookieLogin("qishui", cookieHeader, otherPlatformCount);
+                close();
+                out.put("state", "success");
+                out.put("status", st);
+                return out;
+            }
+            if (err != 0) {
+                if (err == 7 || (err == 1049 && observedScan)) {
+                    transientFailures++;
+                    if (transientFailures <= 4) {
+                        nextPollAtMs = System.currentTimeMillis() + 6000L;
+                        out.put("state", observedScan ? "processing" : "waiting");
+                        return out;
+                    }
+                }
+                String desc = data.optString("description", resp.optString("description", ""));
+                out.put("state", "error");
+                out.put("message", desc.isEmpty() ? ("汽水登录异常 (" + err + ")") : desc);
+                return out;
+            }
+            transientFailures = 0;
+            nextPollAtMs = 0L;
+            out.put("state", "waiting");
             return out;
         }
-        transientFailures = 0;
-        nextPollAtMs = 0L;
-        out.put("state", "waiting");
-        return out;
     }
 
     private static boolean hasQishuiSessionCookie(String cookieHeader) {
@@ -260,6 +326,8 @@ final class QishuiPassportWeb {
         String[] domains = {
             "https://api.qishui.com/",
             "https://qishui.com/",
+            "https://music.qishui.com/",
+            "https://bff-pc.qishui.com/",
             "https://music.douyin.com/",
             "https://passport.qishui.com/"
         };
@@ -419,9 +487,11 @@ final class QishuiPassportWeb {
         topBar.addView(cancelBtn);
         root.addView(topBar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
+        webView.setAlpha(1f);
         webView.setVisibility(View.VISIBLE);
         webView.setFocusable(true);
         webView.setFocusableInTouchMode(true);
+        webView.setClickable(true);
         root.addView(webView, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
         Dialog dlg = new Dialog(activity, android.R.style.Theme_DeviceDefault_Light_NoActionBar_Fullscreen);
@@ -450,9 +520,13 @@ final class QishuiPassportWeb {
                 if (parent != null && parent != container) {
                     parent.removeView(webView);
                 }
-                webView.setVisibility(View.INVISIBLE);
+                webView.setAlpha(0f);
+                webView.setVisibility(View.VISIBLE);
+                webView.setFocusable(false);
+                webView.setFocusableInTouchMode(false);
+                webView.setClickable(false);
                 if (container != null && webView.getParent() == null) {
-                    container.addView(webView, new ViewGroup.LayoutParams(900, 600));
+                    container.addView(webView, 0, new ViewGroup.LayoutParams(900, 600));
                 }
             }
             if (dlg != null && dlg.isShowing()) {
@@ -474,7 +548,54 @@ final class QishuiPassportWeb {
         }
     }
 
+    private void cancelPending() {
+        IOException err = new IOException("汽水登录已取消");
+        for (Map.Entry<String, CompletableFuture<String>> e : pending.entrySet()) {
+            CompletableFuture<String> f = pending.remove(e.getKey());
+            if (f != null) f.completeExceptionally(err);
+        }
+    }
+
+    private void clearQishuiPassportCookies() {
+        try {
+            CookieManager cm = CookieManager.getInstance();
+            String[] hosts = {
+                "https://api.qishui.com/",
+                "https://qishui.com/",
+                "https://passport.qishui.com/",
+                "https://bff-pc.qishui.com/",
+                "https://music.qishui.com/"
+            };
+            for (String hostUrl : hosts) {
+                String raw = cm.getCookie(hostUrl);
+                if (raw == null || raw.isEmpty()) continue;
+                for (String pair : raw.split(";")) {
+                    int eq = pair.indexOf('=');
+                    if (eq <= 0) continue;
+                    String name = pair.substring(0, eq).trim();
+                    if (name.isEmpty()) continue;
+                    cm.setCookie(hostUrl, name + "=; Max-Age=0; Path=/");
+                    cm.setCookie("https://qishui.com/", name + "=; Domain=.qishui.com; Max-Age=0; Path=/");
+                }
+            }
+            cm.flush();
+        } catch (Exception ignored) {}
+    }
+
+    void onHostResume() {
+        ui.post(() -> {
+            if (webView != null) {
+                try {
+                    webView.onResume();
+                    webView.resumeTimers();
+                } catch (Exception ignored) {}
+            }
+        });
+    }
+
     void close() {
+        flowGen++;
+        cancelPending();
         dismissVerificationDialog();
         ui.post(this::teardownWebViewOnUi);
     }
@@ -500,7 +621,11 @@ final class QishuiPassportWeb {
                     webView.destroy();
                 }
                 WebView wv = new WebView(activity);
-                wv.setVisibility(View.INVISIBLE);
+                wv.setAlpha(0f);
+                wv.setVisibility(View.VISIBLE);
+                wv.setFocusable(false);
+                wv.setFocusableInTouchMode(false);
+                wv.setClickable(false);
                 WebSettings ws = wv.getSettings();
                 ws.setJavaScriptEnabled(true);
                 ws.setDomStorageEnabled(true);
@@ -518,7 +643,7 @@ final class QishuiPassportWeb {
                 });
                 webView = wv;
                 if (container != null) {
-                    container.addView(wv, new ViewGroup.LayoutParams(900, 600));
+                    container.addView(wv, 0, new ViewGroup.LayoutParams(900, 600));
                 }
                 wv.loadUrl("https://api.qishui.com/");
             } catch (Exception e) {
@@ -622,8 +747,21 @@ final class QishuiPassportWeb {
         String traceParent = "00-" + trace + "-" + trace.substring(0, 16) + "-01";
         String stub = formBody != null ? md5UpperHex(formBody) : "";
 
-        StringBuilder fullUrl = new StringBuilder(address);
-        String sep = address.contains("?") ? "&" : "?";
+        String baseUrlOnly = address;
+        Map<String, String> sortedQuery = new java.util.TreeMap<>();
+        int qIdx = address.indexOf('?');
+        if (qIdx >= 0) {
+            baseUrlOnly = address.substring(0, qIdx);
+            for (String pair : address.substring(qIdx + 1).split("&")) {
+                int eq = pair.indexOf('=');
+                if (eq <= 0) continue;
+                try {
+                    String k = java.net.URLDecoder.decode(pair.substring(0, eq), "UTF-8");
+                    String v = java.net.URLDecoder.decode(pair.substring(eq + 1).replace("+", "%2B"), "UTF-8");
+                    sortedQuery.put(k, v);
+                } catch (Exception ignored) {}
+            }
+        }
         String[][] extraParams = {
             {"language", "zh"},
             {"account_sdk_source", "web"},
@@ -644,10 +782,13 @@ final class QishuiPassportWeb {
             {"biz_trace_id", bizTrace}
         };
         for (String[] kv : extraParams) {
-            if (!address.contains(kv[0] + "=")) {
-                fullUrl.append(sep).append(kv[0]).append('=').append(enc(kv[1]));
-                sep = "&";
-            }
+            if (!sortedQuery.containsKey(kv[0])) sortedQuery.put(kv[0], kv[1]);
+        }
+        StringBuilder fullUrl = new StringBuilder(baseUrlOnly);
+        char sep = '?';
+        for (Map.Entry<String, String> entry : sortedQuery.entrySet()) {
+            fullUrl.append(sep).append(enc(entry.getKey())).append('=').append(enc(entry.getValue()));
+            sep = '&';
         }
 
         String js = "(async()=>{"
@@ -655,6 +796,7 @@ final class QishuiPassportWeb {
             + "const dest=new URL(" + JSONObject.quote(fullUrl.toString()) + ");"
             + "dest.searchParams.set('msToken',window.__qsToken);"
             + "dest.searchParams.set('account_sdk_source_info',window.__qsSourceInfo);"
+            + "let aBogusLen=0;"
             + "const res=await new Promise((resolve,reject)=>{"
             + "const x=new XMLHttpRequest();"
             + "x.open(" + JSONObject.quote(method) + ",dest.href,true);"
@@ -666,7 +808,7 @@ final class QishuiPassportWeb {
             + (formBody != null ? "x.setRequestHeader('Content-Type','application/x-www-form-urlencoded');" : "")
             + (!stub.isEmpty() ? "x.setRequestHeader('X-Ss-Stub'," + JSONObject.quote(stub) + ");" : "")
             + (!csrf.isEmpty() ? "x.setRequestHeader('X-Tt-Passport-Csrf-Token'," + JSONObject.quote(csrf) + ");" : "")
-            + "x.onload=()=>resolve(x.responseText||'{}');"
+            + "x.onload=()=>{try{aBogusLen=(new URL(x.responseURL).searchParams.get('a_bogus')||'').length;}catch(_){}resolve(JSON.stringify({text:x.responseText||'{}',aBogusLen,status:x.status}));};"
             + "x.onerror=()=>reject(new Error('network'));"
             + "x.ontimeout=()=>reject(new Error('timeout'));"
             + "x.send(" + (formBody != null ? JSONObject.quote(formBody) : "null") + ");"
@@ -675,7 +817,14 @@ final class QishuiPassportWeb {
             + "}catch(e){AntunesQishuiBridge.reject(" + JSONObject.quote(id) + ",String(e?.message||e));}"
             + "})();";
         ui.post(() -> { if (webView != null) webView.evaluateJavascript(js, null); });
-        String text = fut.get(25, TimeUnit.SECONDS);
+        String wrapped = fut.get(25, TimeUnit.SECONDS);
+        JSONObject envelope = new JSONObject(wrapped);
+        int aBogusLen = envelope.optInt("aBogusLen", 0);
+        int httpStatus = envelope.optInt("status", 0);
+        String text = envelope.optString("text", "{}");
+        if (aBogusLen != 44) {
+            android.util.Log.w("QishuiQR", "unexpected a_bogus len=" + aBogusLen + " http=" + httpStatus);
+        }
         return new JSONObject(text);
     }
 
@@ -772,7 +921,12 @@ final class QishuiPassportWeb {
     }
 
     private String extractCsrf() {
-        String c = CookieManager.getInstance().getCookie("https://api.qishui.com/");
+        CookieManager cm = CookieManager.getInstance();
+        cm.flush();
+        String c = cm.getCookie("https://api.qishui.com/");
+        if (c == null || c.isEmpty()) {
+            try { c = readDocumentCookieInPage(); } catch (Exception ignored) {}
+        }
         if (c == null) return "";
         String fallback = "";
         for (String part : c.split(";")) {

@@ -313,7 +313,7 @@ async function refreshAmbient(){
 }
 const pending=new Map();let requestID=0;
 function native(operation,args={}){return new Promise((resolve,reject)=>{
-  const id=String(++requestID);const timeout=setTimeout(()=>{pending.delete(id);reject(new Error(operation==='download'?'下载超时，请检查已下载列表':'操作超时，请重试'));},['download','pickPlaylistCover','qqWebLogin'].includes(operation)?300000:operation==='updatePlaylistCover'?90000:45000);
+  const id=String(++requestID);const timeout=setTimeout(()=>{pending.delete(id);reject(new Error(operation==='download'?'下载超时，请检查已下载列表':'操作超时，请重试'));},['download','pickPlaylistCover','qqWebLogin','extraQrPoll'].includes(operation)?330000:operation==='updatePlaylistCover'?90000:45000);
   pending.set(id,{resolve,reject,timeout});
   if(window.KumoneNative)window.KumoneNative.call(id,operation,JSON.stringify(args));else{clearTimeout(timeout);pending.delete(id);reject(new Error('请在 Antunes 安卓应用中打开'));}
 });}
@@ -333,6 +333,7 @@ function accountLoginRequest(path,payload){
 function cancelAccountLogin(){
   if(loginAttempt){void native('cancelAccountLogin',{attempt:loginAttempt}).catch(()=>{});loginAttempt=null;}
   void native('qqQrCancel').catch(()=>{});
+  void native('extraQrCancel').catch(()=>{});
 }
 const api=(path,payload={})=>{
   // 数据里缺 id 时会拼出 /v1/album/undefined 这类路径，原生白名单会直接拒绝并弹「未识别的接口」。
@@ -1821,6 +1822,7 @@ function applyCollectionPalette(page){
   page.classList.toggle('gradient-collection-page',!!view);
   if(!view){
     delete page.dataset.collectionTone;
+    page.style.removeProperty('--collection-base-rgb');
     page.style.removeProperty('--collection-hero-accent');
     page.style.removeProperty('--collection-flow-tail');
     page.removeAttribute('data-collection-dimmed');
@@ -1839,9 +1841,10 @@ function applyCollectionPalette(page){
       view.querySelector('.collection-flow-backdrop')?.remove();
       page.style.removeProperty('--collection-flow-tail');
     }
-    page.style.setProperty('--collection-base',`rgb(${primary.join(' ')})`);
-    page.style.setProperty('--collection-accent',`rgb(${secondary.join(' ')})`);
-    if(heroAccent)page.style.setProperty('--collection-hero-accent',`rgb(${heroAccent.join(' ')})`);
+    page.style.setProperty('--collection-base',`rgb(${primary.join(',')})`);
+    page.style.setProperty('--collection-base-rgb',primary.join(','));
+    page.style.setProperty('--collection-accent',`rgb(${secondary.join(',')})`);
+    if(heroAccent)page.style.setProperty('--collection-hero-accent',`rgb(${heroAccent.join(',')})`);
     else page.style.removeProperty('--collection-hero-accent');
     page.dataset.collectionTone=isLight?'light':'dark';
     syncCollectionSystemBars(!isLight);
@@ -3017,6 +3020,54 @@ async function cacheLyricsFor(id,meta){
 }
 async function downloadTrack(t){toast('开始下载：'+t.name);await native('download',{track:t});downloaded.add(String(t.id));cacheLyricsFor(t.id,t).catch(()=>{});toast('已下载：'+t.name);render();}
 async function downloadAll(items){if(!items.length)return;confirmAction('下载全部',`将下载 ${items.length} 首歌曲，仅保存账号具有完整播放权限的音源。`,async()=>{closeOverlay();const session=sessionGeneration;let ok=0,failed=0;for(const t of items){if(session!==sessionGeneration)return;try{await native('download',{track:t});downloaded.add(String(t.id));cacheLyricsFor(t.id,t).catch(()=>{});ok++;}catch{failed++;}}if(session!==sessionGeneration)return;toast(`下载完成：成功 ${ok}，失败 ${failed}`);render();});}
+function startQrPolling(active,pollOnce,interval,initialDelay=interval){
+  let pollInFlight=false,stopped=false,wakeQueued=false;
+  const cleanup=()=>{
+    stopped=true;
+    clearTimeout(overlayTimer);
+    window.removeEventListener('app-foreground',onWake);
+    document.removeEventListener('visibilitychange',onWake);
+  };
+  const schedule=(delay=interval)=>{
+    clearTimeout(overlayTimer);
+    if(stopped||!active()){cleanup();return;}
+    if(document.hidden)return;
+    overlayTimer=setTimeout(run,delay);
+  };
+  const run=async()=>{
+    clearTimeout(overlayTimer);
+    if(stopped||!active()){cleanup();return;}
+    if(document.hidden||pollInFlight)return;
+    pollInFlight=true;
+    let shouldContinue=false;
+    try{
+      shouldContinue=await pollOnce();
+    }finally{
+      pollInFlight=false;
+    }
+    if(!shouldContinue||!active()){cleanup();return;}
+    if(wakeQueued&&!document.hidden){
+      wakeQueued=false;
+      void run();
+      return;
+    }
+    schedule(interval);
+  };
+  const onWake=()=>{
+    if(stopped||!active()){cleanup();return;}
+    if(!document.hidden){
+      clearTimeout(overlayTimer);
+      if(pollInFlight){wakeQueued=true;return;}
+      void run();
+    }else{
+      clearTimeout(overlayTimer);
+    }
+  };
+  window.addEventListener('app-foreground',onWake);
+  document.addEventListener('visibilitychange',onWake);
+  schedule(initialDelay);
+  return cleanup;
+}
 function loginPlatformTabs(current){
   return `<div class="segmented">${PLATFORM_IDS.map(id=>button(platformShortName(id),()=>{
     if(id==='netease')openLogin('qr',true);
@@ -3054,18 +3105,17 @@ async function openLogin(mode='qr',replace=false){
       await window.QRCode.toCanvas($('#qr'),'https://music.163.com/login?codekey='+key,{width:228,margin:2,errorCorrectionLevel:'M'});
       if(!active())return;
       $('#qr-status').textContent='请扫码登录';
-      const poll=async()=>{
-        if(!active())return;
-        try{const r=await accountLoginRequest('/login/qrcode/client/login',{key,type:3});if(!active())return;
+      startQrPolling(active,async()=>{
+        try{const r=await accountLoginRequest('/login/qrcode/client/login',{key,type:3});if(!active())return false;
           if(r.code===803){
             try{await finish();}catch(err){if(active())$('#qr-status').textContent=err.message;}
-            return;
+            return false;
           }
-          if(r.code===800){$('#qr-status').textContent='二维码已过期';$('#qr-area').innerHTML=button('刷新二维码',()=>openLogin('qr',true),'muted-button');return;}
+          if(r.code===800){$('#qr-status').textContent='二维码已过期';$('#qr-area').innerHTML=button('刷新二维码',()=>openLogin('qr',true),'muted-button');return false;}
           $('#qr-status').textContent=r.code===802?'已扫码，请在官方 App 确认':'请扫码登录';
         }catch{if(active()&&$('#qr-status'))$('#qr-status').textContent='连接中断，正在重试…';}
-        if(active())overlayTimer=setTimeout(poll,2500);
-      };overlayTimer=setTimeout(poll,2000);
+        return true;
+      },2500,2000);
     }catch(err){if(active()&&$('#qr-area')){$('#qr-area').innerHTML=button('重新获取二维码',()=>openLogin('qr',true),'muted-button');$('#qr-status').textContent=err.message;}}
   }
   const submit=(form,action)=>{
@@ -3365,43 +3415,41 @@ async function openQQLogin(mode='qr',replace=false,channel='qq'){
       $('#qr-area').innerHTML=`<img src="${e(qr.image)}" alt="QQ 音乐登录二维码" style="width:210px;height:210px;border-radius:12px;background:#fff;padding:10px;box-sizing:border-box;display:block;margin:0 auto">`;
       $('#qr-status').textContent=channel==='qq'?'请使用手机 QQ 扫码登录':'请使用手机微信扫码登录';
       let consecutiveErrors=0;
-      const poll=async()=>{
-        if(!active())return;
+      startQrPolling(active,async()=>{
         try{
           const res=await native('qqQrPoll',{channel});
-          if(!active())return;
+          if(!active())return false;
           consecutiveErrors=0;
           const st=res?.status||'waiting';
           if(st==='success'&&res.account){
             await qqSignedIn(res.account);
-            return;
+            return false;
           }
           if(st==='scanned'){
             $('#qr-status').textContent='已扫码，请在手机上确认登录…';
           }else if(st==='expired'){
             $('#qr-status').textContent='二维码已过期，请点击下方刷新二维码';
-            return;
+            return false;
           }else if(st==='error'){
             const errNode=$('#qq-login-error');if(errNode)errNode.textContent=res?.message||'扫码登录失败，请重试';
             $('#qr-status').textContent='登录未完成';
-            return;
+            return false;
           }else if(st==='cancelled'){
-            return;
+            return false;
           }else{
             $('#qr-status').textContent=channel==='qq'?'请使用手机 QQ 扫码登录':'请使用手机微信扫码登录';
           }
         }catch(err){
-          if(!active())return;
+          if(!active())return false;
           consecutiveErrors++;
           if(consecutiveErrors>=15){
             const errNode=$('#qq-login-error');if(errNode)errNode.textContent=err?.message||'网络异常，请刷新重试';
             $('#qr-status').textContent='网络异常';
-            return;
+            return false;
           }
         }
-        if(active())setTimeout(poll,channel==='qq'?2000:400);
-      };
-      setTimeout(poll,channel==='qq'?2000:300);
+        return true;
+      },channel==='qq'?2000:400,channel==='qq'?2000:300);
     }catch(err){
       if(!active())return;
       $('#qr-area').innerHTML='';
@@ -3440,6 +3488,9 @@ async function openExtraLogin(platform,mode='qr',replace=false){
   let html=`<div class="login">${loginPlatformTabs(platform)}<div class="segmented">${modes.map(([id,name])=>button(name,()=>openExtraLogin(platform,id,true),id===mode?'active':'')).join('')}</div>`;
   if(mode==='qr'){
     html+=`<h2>登录${e(label)}</h2><p>请使用${e(label)} App 扫描二维码并确认登录</p><div id="qr-area" class="loading"><span class="spinner"></span></div><p id="qr-status">正在获取二维码…</p>`;
+    if(platform==='qishui'){
+      html+=`<p class="notice">本机单设备可截图后打开${e(label)}扫一扫相册识别并确认，再切回本应用。</p>${button('刷新二维码',()=>openExtraLogin(platform,'qr',true),'muted-button')}`;
+    }
   }else{
     const placeholder=platform==='qishui'?'sessionid=…; user_id=…':(platform==='kugou'?'userid=…; token=…':'userid=…; token=…');
     html+=`<h2>登录${e(label)}</h2><p class="notice">粘贴已登录的 ${e(label)} Cookie（凭据仅保存在本机）。</p><form id="extra-cookie-form"><textarea name="cookie" class="cookie-input" aria-label="${e(label)} Cookie" placeholder="${placeholder}" autocomplete="off" spellcheck="false" required></textarea><button class="primary" type="submit">验证并登录</button></form><p id="extra-login-error" class="status-error"></p>`;
@@ -3454,20 +3505,18 @@ async function openExtraLogin(platform,mode='qr',replace=false){
       await window.QRCode.toCanvas($('#qr'),qr.url,{width:228,margin:2,errorCorrectionLevel:'M'});
       if(!active())return;
       $('#qr-status').textContent='等待扫码';
-      const poll=async()=>{
-        if(!active())return;
+      startQrPolling(active,async()=>{
         try{
           const r=await native('extraQrPoll',{platform,key:qr.key});
-          if(!active())return;
-          if(r.state==='success'){await extraSignedIn(r.status);return;}
+          if(!active())return false;
+          if(r.state==='success'){await extraSignedIn(r.status);return false;}
           if(r.state==='scanned')$('#qr-status').textContent='已扫码，请在 '+label+' 中确认';
           if(r.state==='processing')$('#qr-status').textContent='已确认，正在获取登录凭证…';
-          if(r.state==='error'){const msg=r.message||'登录失败，请刷新二维码重试';$('#qr-status').textContent=msg;return;}
-          if(r.state==='expired'){$('#qr-area').innerHTML=button('二维码已过期，重新获取',()=>openExtraLogin(platform,'qr',true),'muted-button');$('#qr-status').textContent=r.message||'二维码已过期';return;}
+          if(r.state==='error'){const msg=r.message||'登录失败，请刷新二维码重试';$('#qr-status').textContent=msg;return false;}
+          if(r.state==='expired'){$('#qr-area').innerHTML=button('二维码已过期，重新获取',()=>openExtraLogin(platform,'qr',true),'muted-button');$('#qr-status').textContent=r.message||'二维码已过期';return false;}
         }catch(err){if(active()&&$('#qr-status')&&err?.message)$('#qr-status').textContent=err.message;}
-        if(active())overlayTimer=setTimeout(poll,platform==='qishui'?3200:2500);
-      };
-      overlayTimer=setTimeout(poll,platform==='qishui'?3200:2500);
+        return true;
+      },platform==='qishui'?3200:2500);
     }catch(err){if(active()&&$('#qr-area')){$('#qr-area').innerHTML=button('重新获取二维码',()=>openExtraLogin(platform,'qr',true),'muted-button');$('#qr-status').textContent=err.message;}}
   }else{
     $('#extra-cookie-form')?.addEventListener('submit',async ev=>{
