@@ -83,11 +83,36 @@ final class CustomSourceStore: ObservableObject {
 
     // MARK: - Import
 
+    static func decodeScriptData(_ data: Data) -> String? {
+        guard !data.isEmpty else { return nil }
+        var raw: String?
+        if data.starts(with: [0xEF, 0xBB, 0xBF]) {
+            raw = String(data: data.dropFirst(3), encoding: .utf8)
+        } else if data.starts(with: [0xFF, 0xFE]) {
+            raw = String(data: data, encoding: .utf16LittleEndian)
+        } else if data.starts(with: [0xFE, 0xFF]) {
+            raw = String(data: data, encoding: .utf16BigEndian)
+        }
+        if raw == nil {
+            let gb18030 = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(
+                CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)))
+            for enc: String.Encoding in [.utf8, gb18030, .utf16, .utf16LittleEndian, .utf16BigEndian] {
+                if let s = String(data: data, encoding: enc) {
+                    raw = s
+                    break
+                }
+            }
+        }
+        guard var text = raw else { return nil }
+        if text.hasPrefix("\u{FEFF}") { text.removeFirst() }
+        return text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+    }
+
     @discardableResult
     func importScript(_ data: Data, fileName: String, sourceURL: String? = nil) async throws -> CustomSource {
         guard !data.isEmpty else { throw ImportError.empty }
         guard data.count <= Self.maximumScriptSize else { throw ImportError.tooLarge }
-        guard let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .utf16) else {
+        guard let text = Self.decodeScriptData(data) else {
             throw ImportError.notScript
         }
         let source = try upsert(script: text, fallbackName: (fileName as NSString).deletingPathExtension, sourceURL: sourceURL)
@@ -96,11 +121,20 @@ final class CustomSourceStore: ObservableObject {
     }
 
     @discardableResult
-    private func upsert(script text: String, fallbackName: String, sourceURL: String?, isEnabled: Bool? = nil) throws -> CustomSource {
+    private func upsert(script rawText: String, fallbackName: String, sourceURL: String?, isEnabled: Bool? = nil) throws -> CustomSource {
+        var text = rawText
+        if text.hasPrefix("\u{FEFF}") { text.removeFirst() }
         guard !text.isEmpty else { throw ImportError.empty }
         guard text.utf8.count <= Self.maximumScriptSize else { throw ImportError.tooLarge }
-        guard text.contains("lx") else { throw ImportError.notScript }
+        guard !text.contains("\0") else { throw ImportError.notScript }
+        let head = text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(32).lowercased()
+        guard !head.hasPrefix("<!doctype html"), !head.hasPrefix("<html") else { throw ImportError.notScript }
         let header = Self.header(of: text)
+        let isRecognized = text.contains("lx") || text.contains("LX")
+            || header["name"] != nil
+            || text.contains("EVENT_NAMES")
+            || text.contains("musicUrl")
+        guard isRecognized else { throw ImportError.notScript }
         let name = header["name"].flatMap { $0.isEmpty ? nil : $0 } ?? (fallbackName.isEmpty ? String(localized: "未命名音源") : fallbackName)
         let existing = sources.firstIndex { $0.name == String(name.prefix(48)) }
         let source = CustomSource(
@@ -123,60 +157,6 @@ final class CustomSourceStore: ObservableObject {
         unload(source.id)
         save()
         return source
-    }
-
-    // MARK: - Clipboard
-
-    private struct Export: Codable {
-        struct Item: Codable {
-            let name: String?
-            let script: String
-            let sourceURL: String?
-            let isEnabled: Bool
-        }
-        var format = Self.formatName
-        var version = 1
-        let sources: [Item]
-        static let formatName = "coda.custom-sources"
-        static let acceptedFormats: Set<String> = ["coda.custom-sources", "antunes.custom-sources"]
-    }
-
-    func exportData() throws -> String {
-        let export = Export(sources: sources.map { .init(name: $0.name, script: $0.script, sourceURL: $0.sourceURL, isEnabled: $0.isEnabled) })
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-        return String(decoding: try encoder.encode(export), as: UTF8.self)
-    }
-
-    func importData(_ text: String) async throws -> Int {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { throw ImportError.empty }
-        if let data = trimmed.data(using: .utf8),
-           let export = try? JSONDecoder().decode(Export.self, from: data),
-           Export.acceptedFormats.contains(export.format) {
-            var count = 0
-            for item in export.sources {
-                if (try? upsert(script: item.script, fallbackName: item.name ?? "", sourceURL: item.sourceURL, isEnabled: item.isEnabled)) != nil {
-                    count += 1
-                }
-            }
-            guard count > 0 else { throw ImportError.notScript }
-            Task { await loadEnabled() }
-            return count
-        }
-        let lines = trimmed.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
-        if lines.allSatisfy({ $0.lowercased().hasPrefix("http://") || $0.lowercased().hasPrefix("https://") }) {
-            var count = 0
-            var lastError: Error?
-            for line in lines {
-                do { _ = try await importOnline(line); count += 1 } catch { lastError = error }
-            }
-            if count == 0, let lastError { throw lastError }
-            return count
-        }
-        let source = try upsert(script: trimmed, fallbackName: "", sourceURL: nil)
-        _ = try? await capabilities(of: source.id)
-        return 1
     }
 
     func importOnline(_ address: String) async throws -> CustomSource {

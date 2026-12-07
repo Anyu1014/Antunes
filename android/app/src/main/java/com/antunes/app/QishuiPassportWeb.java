@@ -7,11 +7,13 @@ import android.content.SharedPreferences;
 import android.graphics.Color;
 import android.os.Handler;
 import android.os.Looper;
+import android.util.Log;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.webkit.CookieManager;
 import android.webkit.JavascriptInterface;
+import android.webkit.RenderProcessGoneDetail;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
@@ -639,6 +641,27 @@ final class QishuiPassportWeb {
                         if (!pageLoaded.isDone() && url != null && url.startsWith("https://api.qishui.com")) {
                             pageLoaded.complete("ok");
                         }
+                    }
+                    @Override public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
+                        Log.w("Antunes", "QishuiPassportWeb render process gone, didCrash=" + (detail != null && detail.didCrash()));
+                        initialized = false;
+                        if (webView == view) {
+                            try {
+                                ViewGroup parent = (ViewGroup) view.getParent();
+                                if (parent != null) parent.removeView(view);
+                                view.destroy();
+                            } catch (Exception ignored) {}
+                            webView = null;
+                        } else {
+                            try { view.destroy(); } catch (Exception ignored) {}
+                        }
+                        IOException err = new IOException("汽水登录渲染进程已重置，请重试");
+                        pageLoaded.completeExceptionally(err);
+                        for (Map.Entry<String, CompletableFuture<String>> e : pending.entrySet()) {
+                            CompletableFuture<String> f = pending.remove(e.getKey());
+                            if (f != null) f.completeExceptionally(err);
+                        }
+                        return true;
                     }
                 });
                 webView = wv;

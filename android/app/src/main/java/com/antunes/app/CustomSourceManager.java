@@ -4,7 +4,9 @@ import android.content.Context;
 import android.os.Handler;
 import android.os.Looper;
 import android.util.Base64;
+import android.util.Log;
 import android.webkit.JavascriptInterface;
+import android.webkit.RenderProcessGoneDetail;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
@@ -24,6 +26,9 @@ import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.net.URLEncoder;
+import java.nio.ByteBuffer;
+import java.nio.charset.Charset;
+import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.security.KeyFactory;
 import java.security.MessageDigest;
@@ -51,8 +56,12 @@ import java.util.concurrent.TimeUnit;
  */
 final class CustomSourceManager {
     private static final int MAX_SCRIPT_SIZE = 5 * 1024 * 1024;
-    private static final String FORMAT_NAME = "coda.custom-sources";
-    private static final List<String> TOKEN_ORDER = Arrays.asList("128k", "320k", "flac", "flac24bit");
+    private static final List<String> TOKEN_ORDER = Arrays.asList(
+        "128k", "320k", "flac", "flac24bit",
+        "hires", "dolby", "viper_clear", "atmos",
+        "jyeffect", "viper_atmos", "atmos_2", "atmos_plus",
+        "sky", "viper_tape", "master", "jymaster"
+    );
     private static final List<String> SEARCHABLE_PLATFORMS = Arrays.asList("wy", "tx", "kg");
     private static final String USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
 
@@ -101,7 +110,7 @@ final class CustomSourceManager {
         sources.clear();
         if (!storeFile.exists()) return;
         try (InputStream in = new FileInputStream(storeFile)) {
-            JSONArray arr = new JSONArray(new String(in.readAllBytes(), StandardCharsets.UTF_8));
+            JSONArray arr = new JSONArray(new String(readBytes(in, 64 * 1024 * 1024), StandardCharsets.UTF_8));
             for (int i = 0; i < arr.length(); i++) {
                 JSONObject o = arr.optJSONObject(i);
                 if (o != null) sources.add(o);
@@ -161,6 +170,39 @@ final class CustomSourceManager {
 
     // MARK: - Import / Export
 
+    static String decodeScriptBytes(byte[] bytes) throws IOException {
+        if (bytes == null || bytes.length == 0) throw new IOException("文件为空");
+        if (bytes.length > MAX_SCRIPT_SIZE) throw new IOException("脚本超过 5 MB");
+        String text;
+        if (bytes.length >= 3 && (bytes[0] & 0xFF) == 0xEF && (bytes[1] & 0xFF) == 0xBB && (bytes[2] & 0xFF) == 0xBF) {
+            text = new String(bytes, 3, bytes.length - 3, StandardCharsets.UTF_8);
+        } else if (bytes.length >= 2 && (bytes[0] & 0xFF) == 0xFF && (bytes[1] & 0xFF) == 0xFE) {
+            text = new String(bytes, StandardCharsets.UTF_16LE);
+        } else if (bytes.length >= 2 && (bytes[0] & 0xFF) == 0xFE && (bytes[1] & 0xFF) == 0xFF) {
+            text = new String(bytes, StandardCharsets.UTF_16BE);
+        } else {
+            try {
+                text = StandardCharsets.UTF_8.newDecoder()
+                    .onMalformedInput(CodingErrorAction.REPORT)
+                    .onUnmappableCharacter(CodingErrorAction.REPORT)
+                    .decode(ByteBuffer.wrap(bytes))
+                    .toString();
+            } catch (Exception e) {
+                try {
+                    text = new String(bytes, Charset.forName("GB18030"));
+                } catch (Exception ignored) {
+                    text = new String(bytes, StandardCharsets.UTF_8);
+                }
+            }
+        }
+        if (text.startsWith("\uFEFF")) text = text.substring(1);
+        return text.replace("\r\n", "\n").replace('\r', '\n');
+    }
+
+    JSONObject importScriptBytes(byte[] bytes, String fileName, String sourceURL) throws Exception {
+        return importScript(decodeScriptBytes(bytes), fileName, sourceURL);
+    }
+
     JSONObject importScript(String text, String fileName, String sourceURL) throws Exception {
         if (text == null || text.isEmpty()) throw new IOException("文件为空");
         if (text.getBytes(StandardCharsets.UTF_8).length > MAX_SCRIPT_SIZE) throw new IOException("脚本超过 5 MB");
@@ -175,7 +217,7 @@ final class CustomSourceManager {
             throw new IOException("请输入 http 或 https 链接");
         }
         HttpURLConnection conn = (HttpURLConnection) new URL(trimmed).openConnection();
-        String body;
+        byte[] raw;
         try {
             conn.setRequestMethod("GET");
             conn.setConnectTimeout(15000);
@@ -185,93 +227,30 @@ final class CustomSourceManager {
             int code = conn.getResponseCode();
             if (code < 200 || code >= 300) throw new IOException("下载失败（HTTP " + code + "）");
             try (InputStream is = conn.getInputStream()) {
-                body = readUtf8(is, MAX_SCRIPT_SIZE + 1);
+                raw = readBytes(is, MAX_SCRIPT_SIZE + 1);
             }
         } finally {
             conn.disconnect();
         }
         String path = new URL(trimmed).getPath();
         String fileName = path != null && path.contains("/") ? path.substring(path.lastIndexOf('/') + 1) : "script.js";
-        return importScript(body, fileName, trimmed);
-    }
-
-    synchronized String exportData() throws Exception {
-        JSONObject root = new JSONObject();
-        root.put("format", FORMAT_NAME);
-        root.put("version", 1);
-        JSONArray arr = new JSONArray();
-        for (JSONObject s : sources) {
-            JSONObject item = new JSONObject();
-            item.put("name", s.optString("name", ""));
-            item.put("script", s.optString("script", ""));
-            String url = s.optString("sourceURL", "");
-            if (!url.isEmpty()) item.put("sourceURL", url);
-            item.put("isEnabled", s.optBoolean("isEnabled", true));
-            arr.put(item);
-        }
-        root.put("sources", arr);
-        return root.toString();
-    }
-
-    int importData(String text) throws Exception {
-        String trimmed = text == null ? "" : text.trim();
-        if (trimmed.isEmpty()) throw new IOException("剪贴板里没有音源");
-        if (trimmed.startsWith("{")) {
-            try {
-                JSONObject obj = new JSONObject(trimmed);
-                String fmt = obj.optString("format", "");
-                if (FORMAT_NAME.equals(fmt) || "antunes.custom-sources".equals(fmt)) {
-                    JSONArray arr = obj.optJSONArray("sources");
-                    int count = 0;
-                    if (arr != null) {
-                        for (int i = 0; i < arr.length(); i++) {
-                            JSONObject it = arr.optJSONObject(i);
-                            if (it == null) continue;
-                            try {
-                                upsert(it.optString("script", ""), it.optString("name", ""),
-                                    it.optString("sourceURL", ""), it.optBoolean("isEnabled", true));
-                                count++;
-                            } catch (Exception ignored) {}
-                        }
-                    }
-                    if (count == 0) throw new IOException("不是有效的音源脚本");
-                    loadEnabledAsync();
-                    return count;
-                }
-            } catch (IOException io) {
-                throw io;
-            } catch (Exception ignored) {}
-        }
-        String[] rawLines = trimmed.split("\\r?\\n");
-        List<String> lines = new ArrayList<>();
-        for (String l : rawLines) {
-            String t = l.trim();
-            if (!t.isEmpty()) lines.add(t);
-        }
-        boolean allUrls = !lines.isEmpty();
-        for (String l : lines) {
-            String lo = l.toLowerCase(Locale.ROOT);
-            if (!lo.startsWith("http://") && !lo.startsWith("https://")) { allUrls = false; break; }
-        }
-        if (allUrls) {
-            int count = 0;
-            Exception lastErr = null;
-            for (String l : lines) {
-                try { importOnline(l); count++; } catch (Exception e) { lastErr = e; }
-            }
-            if (count == 0 && lastErr != null) throw lastErr;
-            return count;
-        }
-        JSONObject item = upsert(trimmed, "", "", null);
-        try { ensureRuntime(item.getString("id")); } catch (Exception ignored) {}
-        return 1;
+        return importScriptBytes(raw, fileName, trimmed);
     }
 
     private synchronized JSONObject upsert(String text, String fallbackName, String sourceURL, Boolean isEnabled) throws Exception {
-        if (text == null || text.isEmpty()) throw new IOException("文件为空");
+        if (text == null) throw new IOException("文件为空");
+        if (text.startsWith("\uFEFF")) text = text.substring(1);
+        if (text.isEmpty()) throw new IOException("文件为空");
         if (text.getBytes(StandardCharsets.UTF_8).length > MAX_SCRIPT_SIZE) throw new IOException("脚本超过 5 MB");
-        if (!text.contains("lx")) throw new IOException("不是有效的音源脚本");
+        if (text.indexOf('\0') >= 0) throw new IOException("不是有效的音源脚本");
+        String head = text.trim().toLowerCase(Locale.ROOT);
+        if (head.startsWith("<!doctype html") || head.startsWith("<html")) throw new IOException("不是有效的音源脚本");
         Map<String, String> header = parseHeader(text);
+        boolean recognized = text.contains("lx") || text.contains("LX")
+            || header.containsKey("name")
+            || text.contains("EVENT_NAMES")
+            || text.contains("musicUrl");
+        if (!recognized) throw new IOException("不是有效的音源脚本");
         String name = header.getOrDefault("name", "").trim();
         if (name.isEmpty()) name = (fallbackName != null && !fallbackName.isEmpty()) ? fallbackName : "未命名音源";
         if (name.length() > 48) name = name.substring(0, 48);
@@ -482,8 +461,20 @@ final class CustomSourceManager {
                             String url = rt.musicUrl(p, tok, info);
                             ProbeResult probe = probeAudio(url, durationMs);
                             if (probe.refused) continue;
-                            String served = probe.quality != null ? probe.quality : tokenToAntunesQuality(tok);
-                            boolean isFlac = probe.isFlac || "lossless".equals(served) || "hires".equals(served);
+                            String requested = tokenToAntunesQuality(tok);
+                            String served;
+                            if ("jymaster".equals(requested) && "hires".equals(probe.quality)) {
+                                served = "jymaster";
+                            } else if (("sky".equals(requested) || "jyeffect".equals(requested))
+                                    && ("hires".equals(probe.quality) || "lossless".equals(probe.quality)
+                                        || (probe.isMp4 && probe.bps >= 240_000.0))) {
+                                served = requested;
+                            } else {
+                                served = probe.quality != null ? probe.quality : requested;
+                            }
+                            boolean isFlac = probe.isFlac || (!probe.isMp4 && (
+                                "lossless".equals(served) || "hires".equals(served)
+                                || "jyeffect".equals(served) || "sky".equals(served) || "jymaster".equals(served)));
                             return new ResolvedStream(url, served, scriptName, isFlac);
                         } catch (Exception ignored) {}
                     }
@@ -610,49 +601,82 @@ final class CustomSourceManager {
             .put("typeUrl", new JSONObject());
     }
 
+    private static List<String> tierTokens(String tier) {
+        if ("standard".equals(tier)) return Collections.singletonList("128k");
+        if ("higher".equals(tier) || "exhigh".equals(tier)) return Collections.singletonList("320k");
+        if ("lossless".equals(tier)) return Collections.singletonList("flac");
+        if ("hires".equals(tier)) return Arrays.asList("flac24bit", "hires");
+        if ("jyeffect".equals(tier)) return Arrays.asList("jyeffect", "atmos", "viper_clear", "dolby");
+        if ("sky".equals(tier)) return Arrays.asList("sky", "atmos_plus", "atmos_2", "viper_atmos", "atmos", "dolby");
+        if ("jymaster".equals(tier)) return Arrays.asList("jymaster", "master", "viper_tape");
+        return Collections.singletonList("320k");
+    }
+
+    private static List<String> defaultTokensForTier(String tier) {
+        if ("jymaster".equals(tier)) return Arrays.asList("jymaster", "master");
+        if ("sky".equals(tier)) return Arrays.asList("sky", "atmos_plus");
+        if ("jyeffect".equals(tier)) return Arrays.asList("jyeffect", "atmos");
+        if ("hires".equals(tier)) return Collections.singletonList("flac24bit");
+        if ("lossless".equals(tier)) return Collections.singletonList("flac");
+        if ("higher".equals(tier) || "exhigh".equals(tier)) return Collections.singletonList("320k");
+        return Collections.singletonList("128k");
+    }
+
+    private static List<String> tierLadder(String quality) {
+        if ("jymaster".equals(quality)) return Arrays.asList("jymaster", "sky", "jyeffect", "hires", "lossless", "exhigh", "standard");
+        if ("sky".equals(quality)) return Arrays.asList("sky", "jyeffect", "hires", "lossless", "exhigh", "standard");
+        if ("jyeffect".equals(quality)) return Arrays.asList("jyeffect", "hires", "lossless", "exhigh", "standard");
+        if ("hires".equals(quality)) return Arrays.asList("hires", "lossless", "exhigh", "standard");
+        if ("lossless".equals(quality)) return Arrays.asList("lossless", "exhigh", "standard");
+        if ("higher".equals(quality) || "exhigh".equals(quality)) return Arrays.asList("exhigh", "standard");
+        return Collections.singletonList("standard");
+    }
+
     private static String selectToken(String quality, List<String> declared) {
-        String wanted;
-        if ("standard".equals(quality)) wanted = "128k";
-        else if ("higher".equals(quality) || "exhigh".equals(quality)) wanted = "320k";
-        else if ("lossless".equals(quality)) wanted = "flac";
-        else wanted = "flac24bit";
-        List<String> known = new ArrayList<>();
-        if (declared != null) {
-            for (String t : TOKEN_ORDER) if (declared.contains(t)) known.add(t);
-        }
-        int limit = TOKEN_ORDER.indexOf(wanted);
-        if (known.isEmpty() || limit < 0) return wanted;
-        String best = null;
-        for (String t : known) {
-            if (TOKEN_ORDER.indexOf(t) <= limit) best = t;
-        }
-        return best != null ? best : known.get(0);
+        List<String> chain = tokenChain(quality, declared);
+        return chain.isEmpty() ? "320k" : chain.get(0);
     }
 
     private static List<String> tokenChain(String quality, List<String> declared) {
-        String first = selectToken(quality, declared);
+        List<String> ladder = tierLadder(quality);
         List<String> out = new ArrayList<>();
-        out.add(first);
-        int limit = TOKEN_ORDER.indexOf(first);
-        if (limit > 0) {
-            for (int i = limit - 1; i >= 0; i--) {
-                String t = TOKEN_ORDER.get(i);
-                if (declared == null || declared.isEmpty() || declared.contains(t)) out.add(t);
+        java.util.Set<String> seen = new java.util.HashSet<>();
+        if (declared != null && !declared.isEmpty()) {
+            for (String tier : ladder) {
+                for (String tok : tierTokens(tier)) {
+                    if (declared.contains(tok) && seen.add(tok)) out.add(tok);
+                }
+            }
+            if (!out.isEmpty()) return out;
+            for (String tok : TOKEN_ORDER) {
+                if (declared.contains(tok)) return Collections.singletonList(tok);
+            }
+            return Collections.singletonList(declared.get(0));
+        }
+        for (String tier : ladder) {
+            for (String tok : defaultTokensForTier(tier)) {
+                if (seen.add(tok)) out.add(tok);
             }
         }
         return out;
     }
 
     private static String tokenToAntunesQuality(String tok) {
-        if ("128k".equals(tok)) return "standard";
-        if ("320k".equals(tok)) return "exhigh";
-        if ("flac".equals(tok)) return "lossless";
-        if ("flac24bit".equals(tok)) return "hires";
+        if (tok == null) return "exhigh";
+        String t = tok.toLowerCase(Locale.ROOT);
+        if ("128k".equals(t)) return "standard";
+        if ("320k".equals(t)) return "exhigh";
+        if ("flac".equals(t)) return "lossless";
+        if ("flac24bit".equals(t) || "hires".equals(t)) return "hires";
+        if ("jyeffect".equals(t) || "atmos".equals(t) || "dolby".equals(t) || "viper_clear".equals(t)) return "jyeffect";
+        if ("sky".equals(t) || "atmos_plus".equals(t) || "atmos_2".equals(t) || "viper_atmos".equals(t)) return "sky";
+        if ("jymaster".equals(t) || "master".equals(t) || "viper_tape".equals(t)) return "jymaster";
         return "exhigh";
     }
 
     private static final class ProbeResult {
-        boolean ok, refused, isFlac;
+        boolean ok, refused, isFlac, isMp4;
+        double bps;
         String quality, error;
     }
 
@@ -707,6 +731,7 @@ final class CustomSourceManager {
             double seconds = durationMs / 1000.0;
             if (total > 0 && seconds > 10) {
                 double bps = (total * 8.0) / seconds;
+                out.bps = bps;
                 double minBps = isMp4 ? 48_000.0 : 96_000.0;
                 if (bps < minBps) {
                     out.refused = true;
@@ -718,7 +743,24 @@ final class CustomSourceManager {
                 }
             }
             out.isFlac = isFlac;
-            if (isFlac) out.quality = "lossless";
+            out.isMp4 = isMp4;
+            if (isFlac) {
+                if (read == 42 && (header[4] & 0x7f) == 0 && header[5] == 0 && header[6] == 0 && header[7] == 34) {
+                    long info = 0L;
+                    for (int i = 18; i < 26; i++) {
+                        info = (info << 8) | (header[i] & 0xFFL);
+                    }
+                    long sampleRate = (info >>> 44);
+                    long bitDepth = ((info >>> 36) & 31L) + 1L;
+                    if (sampleRate > 0) {
+                        out.quality = (sampleRate > 48_000L || bitDepth > 16L) ? "hires" : "lossless";
+                    } else {
+                        out.quality = "lossless";
+                    }
+                } else {
+                    out.quality = "lossless";
+                }
+            }
             out.ok = true;
             return out;
         } catch (Exception e) {
@@ -809,6 +851,22 @@ final class CustomSourceManager {
                     wv.setWebViewClient(new WebViewClient() {
                         @Override public void onPageFinished(WebView view, String url) {
                             pageReady.complete(null);
+                        }
+                        @Override public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
+                            Log.w("Antunes", "CustomSource runtime render process gone, didCrash=" + (detail != null && detail.didCrash()));
+                            ready = false;
+                            IOException err = new IOException("音源运行环境已重置");
+                            pageReady.completeExceptionally(err);
+                            initFuture.completeExceptionally(err);
+                            for (CompletableFuture<String> f : pendingCalls.values()) {
+                                f.completeExceptionally(err);
+                            }
+                            pendingCalls.clear();
+                            if (ScriptRuntime.this.webView == view) {
+                                ScriptRuntime.this.webView = null;
+                            }
+                            try { view.destroy(); } catch (Exception ignored) {}
+                            return true;
                         }
                     });
                     this.webView = wv;
@@ -1114,7 +1172,7 @@ final class CustomSourceManager {
         return sb.toString();
     }
 
-    private static byte[] readBytes(InputStream is, int maxBytes) throws IOException {
+    static byte[] readBytes(InputStream is, int maxBytes) throws IOException {
         ByteArrayOutputStream bos = new ByteArrayOutputStream();
         byte[] buf = new byte[8192];
         int n, total = 0;
@@ -1124,10 +1182,6 @@ final class CustomSourceManager {
             bos.write(buf, 0, n);
         }
         return bos.toByteArray();
-    }
-
-    private static String readUtf8(InputStream is, int maxBytes) throws IOException {
-        return new String(readBytes(is, maxBytes), StandardCharsets.UTF_8);
     }
 
     private static final String LX_PRELOAD_JS =

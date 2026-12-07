@@ -2,13 +2,11 @@ import Accelerate
 import AVFoundation
 import Combine
 import Foundation
-#if os(iOS)
 import MediaToolbox
-#endif
 
 /// Real-time band levels pulled out of the playing audio.
 ///
-#if os(macOS)
+#if os(macOS) && LEGACY_MAC_AUDIO_SPECTRUM
 /// `PlaybackEngine` hands us every buffer of its final mixed output (see
 /// `setOutputSampleSink`) and we run a small FFT over it. That callback is a
 /// real-time audio thread: everything it touches below is preallocated,
@@ -37,7 +35,7 @@ final class AudioSpectrum: ObservableObject {
     /// too, so it stays outside the actor's isolation.
     nonisolated static let bandCount = 4
 
-    #if os(macOS)
+    #if os(macOS) && LEGACY_MAC_AUDIO_SPECTRUM
     /// One store for the life of the process: the engine's tap is installed
     /// once on a mixer that never goes away, so — unlike a per-item player tap —
     /// there is no outgoing analyzer to leave writing over the new track. It is
@@ -89,7 +87,7 @@ final class AudioSpectrum: ObservableObject {
     }
 
 
-    #if os(macOS)
+    #if os(macOS) && LEGACY_MAC_AUDIO_SPECTRUM
     /// One buffer of the engine's final output. Called on a real-time audio
     /// thread — allocates nothing, locks nothing, hops no actor.
     nonisolated func ingest(_ buffer: AVAudioPCMBuffer) {
@@ -121,7 +119,7 @@ final class AudioSpectrum: ObservableObject {
     /// bars hold still instead of falling back while the answer is unknown.
     func beginPreparing() {
         tapState = .preparing
-        #if os(macOS)
+        #if os(macOS) && LEGACY_MAC_AUDIO_SPECTRUM
         store.reset()
         #else
         store = SpectrumStore()
@@ -149,7 +147,7 @@ final class AudioSpectrum: ObservableObject {
 
 // MARK: - Lock-free store shared with the audio thread
 
-#if os(macOS)
+#if os(macOS) && LEGACY_MAC_AUDIO_SPECTRUM
 /// Backing storage for the tap. Read by `AudioSpectrum` on the main actor and
 /// written from the engine's audio thread; every field it exposes is a plain
 /// `Float` slot, so a torn read costs at most one slightly stale bar.
@@ -180,7 +178,7 @@ private final class SpectrumStore: @unchecked Sendable {
     private let magnitudes: UnsafeMutablePointer<Float>
     private let fftSetup: FFTSetup?
 
-    #if os(macOS)
+    #if os(macOS) && LEGACY_MAC_AUDIO_SPECTRUM
     /// Source format, learned from the buffers themselves.
     #else
     /// Source format, learned in the tap's prepare callback.
@@ -271,7 +269,7 @@ private final class SpectrumStore: @unchecked Sendable {
 
     // MARK: Tap plumbing
 
-    #if os(macOS)
+    #if os(macOS) && LEGACY_MAC_AUDIO_SPECTRUM
     /// Analyze one buffer from the engine's mixer tap.
     ///
     /// The mixer hands us non-interleaved float in practice; `process` reads the

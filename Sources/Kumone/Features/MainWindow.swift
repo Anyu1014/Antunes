@@ -51,6 +51,7 @@ struct MainWindow: View {
         switch selection {
         case .home: hidden = !settings.showHome
         case .explore: hidden = !settings.showExplore
+        case .fm: hidden = !settings.showFM
         case .search: hidden = !settings.showSearch
         default: hidden = false
         }
@@ -400,6 +401,8 @@ struct MainWindow: View {
             DailySongsView()
         case .recents:
             RecentsView()
+        case .listeningRank:
+            ListeningRankView()
         case .collections:
             CollectionsView()
         case .cloud:

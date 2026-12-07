@@ -306,7 +306,7 @@ final class ShortcutManager: ObservableObject {
             case .previousTrack:
                 player.previous()
             case .cycleQueueOrder:
-                player.cycleQueueOrder()
+                player.toggleShuffle()
             case .cycleRepeatMode:
                 player.cycleRepeatMode()
             case .toggleLike:

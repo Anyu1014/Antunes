@@ -26,12 +26,12 @@ function platformSource(source, ios) {
 
 const settings = read('Features/Pages/SettingsView.swift');
 assert.doesNotMatch(platformSource(settings, true), /灰色歌曲解锁|AudioSourceID\.allCases/, 'iOS still exposes gray-track unlock');
-assert.match(platformSource(settings, false), /灰色歌曲解锁/);
-assert.match(platformSource(settings, false), /AudioSourceID\.allCases/);
+assert.doesNotMatch(platformSource(settings, false), /灰色歌曲解锁|AudioSourceID\.allCases/);
 
 const prefs = read('Core/Storage/SettingsManager.swift');
 assert.match(platformSource(prefs, true), /var canResolveUnblockedTracks: Bool \{\s*false\s*\}/);
-assert.match(platformSource(prefs, false), /enableUnblock && !enabledAudioSourceIDs\.isEmpty/);
+assert.match(platformSource(prefs, false), /var canResolveUnblockedTracks: Bool \{\s*false\s*\}/);
+assert.doesNotMatch(platformSource(read('Core/Player/PlayerService.swift'), false), /UnblockService\.resolve/);
 const sync = read('Core/Sync/SyncedPreferences.swift');
 assert.doesNotMatch(platformSource(sync, true), /Keys\.unblock|enabledAudioSourceIDs|enableUnblock/);
 assert.match(platformSource(sync, false), /enableUnblock = value/);
@@ -42,7 +42,7 @@ const player = read('Core/Player/PlayerServiceIOS.swift');
 assert.doesNotMatch(player, /UnblockService|resolveAndLoadUnblocked|unblockSource|\.unblock\(/);
 const cacheAllowsUnblock = [...player.matchAll(/allowsUnblock:\s*(\w+)/g)].map(match => match[1]);
 assert.deepEqual(cacheAllowsUnblock, ['false', 'false', 'false', 'false'], 'only original-source cache and prefetch are allowed');
-for (const normalPath of [/MusicAPI\.songURLRetrying/, /acquireOfflineLease/, /source: \.origin/, /VIP 歌曲，当前为试听片段/, /CDNHost\.failover/, /guard let url = resolvedURL else \{\s*handleUnplayable\(track\)/]) {
+for (const normalPath of [/MusicAPI\.songURL\(ids:/, /acquireOfflineLease/, /VIP 歌曲，当前为试听片段/, /CDNHost\.failover/, /guard let url = resolvedURL else \{[\s\S]*?handleUnplayable\(track\)/]) {
     assert.match(player, normalPath);
 }
-console.log('IOS_GRAY_UNLOCK: UI=removed; resolution=official-only; cache/prefetch=official-only; policy=not synced on iOS; macOS=preserved; PASS');
+console.log('IOS_GRAY_UNLOCK: UI=removed; resolution=official-only; cache/prefetch=official-only; policy=not synced on iOS; macOS=removed; PASS');

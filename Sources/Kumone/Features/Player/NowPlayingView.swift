@@ -44,20 +44,20 @@ struct NowPlayingView: View {
             ZStack {
                 backdrop
 
+                #if os(macOS)
+                landscapeImmersiveLayout(size: geo.size)
+                #else
                 if isCompact {
                     compactLayout(size: geo.size)
                 } else {
-                    #if os(iOS)
                     switch settings.landscapeNowPlayingStyle {
                     case .classic:
                         regularLayout(size: geo.size)
                     case .immersive:
                         landscapeImmersiveLayout(size: geo.size)
                     }
-                    #else
-                    regularLayout(size: geo.size)
-                    #endif
                 }
+                #endif
             }
             // Pin to the screen width so an intrinsically-wide child can never
             // stretch the ZStack and push the corner overlays off-screen.
@@ -298,7 +298,6 @@ struct NowPlayingView: View {
         .padding(.vertical, size.height < 500 ? 24 : 40)
     }
 
-    #if os(iOS)
     /// Reference layout: cover and transport at left, lyrics or comments at right.
     private func landscapeImmersiveLayout(size: CGSize) -> some View {
         let gap = min(26, max(12, size.height * 0.06))
@@ -382,7 +381,6 @@ struct NowPlayingView: View {
         }
         .accessibilityIdentifier("landscapeTransportRow")
     }
-    #endif
 
     @ViewBuilder
     private func compactLayout(size: CGSize) -> some View {
@@ -904,6 +902,30 @@ struct NowPlayingView: View {
                     VIPBadge()
                 }
             }
+            #if os(macOS)
+            if let track = player.currentTrack {
+                HStack {
+                    PlaybackSourceMenu()
+                    Menu {
+                    ForEach(LyricsSourcePreference.allCases) { source in
+                        Button {
+                            player.selectLyricsSource(source, for: track)
+                        } label: {
+                            if FallbackLyricsService.source(for: track.id) == source {
+                                Label(source.title, systemImage: "checkmark")
+                            } else {
+                                Text(source.title)
+                            }
+                        }
+                    }
+                } label: {
+                    Label("歌词来源", systemImage: "text.quote")
+                        .font(.caption)
+                }
+                    .menuIndicator(.hidden)
+                }
+            }
+            #endif
             if let track = player.currentTrack {
                 NowPlayingTrackDestinationLinks(
                     track: track,
@@ -995,12 +1017,8 @@ struct NowPlayingView: View {
                     tint: queueOrderIsActive ? Theme.accent : nil,
                     action: cycleQueueOrder
                 )
-                #if os(macOS)
-                .accessibilityLabel(player.queueOrder.controlHelp)
-                #else
                 .accessibilityLabel("随机播放")
                 .accessibilityAddTraits(player.shuffleEnabled ? .isSelected : [])
-                #endif
                 .frame(maxWidth: .infinity)
                 circleButton(icon: "backward.fill", size: 16) {
                     player.previous()
@@ -1079,11 +1097,7 @@ struct NowPlayingView: View {
     /// `listed → shuffled → autoMix`; iOS has no AutoMix and toggles shuffle.
 
     private var queueOrderIcon: String {
-        #if os(macOS)
-        player.queueOrder.symbolName
-        #else
         "shuffle"
-        #endif
     }
 
     /// Spoken state of the repeat button, which cycles three modes.
@@ -1096,19 +1110,11 @@ struct NowPlayingView: View {
     }
 
     private var queueOrderIsActive: Bool {
-        #if os(macOS)
-        player.queueOrder != .listed
-        #else
         player.shuffleEnabled
-        #endif
     }
 
     private func cycleQueueOrder() {
-        #if os(macOS)
-        player.cycleQueueOrder()
-        #else
         player.toggleShuffle()
-        #endif
     }
 
     private func circleButton(icon: String, size: CGFloat,
@@ -1227,8 +1233,8 @@ struct LyricMainText: View {
                 words: words,
                 size: size,
                 weight: weight,
-                alignment: alignment,
                 color: highlightColor,
+                alignment: alignment,
                 playing: player.isPlaying && windowVisibility.isVisible
             )
             #else
@@ -1497,6 +1503,16 @@ private struct CompactTrackHeader: View {
     var onOpenSoundEffects: (() -> Void)? = nil
     var onToggleVolume: (() -> Void)? = nil
 
+    private var currentPlayModeTitle: String {
+        if player.repeatMode == .one { return "单曲循环" }
+        return player.shuffleEnabled ? "随机播放" : "列表循环"
+    }
+
+    private var currentPlayModeIcon: String {
+        if player.repeatMode == .one { return "repeat.1" }
+        return player.shuffleEnabled ? "shuffle" : "repeat"
+    }
+
     var body: some View {
         HStack(spacing: ImmersiveArtworkTransition.compactHeaderSpacing) {
             Color.clear
@@ -1555,8 +1571,6 @@ private struct CompactTrackHeader: View {
                     .accessibilityIdentifier("immersiveFavoriteButton")
 
                     Menu {
-                        TrackDownloadActions(track: track, showsIcons: true)
-                        TrackBlacklistMenu(track: track, showsIcons: true)
                         SongCommentsMenuButton(track: track, showsIcons: true) {
                             commentsTrack = track
                         }
@@ -1578,6 +1592,7 @@ private struct CompactTrackHeader: View {
                         } label: {
                             Label("歌词来源", systemImage: "text.quote")
                         }
+                        TrackDownloadActions(track: track, showsIcons: true)
                         Divider()
                         Button {
                             player.addToPlayNext(track)
@@ -1602,35 +1617,44 @@ private struct CompactTrackHeader: View {
                             }
                         }
 
-                        Button {
-                            player.toggleShuffle()
-                        } label: {
-                            Label(
-                                player.shuffleEnabled ? "关闭随机播放" : "随机播放",
-                                systemImage: "shuffle"
-                            )
-                        }
-
-                        Button {
-                            player.repeatMode = player.repeatMode == .all ? .off : .all
-                        } label: {
-                            Label("列表循环", systemImage: "repeat")
-                        }
-
-                        Button {
-                            player.repeatMode = player.repeatMode == .one ? .off : .one
-                        } label: {
-                            Label("单曲循环", systemImage: "repeat.1")
-                        }
-
-                        if let onToggleVolume {
+                        Menu {
                             Button {
-                                onToggleVolume()
+                                if player.repeatMode == .one { player.repeatMode = .all }
+                                if !player.shuffleEnabled { player.toggleShuffle() }
                             } label: {
-                                Label("音量", systemImage: "speaker.wave.2")
+                                if player.repeatMode != .one && player.shuffleEnabled {
+                                    Label("随机播放", systemImage: "checkmark")
+                                } else {
+                                    Label("随机播放", systemImage: "shuffle")
+                                }
                             }
+
+                            Button {
+                                if player.shuffleEnabled { player.toggleShuffle() }
+                                player.repeatMode = .all
+                            } label: {
+                                if player.repeatMode != .one && !player.shuffleEnabled {
+                                    Label("列表循环", systemImage: "checkmark")
+                                } else {
+                                    Label("列表循环", systemImage: "repeat")
+                                }
+                            }
+
+                            Button {
+                                if player.shuffleEnabled { player.toggleShuffle() }
+                                player.repeatMode = .one
+                            } label: {
+                                if player.repeatMode == .one {
+                                    Label("单曲循环", systemImage: "checkmark")
+                                } else {
+                                    Label("单曲循环", systemImage: "repeat.1")
+                                }
+                            }
+                        } label: {
+                            Label(currentPlayModeTitle, systemImage: currentPlayModeIcon)
                         }
 
+                        TrackBlacklistMenu(track: track, showsIcons: true)
                         SleepTimerMenu(player: player)
 
                         Divider()
@@ -2294,8 +2318,6 @@ private struct MinimalTrackInfoRow: View {
 
     private func moreMenu(for track: Track) -> some View {
         Menu {
-            TrackDownloadActions(track: track, showsIcons: true)
-            TrackBlacklistMenu(track: track, showsIcons: true)
             SongCommentsMenuButton(track: track, showsIcons: true) {
                 commentsTrack = track
             }
@@ -2317,6 +2339,7 @@ private struct MinimalTrackInfoRow: View {
             } label: {
                 Label("歌词来源", systemImage: "text.quote")
             }
+            TrackDownloadActions(track: track, showsIcons: true)
             Divider()
             Button {
                 airPlayRequest += 1
@@ -2339,6 +2362,7 @@ private struct MinimalTrackInfoRow: View {
             Divider()
 
             #if os(iOS)
+            TrackBlacklistMenu(track: track, showsIcons: true)
             SleepTimerMenu(player: player)
 
             Divider()
@@ -2474,6 +2498,8 @@ private struct MinimalTransportControls: View {
 struct NowPlayingScrubber: View {
     @EnvironmentObject private var player: PlayerService
     @EnvironmentObject private var settings: SettingsManager
+    @ObservedObject private var playbackSources = PlaybackSources.shared
+    @ObservedObject private var customSourceStore = CustomSourceStore.shared
 
     @State private var isDragging = false
     @State private var dragProgress: Double = 0
@@ -2499,19 +2525,102 @@ struct NowPlayingScrubber: View {
     /// - 借源 / 跨平台在线：实际音源平台 + 实际音质
     /// - 当前平台在线：实际音质
     /// 仅当在线播放的实际档位**低于**所选档位（发生降质）时才附加「↓」。
+    private static func rawTierRank(_ q: AudioQuality) -> Int {
+        switch q {
+        case .standard: return 0
+        case .higher: return 1
+        case .exhigh: return 2
+        case .lossless: return 3
+        case .hires: return 4
+        case .jyeffect, .sky: return 5
+        case .jymaster: return 6
+        }
+    }
+
+    private static func options(forPlatform platform: MusicPlatform) -> [(quality: AudioQuality, label: String)] {
+        switch platform {
+        case .netease:
+            return [
+                (.standard, "标准"), (.exhigh, "极高"), (.lossless, "无损"),
+                (.hires, "Hi-Res"), (.jyeffect, "高清环绕声"), (.sky, "沉浸环绕声"), (.jymaster, "超清母带")
+            ]
+        case .qq:
+            return [
+                (.standard, "标准"), (.exhigh, "HQ 高品质"), (.lossless, "SQ 无损"),
+                (.hires, "Hi-Res"), (.sky, "臻品全景声"), (.jymaster, "臻品母带 2.0")
+            ]
+        case .kugou, .qishui:
+            return [(.standard, "标准"), (.exhigh, "极高"), (.lossless, "无损"), (.hires, "Hi-Res")]
+        case .bodian:
+            return [(.standard, "标准"), (.exhigh, "极高"), (.lossless, "无损")]
+        }
+    }
+
+    private func customSourceOptions(scriptName: String?) -> [(quality: AudioQuality, label: String)] {
+        let enabled = customSourceStore.enabledSources
+        let matched = scriptName.flatMap { name in
+            let exact = enabled.filter { $0.name == name }
+            return exact.isEmpty ? nil : exact
+        } ?? enabled
+        var supported = Set<AudioQuality>()
+        for source in matched {
+            if let caps = source.capabilities {
+                for tokens in caps.values {
+                    for tok in tokens {
+                        supported.insert(CustomSourceResolver.quality(forToken: tok))
+                    }
+                }
+            }
+        }
+        let all = Self.options(forPlatform: .netease)
+        if supported.isEmpty { return all }
+        let filtered = all.filter { supported.contains($0.quality) }
+        return filtered.isEmpty ? all : filtered
+    }
+
+    private var activeQualityContext: (header: String, options: [(quality: AudioQuality, label: String)]) {
+        let mode = playbackSources.mode
+        #if os(iOS)
+        if player.playingOffline {
+            return ("本地下载 · 播放来源：\(mode.title)", Self.options(forPlatform: Theme.activePlatform))
+        }
+        if let tag = player.borrowedPlatform {
+            switch tag {
+            case "网易云": return ("播放来源：\(mode.title) · 网易云音乐", Self.options(forPlatform: .netease))
+            case "QQ音乐": return ("播放来源：\(mode.title) · QQ 音乐", Self.options(forPlatform: .qq))
+            case "酷狗": return ("播放来源：\(mode.title) · 酷狗音乐", Self.options(forPlatform: .kugou))
+            case "汽水": return ("播放来源：\(mode.title) · 汽水音乐", Self.options(forPlatform: .qishui))
+            case "波点": return ("播放来源：\(mode.title) · 波点音乐", Self.options(forPlatform: .bodian))
+            default: return ("播放来源：\(mode.title) · \(tag)", customSourceOptions(scriptName: tag))
+            }
+        }
+        #endif
+        if mode == .custom {
+            let first = customSourceStore.enabledSources.first?.name
+            let header = first.map { "播放来源：自定义音源 · \($0)" } ?? "播放来源：自定义音源"
+            return (header, customSourceOptions(scriptName: nil))
+        }
+        return ("播放来源：\(mode.title) · \(Theme.activePlatform.displayName)", Self.options(forPlatform: Theme.activePlatform))
+    }
+
     private var currentQualityName: String {
+        let rawSelected: AudioQuality = settings.audioQuality == .higher ? .exhigh : settings.audioQuality
         let selected = settings.audioQuality.normalized
-        let served = player.servedQuality.flatMap(AudioQuality.init(rawValue:))?.normalized
+        let servedRaw = player.servedQuality.flatMap(AudioQuality.init(rawValue:))
+        let served = servedRaw?.normalized
         let effective = served ?? selected
+        #if os(iOS)
         if player.playingOffline {
             return "本地 " + effective.displayName
         }
-        let name: String
         if let tag = player.borrowedPlatform {
-            name = tag + " " + Self.platformQualityName(tag: tag, quality: effective)
-        } else {
-            name = effective.displayName
+            let actual = servedRaw ?? rawSelected
+            let name = tag + " " + Self.platformQualityName(tag: tag, quality: actual)
+            if let servedRaw, Self.rawTierRank(servedRaw) < Self.rawTierRank(rawSelected) { return name + " ↓" }
+            return name
         }
+        #endif
+        let name = effective.displayName
         if let served, served.tierRank < selected.tierRank { return name + " ↓" }
         return name
     }
@@ -2549,17 +2658,24 @@ struct NowPlayingScrubber: View {
     }
 
     private var qualityPicker: some View {
-        Menu {
-            ForEach(AudioQuality.selectable) { quality in
-                Button {
-                    guard settings.audioQuality.normalized != quality else { return }
-                    settings.audioQuality = quality
-                    player.reloadCurrentTrackForQualityChange()
-                } label: {
-                    if settings.audioQuality.normalized == quality {
-                        Label(quality.displayName, systemImage: "checkmark")
-                    } else {
-                        Text(quality.displayName)
+        let ctx = activeQualityContext
+        let rawSelected: AudioQuality = settings.audioQuality == .higher ? .exhigh : settings.audioQuality
+        let checkedQuality = ctx.options.first(where: { $0.quality == rawSelected })?.quality
+            ?? ctx.options.last(where: { Self.rawTierRank($0.quality) <= Self.rawTierRank(rawSelected) })?.quality
+            ?? ctx.options.first?.quality
+        return Menu {
+            Section(ctx.header) {
+                ForEach(ctx.options, id: \.quality) { item in
+                    Button {
+                        guard settings.audioQuality != item.quality else { return }
+                        settings.audioQuality = item.quality
+                        player.reloadCurrentTrackForQualityChange()
+                    } label: {
+                        if checkedQuality == item.quality {
+                            Label(item.label, systemImage: "checkmark")
+                        } else {
+                            Text(item.label)
+                        }
                     }
                 }
             }
@@ -2729,7 +2845,6 @@ struct MiniLyricsView: View {
     }
 }
 
-#if os(iOS)
 private struct PlaybackSourceMenu: View {
     @ObservedObject private var playbackSources = PlaybackSources.shared
     @EnvironmentObject private var player: PlayerService
@@ -2755,4 +2870,3 @@ private struct PlaybackSourceMenu: View {
         }
     }
 }
-#endif

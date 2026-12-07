@@ -116,12 +116,7 @@ final class SyncService: ObservableObject {
             player.$repeatMode.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
             player.$isFMMode.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
         ]
-        #if os(macOS)
-            playbackChanges.append(player.$queueOrder.removeDuplicates().map { _ in () }.eraseToAnyPublisher())
-            playbackChanges.append(player.$autoMixQueue.map { _ in () }.eraseToAnyPublisher())
-        #else
-            playbackChanges.append(player.$shuffleEnabled.removeDuplicates().map { _ in () }.eraseToAnyPublisher())
-        #endif
+        playbackChanges.append(player.$shuffleEnabled.removeDuplicates().map { _ in () }.eraseToAnyPublisher())
         let account = AccountStore.shared
         Publishers.MergeMany(playbackChanges).sink { [weak self] in
             self?.scheduleSync(SyncRequest(publicationDomains: [.playback]))

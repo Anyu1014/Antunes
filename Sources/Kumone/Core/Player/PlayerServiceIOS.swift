@@ -1,9 +1,11 @@
-#if os(iOS)
+#if os(iOS) || os(macOS)
 import Combine
 import AVFoundation
 import Foundation
 import OSLog
+#if os(iOS)
 import UIKit
+#endif
 
 enum RepeatMode: String, CaseIterable {
     case off, all, one
@@ -188,7 +190,9 @@ final class PlayerService: ObservableObject {
     private var flacPlayer: FLACFilePlayer?
 
     private var flacTimer: DispatchSourceTimer?
+    #if os(iOS)
     private var backgroundTransitionTask: UIBackgroundTaskIdentifier = .invalid
+    #endif
     private var lastPlaybackCheckpoint = ContinuousClock.now
 
     /// Live playback position straight from the player, for smooth per-frame
@@ -370,7 +374,9 @@ final class PlayerService: ObservableObject {
             let options = AVAudioSession.InterruptionOptions(rawValue: optionsValue)
             guard wasPlayingBeforeInterruption, options.contains(.shouldResume) else { return }
             wasPlayingBeforeInterruption = false
+            #if os(iOS)
             try? AVAudioSession.sharedInstance().setActive(true)
+            #endif
             isPlaying = true
             if let flacPlayer {
                 flacPlayer.play()
@@ -845,6 +851,7 @@ final class PlayerService: ObservableObject {
     private var attemptedPlaybackSources: Set<String> = []
     private var playingAlternateSource = false
 
+    #if os(iOS)
     private func beginBackgroundTransitionTask() {
         endBackgroundTransitionTask()
         backgroundTransitionTask = UIApplication.shared.beginBackgroundTask(withName: "com.antunes.track-transition") { [weak self] in
@@ -860,6 +867,11 @@ final class PlayerService: ObservableObject {
         backgroundTransitionTask = .invalid
         UIApplication.shared.endBackgroundTask(task)
     }
+
+    #else
+    private func beginBackgroundTransitionTask() {}
+    private func endBackgroundTransitionTask() {}
+    #endif
 
     private func startPlaying(_ track: Track,
                               localLease: OfflinePlaybackLease? = nil, resumeAt: TimeInterval = 0) {
@@ -1104,7 +1116,8 @@ final class PlayerService: ObservableObject {
         let active = AccountStore.shared.activePlatform
         // 若启用了自定义音源脚本，在「自动」或「自定义音源」模式下优先尝试自定义音源（与 Coda 一致）。
         if mode.allowsCustom, CustomSourceStore.shared.hasEnabledSources {
-            let wanted = SettingsManager.shared.audioQuality.normalized
+            let rawQuality = SettingsManager.shared.audioQuality
+            let wanted: AudioQuality = rawQuality == .higher ? .exhigh : rawQuality
             if let resolved = await CustomSourceResolver.resolve(track: track, quality: wanted),
                generation == resolveGeneration, settings.mode == mode {
                 playingAlternateSource = true
@@ -1190,7 +1203,7 @@ final class PlayerService: ObservableObject {
             let client = MusicClient(configuration: configuration, persistsCookies: false)
             client.setCookies(account.credentials)
             let result = try await MusicAPI.search(query, type: .songs, limit: 10, useActivePlatform: false, using: client)
-            guard let song = result.songs?.first(where: { PlaybackSources.matches(track, $0) }),
+            guard let song = result.songs?.first(where: { PlaybackTrackMatch.matches(track, $0) }),
                   let response = try await MusicAPI.songURL(ids: [song.id], level: wantedLevel, using: client, useActivePlatform: false).first,
                   response.freeTrialInfo == nil, response.code == 200, let url = response.url else { return nil }
             source = (url, response.servedQualityLevel(forRequested: wantedLevel))
@@ -1200,7 +1213,7 @@ final class PlayerService: ObservableObject {
         case .kugou:
             let api = KugouMusicAPI(playbackCredentials: account.credentials)
             let songs = try await api.searchSongs(keyword: query, limit: 10)
-            guard let song = songs.first(where: { PlaybackSources.matches(track, title: $0.name, artist: $0.artists,
+            guard let song = songs.first(where: { PlaybackTrackMatch.matches(track, title: $0.name, artist: $0.artists,
                                                                            durationMS: $0.duration * 1_000) }),
                   let result = try await api.songURLResult(song: song, quality: providerQuality) else { return nil }
             source = (result.url, result.quality?.rawValue ?? "standard")
@@ -1208,7 +1221,7 @@ final class PlayerService: ObservableObject {
             let api = BodianMusicAPI()
             try api.restore(account.credentials)
             let songs = try await api.searchSongs(keyword: query, limit: 10, offset: 0).songs
-            guard let reference = songs.first(where: { PlaybackSources.matches(track, title: $0.name, artist: $0.artists,
+            guard let reference = songs.first(where: { PlaybackTrackMatch.matches(track, title: $0.name, artist: $0.artists,
                                                                                 durationMS: $0.duration * 1_000) })?.bodian else { return nil }
             let result = try await api.playback(reference, quality: wantedQuality)
             source = (result.url, result.quality.rawValue)
@@ -1227,7 +1240,7 @@ final class PlayerService: ObservableObject {
             group.cancelAll()
             return first
         }
-        guard let duration, PlaybackSources.matches(track, title: track.name, artist: track.artistNames,
+        guard let duration, PlaybackTrackMatch.matches(track, title: track.name, artist: track.artistNames,
                                                      durationMS: duration * 1_000) else { return nil }
         return (url, source.1, duration)
     }
@@ -1348,7 +1361,9 @@ final class PlayerService: ObservableObject {
         }
 
         do {
+            #if os(iOS)
             try? AVAudioSession.sharedInstance().setActive(true)
+            #endif
             let player = FLACFilePlayer()
             player.onEnded = { [weak self] in self?.handleItemEnded() }
             player.onReadyToPlay = { [weak self] in
@@ -1387,7 +1402,9 @@ final class PlayerService: ObservableObject {
         stopFLAC()
         replacePlaybackLeases()
 
+        #if os(iOS)
         try? AVAudioSession.sharedInstance().setActive(true)
+        #endif
         let player = FLACFilePlayer()
         player.onEnded = { [weak self] in self?.handleItemEnded() }
         player.onReadyToPlay = { [weak self] in

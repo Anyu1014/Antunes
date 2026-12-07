@@ -6,6 +6,7 @@ import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.graphics.ImageDecoder;
 import android.os.*;
+import android.util.Log;
 import android.view.*;
 import android.webkit.*;
 import org.json.*;
@@ -27,6 +28,8 @@ public class MainActivity extends Activity {
     final ExecutorService network=Executors.newFixedThreadPool(4);
     final Handler ui=new Handler(Looper.getMainLooper());
     boolean destroyed=false;
+    private int renderCrashCount=0;
+    private boolean safeNoBlur=false;
     private Object backInvokedCallback;
     private static final int PLAYLIST_COVER_REQUEST=42;
     private static final int CUSTOM_SOURCE_PICK_REQUEST=43;
@@ -50,20 +53,46 @@ public class MainActivity extends Activity {
             }
             playbackSources.setScope(currentPlaybackScope());
         }catch(Exception e){new AlertDialog.Builder(this).setMessage("登录存储读取失败，请重启后重试。原有数据已保留。").setPositiveButton("关闭",(d,w)->finish()).show();return;}
+        safeNoBlur=getSharedPreferences("ui_guard",MODE_PRIVATE).getBoolean("no_blur",false);
         getWindow().setStatusBarColor(Color.TRANSPARENT);getWindow().setNavigationBarColor(Color.TRANSPARENT);
         getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_LAYOUT_STABLE|View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN|View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION|View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR|View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR);
-        getWindow().setNavigationBarContrastEnforced(false);
+        try{getWindow().setNavigationBarContrastEnforced(false);}catch(Throwable ignored){}
         rootContainer=new android.widget.FrameLayout(this);
-        web=new WebView(this);
-        rootContainer.addView(web,new android.widget.FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,ViewGroup.LayoutParams.MATCH_PARENT));
         setContentView(rootContainer);
-        web.setBackgroundColor(Color.WHITE);
-        WebSettings settings=web.getSettings();settings.setJavaScriptEnabled(true);settings.setDomStorageEnabled(true);
+        rootContainer.setOnApplyWindowInsetsListener((v,wi)->{applySafeAreaInsets(wi);return wi;});
+        initMainWebView();
+        if(Build.VERSION.SDK_INT>=Build.VERSION_CODES.TIRAMISU){
+            registerReceiver(playback,new IntentFilter(PlaybackService.EVENT),RECEIVER_NOT_EXPORTED);
+        }else{
+            registerReceiver(playback,new IntentFilter(PlaybackService.EVENT));
+        }
+        if(Build.VERSION.SDK_INT>=Build.VERSION_CODES.TIRAMISU){
+            android.window.OnBackInvokedCallback cb=this::handleSystemBack;
+            backInvokedCallback=cb;
+            getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
+                android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT,cb);
+        }
+        web.loadUrl("https://app.kumone.local/");
+        ui.post(tick);
+    }
+    private void initMainWebView(){
+        if(destroyed||rootContainer==null)return;
+        if(web!=null){
+            try{
+                rootContainer.removeView(web);
+                web.removeJavascriptInterface("KumoneNative");
+                web.destroy();
+            }catch(Exception ignored){}
+            web=null;
+        }
+        WebView w=new WebView(this);
+        w.setBackgroundColor(Color.WHITE);
+        WebSettings settings=w.getSettings();settings.setJavaScriptEnabled(true);settings.setDomStorageEnabled(true);
         settings.setAllowFileAccess(false);settings.setAllowContentAccess(false);settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
         settings.setMediaPlaybackRequiresUserGesture(true);settings.setSupportMultipleWindows(false);
         WebView.setWebContentsDebuggingEnabled(BuildConfig.DEBUG);
-        web.addJavascriptInterface(new Bridge(),"KumoneNative");
-        web.setWebViewClient(new WebViewClient(){
+        w.addJavascriptInterface(new Bridge(),"KumoneNative");
+        w.setWebViewClient(new WebViewClient(){
             @Override public boolean shouldOverrideUrlLoading(WebView view,WebResourceRequest req){return !"app.kumone.local".equals(req.getUrl().getHost());}
             @Override public WebResourceResponse shouldInterceptRequest(WebView view,WebResourceRequest req){
                 if(!"app.kumone.local".equals(req.getUrl().getHost()))return null;
@@ -79,21 +108,78 @@ public class MainActivity extends Activity {
                 }catch(Exception e){return empty(404);}
             }
             @Override public void onPageFinished(WebView view,String url){
-                android.graphics.Insets insets=getWindow().getDecorView().getRootWindowInsets().getInsets(WindowInsets.Type.systemBars());
-                float density=getResources().getDisplayMetrics().density;
-                web.evaluateJavascript("document.documentElement.style.setProperty('--safe-top','"+insets.top/density+"px');document.documentElement.style.setProperty('--safe-bottom','"+insets.bottom/density+"px');",null);
+                applySafeAreaInsets(null);
+                if(safeNoBlur&&web!=null){
+                    web.evaluateJavascript("document.documentElement.classList.add('safe-no-blur');",null);
+                }
                 emitState();
             }
+            @Override public boolean onRenderProcessGone(WebView view,RenderProcessGoneDetail detail){
+                Log.e("Antunes","Main WebView render process gone, didCrash="+(detail!=null&&detail.didCrash()));
+                if(destroyed)return true;
+                renderCrashCount++;
+                safeNoBlur=true;
+                getSharedPreferences("ui_guard",MODE_PRIVATE).edit().putBoolean("no_blur",true).apply();
+                if(web==view){
+                    try{
+                        if(rootContainer!=null)rootContainer.removeView(view);
+                        view.removeJavascriptInterface("KumoneNative");
+                        view.destroy();
+                    }catch(Exception ignored){}
+                    web=null;
+                }else{
+                    try{view.destroy();}catch(Exception ignored){}
+                }
+                closeQQWebView();
+                if(qishuiPassport!=null)qishuiPassport.close();
+                if(renderCrashCount<=3){
+                    ui.post(()->{
+                        if(destroyed)return;
+                        initMainWebView();
+                        if(web!=null)web.loadUrl("https://app.kumone.local/");
+                    });
+                }else{
+                    ui.post(()->{
+                        if(destroyed||isFinishing())return;
+                        new AlertDialog.Builder(MainActivity.this)
+                            .setMessage("页面渲染异常，请尝试重新加载。")
+                            .setPositiveButton("重新加载",(d,which)->{
+                                if(destroyed)return;
+                                renderCrashCount=0;
+                                initMainWebView();
+                                if(web!=null)web.loadUrl("https://app.kumone.local/");
+                            })
+                            .setNegativeButton("关闭",(d,which)->finish())
+                            .show();
+                    });
+                }
+                return true;
+            }
         });
-        registerReceiver(playback,new IntentFilter(PlaybackService.EVENT),RECEIVER_NOT_EXPORTED);
-        if(Build.VERSION.SDK_INT>=Build.VERSION_CODES.TIRAMISU){
-            android.window.OnBackInvokedCallback cb=this::handleSystemBack;
-            backInvokedCallback=cb;
-            getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
-                android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT,cb);
+        web=w;
+        rootContainer.addView(w,new android.widget.FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,ViewGroup.LayoutParams.MATCH_PARENT));
+    }
+    private void applySafeAreaInsets(WindowInsets wi){
+        if(destroyed||web==null)return;
+        WindowInsets insets=wi;
+        if(insets==null){
+            View decor=getWindow().getDecorView();
+            if(decor!=null)insets=decor.getRootWindowInsets();
         }
-        web.loadUrl("https://app.kumone.local/");
-        ui.post(tick);
+        if(insets==null)return;
+        final int top;
+        final int bottom;
+        if(Build.VERSION.SDK_INT>=Build.VERSION_CODES.R){
+            android.graphics.Insets sys=insets.getInsets(WindowInsets.Type.systemBars());
+            top=sys.top;
+            bottom=sys.bottom;
+        }else{
+            top=insets.getSystemWindowInsetTop();
+            bottom=insets.getSystemWindowInsetBottom();
+        }
+        float density=getResources().getDisplayMetrics().density;
+        if(density<=0f)density=1f;
+        web.evaluateJavascript("document.documentElement.style.setProperty('--safe-top','"+(top/density)+"px');document.documentElement.style.setProperty('--safe-bottom','"+(bottom/density)+"px');",null);
     }
     private WebResourceResponse empty(int status){return new WebResourceResponse("text/plain","UTF-8",status,status==404?"Not Found":"Forbidden",Map.of(),new ByteArrayInputStream(new byte[0]));}
     private void reply(String id,Object data,String error){
@@ -104,7 +190,7 @@ public class MainActivity extends Activity {
     final Runnable tick=new Runnable(){public void run(){if(destroyed)return;emitState();ui.postDelayed(this,500);}};
     class Bridge{
         @JavascriptInterface public void call(String id,String operation,String raw){
-            if(id.length()>100||raw.length()>2*1024*1024)return;
+            if(destroyed||id==null||operation==null||raw==null||id.length()>100||raw.length()>2*1024*1024)return;
             final long requestSession=api.sessionEpoch();
             if ("beginAccountLogin".equals(operation) || "cancelAccountLogin".equals(operation)) {
                 try {
@@ -115,6 +201,8 @@ public class MainActivity extends Activity {
                 } catch (Exception e) { reply(id, null, "登录状态已改变，请重试"); }
                 return;
             }
+            if(network.isShutdown())return;
+            try{
             network.execute(()->{try{
                 JSONObject a=new JSONObject(raw);Object result=new JSONObject();
                 switch(operation){
@@ -133,34 +221,6 @@ public class MainActivity extends Activity {
                     case "customSourcePickFile":
                         ui.post(()->pickCustomSourceFiles(id));
                         return;
-                    case "customSourceExport": {
-                        String exported=customSources.exportData();
-                        int cnt=customSources.snapshot().length();
-                        ui.post(()->{
-                            android.content.ClipboardManager cm=(android.content.ClipboardManager)getSystemService(CLIPBOARD_SERVICE);
-                            if(cm!=null)cm.setPrimaryClip(android.content.ClipData.newPlainText("Antunes Custom Sources",exported));
-                        });
-                        result=new JSONObject().put("count",cnt);
-                        break;
-                    }
-                    case "customSourceImportClipboard": {
-                        java.util.concurrent.CompletableFuture<String> clipFut=new java.util.concurrent.CompletableFuture<>();
-                        ui.post(()->{
-                            String txt="";
-                            try{
-                                android.content.ClipboardManager cm=(android.content.ClipboardManager)getSystemService(CLIPBOARD_SERVICE);
-                                if(cm!=null&&cm.hasPrimaryClip()&&cm.getPrimaryClip()!=null&&cm.getPrimaryClip().getItemCount()>0){
-                                    CharSequence cs=cm.getPrimaryClip().getItemAt(0).coerceToText(MainActivity.this);
-                                    if(cs!=null)txt=cs.toString();
-                                }
-                            }catch(Exception ignored){}
-                            clipFut.complete(txt);
-                        });
-                        String clipText=clipFut.get(5,java.util.concurrent.TimeUnit.SECONDS);
-                        int imported=customSources.importData(clipText);
-                        result=new JSONObject().put("count",imported).put("sources",customSources.snapshot());
-                        break;
-                    }
                     case "customSourceToggle":
                         customSources.setEnabled(a.getString("id"),a.getBoolean("enabled"));
                         result=customSources.snapshot();
@@ -344,12 +404,13 @@ public class MainActivity extends Activity {
                             ui.post(()->{ try{ startActivity(new Intent(Intent.ACTION_VIEW,android.net.Uri.parse(href))); }catch(Exception ignored){} });
                         }
                         break;
-                    case "theme":ui.post(()->{boolean dark=a.optBoolean("dark");getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_LAYOUT_STABLE|View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN|View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION|(dark?0:View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR|View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR));web.setBackgroundColor(dark?Color.rgb(18,18,20):Color.WHITE);});break;
+                    case "theme":ui.post(()->{if(destroyed||web==null)return;boolean dark=a.optBoolean("dark");getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_LAYOUT_STABLE|View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN|View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION|(dark?0:View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR|View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR));web.setBackgroundColor(dark?Color.rgb(18,18,20):Color.WHITE);});break;
                     case "moveToBack":ui.post(()->moveTaskToBack(true));break;
                     default:throw new Exception("未识别的操作");
                 }
                 reply(id,result,null);
-            }catch(Exception e){String message=(operation.equals("cookieLogin"))?"Cookie 登录验证失败，请检查后重试":e instanceof SocketTimeoutException?"网络连接超时，请重试":e.getMessage();reply(id,null,message==null?"操作失败，请重试":message);}});
+            }catch(Throwable e){String message=(operation.equals("cookieLogin"))?"Cookie 登录验证失败，请检查后重试":e instanceof SocketTimeoutException?"网络连接超时，请重试":e.getMessage();reply(id,null,message==null?"操作失败，请重试":message);}});
+            }catch(RejectedExecutionException ignored){}
         }
     }
     private void pickPlaylistCover(String request, long session){
@@ -396,12 +457,12 @@ public class MainActivity extends Activity {
                         }catch(Exception ignored){}
                         try(InputStream in=getContentResolver().openInputStream(u)){
                             if(in==null)throw new IOException("无法读取文件");
-                            String text=new String(in.readAllBytes(),java.nio.charset.StandardCharsets.UTF_8);
-                            customSources.importScript(text,name,"");
+                            byte[] bytes=CustomSourceManager.readBytes(in,5*1024*1024+1);
+                            customSources.importScriptBytes(bytes,name,"");
                             ok++;
-                        }catch(Exception ex){
+                        }catch(Throwable ex){
                             if(errs.length()>0)errs.append("\n");
-                            errs.append(name).append("：").append(ex.getMessage());
+                            errs.append(name).append("：").append(ex.getMessage()!=null?ex.getMessage():ex.getClass().getSimpleName());
                         }
                     }
                     if(ok==0&&errs.length()>0)throw new IOException(errs.toString());
@@ -623,6 +684,11 @@ public class MainActivity extends Activity {
                     String scheme=req.getUrl().getScheme();
                     if("http".equalsIgnoreCase(scheme)||"https".equalsIgnoreCase(scheme))return false;
                     try{startActivity(new Intent(Intent.ACTION_VIEW,req.getUrl()));}catch(Exception ignored){}
+                    return true;
+                }
+                @Override public boolean onRenderProcessGone(WebView view,RenderProcessGoneDetail detail){
+                    Log.w("Antunes","QQ embedded WebView render process gone, didCrash="+(detail!=null&&detail.didCrash()));
+                    closeQQWebView();
                     return true;
                 }
             });

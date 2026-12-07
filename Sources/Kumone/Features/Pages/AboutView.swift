@@ -52,7 +52,7 @@ struct AboutView: View {
             .padding(.bottom, 28)
         }
         .navigationTitle("关于")
-        .navigationBarTitleDisplayMode(.inline)
+        .compatInlineNavigationTitle()
     }
 
     static let repositoryURL = URL(string: "https://github.com/Anyu1014/Antunes")!

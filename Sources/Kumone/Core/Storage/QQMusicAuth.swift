@@ -21,12 +21,14 @@ final class QQMusicAuth: ObservableObject {
         "wxskey", "wx_skey", "p_skey", "skey",
     ]
     private static let retainedKeys: Set<String> = [
-        "uin", "p_uin", "wxuin", "wxopenid", "euin",
+        "uin", "p_uin", "qqmusic_uin", "wxuin", "wxopenid", "euin", "encryptUin", "encrypt_uin", "str_musicid",
         "qm_keyst", "qqmusic_key", "music_key", "musickey",
         "wxskey", "wx_skey", "p_skey", "skey",
         "pt4_token", "pt2gguin", "pt_login_sig", "pt4_aid",
         "qmusic_st", "pgv_pvid", "pgv_info",
-        "ptnick", "nick", "nickname", "login_type", "tmeLoginType",
+        "ptnick", "nick", "nickname", "logo",
+        "login_type", "music_login_type", "tmeLoginType",
+        "openid", "unionid", "refresh_token", "refresh_key", "musickeyCreateTime", "keyExpiresIn",
         "qqmusic_fromtag", "psrf_qqopenid", "psrf_qqaccess_token",
         "psrf_qqrefresh_token", "psrf_qqunionid", "psrf_musickey_createtime",
     ]
@@ -237,13 +239,22 @@ final class QQMusicAuth: ObservableObject {
     func refreshActiveNickname() async {
         let id = activeUin
         guard isLoggedIn, let rec = records.first(where: { $0.uin == id }) else { return }
-        let fresh = await Self.fetchProfile(uin: id, cookieHeader: Self.buildCookieHeader(rec.cookies),
-                                            cookies: rec.cookies, usesFallback: false)
-        guard !Task.isCancelled, activeUin == id, !fresh.nickname.isEmpty,
+        async let profileTask = Self.fetchProfile(uin: id, cookieHeader: Self.buildCookieHeader(rec.cookies),
+                                                  cookies: rec.cookies, usesFallback: false)
+        async let vipTask = Self.fetchVipBadge(uin: id, cookieHeader: Self.buildCookieHeader(rec.cookies), cookies: rec.cookies)
+        let (fresh, badge) = await (profileTask, vipTask)
+        guard !Task.isCancelled, activeUin == id,
               let idx = records.firstIndex(where: { $0.uin == id }),
-              records[idx].cookies == rec.cookies, records[idx].nickname != fresh.nickname else { return }
+              records[idx].cookies == rec.cookies else { return }
+        let resolvedVip = !fresh.vipBadge.isEmpty ? fresh.vipBadge : badge
+        let nickChanged = !fresh.nickname.isEmpty && records[idx].nickname != fresh.nickname
+        let avatarChanged = !fresh.avatarURL.isEmpty && records[idx].avatarURL != fresh.avatarURL
+        let vipChanged = !resolvedVip.isEmpty && records[idx].vipBadge != resolvedVip
+        guard nickChanged || avatarChanged || vipChanged else { return }
         var next = records
-        next[idx].nickname = fresh.nickname
+        if nickChanged { next[idx].nickname = fresh.nickname }
+        if avatarChanged { next[idx].avatarURL = fresh.avatarURL }
+        if vipChanged { next[idx].vipBadge = resolvedVip }
         guard Self.saveRecordsToKeychain(next) else { return }
         records = next
         publishState()
@@ -259,7 +270,7 @@ final class QQMusicAuth: ObservableObject {
         }
         let header = Self.buildCookieHeader(existing.cookies)
         async let profileTask = Self.fetchProfile(uin: targetUin, cookieHeader: header, cookies: existing.cookies)
-        async let vipTask = Self.fetchVipBadge(uin: targetUin, cookieHeader: header)
+        async let vipTask = Self.fetchVipBadge(uin: targetUin, cookieHeader: header, cookies: existing.cookies)
         let (profile, badge) = await (profileTask, vipTask)
 
         var next = records
@@ -364,7 +375,7 @@ final class QQMusicAuth: ObservableObject {
         let resolvedUin = Self.extractUin(from: filtered)
         let header = Self.buildCookieHeader(filtered)
         async let profileTask = Self.fetchProfile(uin: resolvedUin, cookieHeader: header, cookies: filtered)
-        async let vipTask = Self.fetchVipBadge(uin: resolvedUin, cookieHeader: header)
+        async let vipTask = Self.fetchVipBadge(uin: resolvedUin, cookieHeader: header, cookies: filtered)
         let (profile, badge) = await (profileTask, vipTask)
 
         let record = SavedRecord(
@@ -435,11 +446,51 @@ final class QQMusicAuth: ObservableObject {
     }
 
     func refreshLibrary() async {
-        guard isLoggedIn, let active = records.first(where: { $0.uin == activeUin }) else { return }
+        guard isLoggedIn, var active = records.first(where: { $0.uin == activeUin }) else { return }
         let currentUin = active.uin
-        let header = Self.buildCookieHeader(active.cookies)
-        let gtk = Self.calcGtk(active.cookies)
         guard !currentUin.isEmpty, currentUin.allSatisfy(\.isNumber) else { return }
+
+        let needsProfileHeal = Self.usableNickname(active.nickname).isEmpty
+            || active.avatarURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || active.vipBadge.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if needsProfileHeal {
+            let header = Self.buildCookieHeader(active.cookies)
+            async let pTask = Self.fetchProfile(uin: currentUin, cookieHeader: header, cookies: active.cookies, usesFallback: false)
+            async let vTask = Self.fetchVipBadge(uin: currentUin, cookieHeader: header, cookies: active.cookies)
+            let (healedProfile, healedVip) = await (pTask, vTask)
+            if activeUin == currentUin, let idx = records.firstIndex(where: { $0.uin == currentUin }) {
+                var changed = false
+                if !healedProfile.nickname.isEmpty && records[idx].nickname != healedProfile.nickname {
+                    records[idx].nickname = healedProfile.nickname
+                    changed = true
+                }
+                if !healedProfile.avatarURL.isEmpty && records[idx].avatarURL != healedProfile.avatarURL {
+                    records[idx].avatarURL = healedProfile.avatarURL
+                    changed = true
+                }
+                let finalVip = !healedProfile.vipBadge.isEmpty ? healedProfile.vipBadge : healedVip
+                if !finalVip.isEmpty && records[idx].vipBadge != finalVip {
+                    records[idx].vipBadge = finalVip
+                    changed = true
+                }
+                if changed {
+                    _ = Self.saveRecordsToKeychain(records)
+                    publishState()
+                    if let updated = records.first(where: { $0.uin == currentUin }) {
+                        active = updated
+                    }
+                }
+            }
+        }
+
+        let header = Self.buildCookieHeader(active.cookies)
+        let playlistCookie = Self.playlistCookieHeader(active.cookies)
+        let cookieCandidates = [playlistCookie, header]
+            .filter { !$0.isEmpty }
+            .reduce(into: [String]()) { out, val in
+                if !out.contains(val) { out.append(val) }
+            }
+        let gtk = Self.calcGtk(active.cookies)
 
         var liked: PlaylistSummary?
         var created: [PlaylistSummary] = []
@@ -447,102 +498,243 @@ final class QQMusicAuth: ObservableObject {
         var createdIDs = Set<String>()
         var collectedIDs = Set<String>()
 
-        let homeURL = "https://c.y.qq.com/rsc/fcgi-bin/fcg_get_profile_homepage.fcg?cid=205360838&userid=\(currentUin)&reqfrom=1&g_tk=\(gtk)&loginUin=\(currentUin)&hostUin=0&format=json&inCharset=utf8&outCharset=utf-8&notice=0&platform=yqq.json&needNewCode=0"
-        if let home = await Self.httpGetJSON(homeURL, cookieHeader: header, referer: "https://y.qq.com/portal/profile.html"),
-           let data = home["data"] as? [String: Any] {
-            if let creator = data["creator"] as? [String: Any] {
-                let nick = (creator["nick"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                let head = Self.httpsURL(creator["headpic"] as? String ?? "")
-                var vip = Self.parseVipBadge(from: creator)
-                if vip.isEmpty { vip = await Self.fetchVipBadge(uin: currentUin, cookieHeader: header) }
-                if let idx = records.firstIndex(where: { $0.uin == currentUin }) {
-                    if !nick.isEmpty { records[idx].nickname = nick }
-                    if !head.isEmpty { records[idx].avatarURL = head }
-                    if !vip.isEmpty { records[idx].vipBadge = vip }
-                    _ = Self.saveRecordsToKeychain(records)
-                    publishState()
-                }
+        func appendDissItem(_ item: [String: Any], owned: Bool) {
+            let dirid = Self.intValue(item["dirid"] ?? item["dirId"])
+            let dissidStr = Self.nonZeroID(item["dissid"] ?? item["diss_id"] ?? item["dissId"])
+            let tidStr = Self.nonZeroID(item["tid"])
+            let fallbackIdStr = Self.nonZeroID(item["id"])
+            let rawName = Self.firstNonEmpty(
+                item["dirName"], item["diss_name"], item["dissname"],
+                item["name"], item["title"], item["dissName"]
+            )
+            let hostname = Self.stringValue(item["hostname"])
+            let checkText = "\(rawName) \(hostname)"
+            if checkText.lowercased().contains("qzone") || checkText.contains("空间") || checkText.contains("背景音乐") {
+                return
             }
-            if let mymusic = data["mymusic"] as? [[String: Any]], let fav = mymusic.first {
-                let id = Self.stringValue(fav["id"])
-                if !id.isEmpty, id != "0" {
+
+            if dirid == 201 || (dirid == 0 && ["我喜欢", "我的喜欢", "喜欢的音乐"].contains(rawName)) {
+                let resolvedId = !dissidStr.isEmpty ? dissidStr : (!tidStr.isEmpty ? tidStr : (!fallbackIdStr.isEmpty ? fallbackIdStr : "201"))
+                let count = Self.intValue(item["songNum"] ?? item["song_cnt"] ?? item["songnum"] ?? item["total_song_num"] ?? item["num0"] ?? item["song_count"])
+                if liked == nil || ((liked?.id == "201" || liked?.trackCount == 0) && (!resolvedId.isEmpty && resolvedId != "201" || count > 0)) {
                     liked = PlaylistSummary(
-                        id: id,
-                        name: "我喜欢的音乐",
-                        coverURL: resolvePlaylistCoverURL(playlistID: id, remoteURL: "", isLiked: true),
-                        trackCount: fav["num0"] as? Int ?? 0,
+                        id: resolvedId,
+                        name: rawName.isEmpty ? "我喜欢的音乐" : rawName,
+                        coverURL: resolvePlaylistCoverURL(playlistID: resolvedId, remoteURL: "", isLiked: true),
+                        trackCount: count,
                         dirid: 201
                     )
                 }
+                return
             }
-            if let mydiss = data["mydiss"] as? [String: Any], let list = mydiss["list"] as? [[String: Any]] {
-                for item in list {
-                    let id = Self.stringValue(item["dissid"])
-                    guard !id.isEmpty, id != "0", createdIDs.insert(id).inserted else { continue }
-                    let name = (item["title"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                    var count = (item["song_cnt"] as? Int) ?? (item["songnum"] as? Int) ?? Int(Self.stringValue(item["song_cnt"])) ?? 0
-                    if count == 0, let sub = item["subtitle"] as? String,
-                       let range = sub.range(of: #"\d+"#, options: .regularExpression),
-                       let parsed = Int(sub[range]) {
-                        count = parsed
-                    }
-                    created.append(PlaylistSummary(
-                        id: id,
-                        name: name.isEmpty ? "未命名歌单" : name,
-                        coverURL: resolvePlaylistCoverURL(playlistID: id, remoteURL: item["picurl"] as? String ?? ""),
-                        trackCount: count
-                    ))
-                }
-            }
-        }
 
-        let createdURL = "https://c.y.qq.com/rsc/fcgi-bin/fcg_user_created_diss?hostUin=0&hostuin=\(currentUin)&sin=0&size=200&g_tk=\(gtk)&loginUin=\(currentUin)&format=json&inCharset=utf8&outCharset=utf-8&notice=0&platform=yqq.json&needNewCode=0"
-        if let res = await Self.httpGetJSON(createdURL, cookieHeader: header, referer: "https://y.qq.com/portal/profile.html"),
-           let data = res["data"] as? [String: Any],
-           let list = data["disslist"] as? [[String: Any]] {
-            for item in list {
-                let tid = Self.stringValue(item["tid"])
-                guard !tid.isEmpty, tid != "0" else { continue }
-                let dirid = (item["dirid"] as? Int) ?? Int(Self.stringValue(item["dirid"])) ?? 0
-                let name = (item["diss_name"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                let cover = resolvePlaylistCoverURL(playlistID: tid, remoteURL: item["diss_cover"] as? String ?? "")
-                let count = (item["song_cnt"] as? Int) ?? Int(Self.stringValue(item["song_cnt"])) ?? 0
-                if dirid == 201 {
-                    if liked == nil {
-                        liked = PlaylistSummary(
-                            id: tid,
-                            name: name.isEmpty ? "我喜欢的音乐" : name,
-                            coverURL: resolvePlaylistCoverURL(playlistID: tid, remoteURL: "", isLiked: true),
-                            trackCount: count,
-                            dirid: 201
-                        )
-                    }
-                    continue
-                }
-                if !createdIDs.insert(tid).inserted {
-                    if let idx = created.firstIndex(where: { $0.id == tid }) {
-                        if dirid > 0 { created[idx].dirid = dirid }
+            if dissidStr.isEmpty && tidStr.isEmpty && dirid > 0 { return }
+            let id = !dissidStr.isEmpty ? dissidStr : (!tidStr.isEmpty ? tidStr : fallbackIdStr)
+            guard !id.isEmpty, id != "0" else { return }
+            let remoteCover = ["diss_cover", "dir_pic_url", "logo", "albumPicUrl", "bigpicUrl", "picUrl", "picurl", "pic_url", "cover", "cover_url", "headurl", "imgurl"]
+                .lazy.compactMap { Self.httpsURL(Self.stringValue(item[$0])) }
+                .first { !$0.isEmpty } ?? ""
+            var count = Self.intValue(item["songNum"] ?? item["song_cnt"] ?? item["songnum"] ?? item["total_song_num"] ?? item["song_count"])
+            if count == 0, let sub = item["subtitle"] as? String,
+               let range = sub.range(of: #"\d+"#, options: .regularExpression),
+               let parsed = Int(sub[range]) {
+                count = parsed
+            }
+            let name = rawName.isEmpty ? "未命名歌单" : rawName
+
+            if owned {
+                if !createdIDs.insert(id).inserted {
+                    if let idx = created.firstIndex(where: { $0.id == id }) {
+                        if dirid > 0 && created[idx].dirid == 0 { created[idx].dirid = dirid }
                         if created[idx].trackCount == 0 && count > 0 { created[idx].trackCount = count }
                     }
-                    continue
+                    return
                 }
-                created.append(PlaylistSummary(id: tid, name: name.isEmpty ? "未命名歌单" : name, coverURL: cover, trackCount: count, dirid: dirid))
+                created.append(PlaylistSummary(
+                    id: id,
+                    name: name,
+                    coverURL: resolvePlaylistCoverURL(playlistID: id, remoteURL: remoteCover),
+                    trackCount: count,
+                    dirid: dirid
+                ))
+            } else {
+                guard collectedIDs.insert(id).inserted else { return }
+                collected.append(PlaylistSummary(
+                    id: id,
+                    name: name,
+                    coverURL: resolvePlaylistCoverURL(playlistID: id, remoteURL: remoteCover),
+                    trackCount: count,
+                    dirid: dirid
+                ))
             }
         }
 
-        let favURL = "https://c.y.qq.com/fav/fcgi-bin/fcg_get_profile_order_asset.fcg?ct=20&cid=205360956&userid=\(currentUin)&reqtype=3&sin=0&ein=80&g_tk=\(gtk)&loginUin=\(currentUin)&hostUin=0&format=json&inCharset=utf8&outCharset=utf-8&notice=0&platform=yqq.json&needNewCode=0"
-        if let res = await Self.httpGetJSON(favURL, cookieHeader: header, referer: "https://y.qq.com/portal/profile.html"),
-           let data = res["data"] as? [String: Any],
-           let list = data["cdlist"] as? [[String: Any]] {
-            for item in list {
-                let id = Self.stringValue(item["dissid"])
-                guard !id.isEmpty, id != "0", collectedIDs.insert(id).inserted else { continue }
-                collected.append(PlaylistSummary(
-                    id: id,
-                    name: (item["dissname"] as? String ?? "未命名歌单"),
-                    coverURL: Self.httpsURL(item["logo"] as? String ?? ""),
-                    trackCount: item["songnum"] as? Int ?? 0
-                ))
+        // 1. Modern App channel (required for WeChat 64-bit wxuin / str_musicid accounts)
+        if let baseData = await Self.postAppMusicu(
+            module: "music.musicasset.PlaylistBaseRead",
+            method: "GetPlaylistByUin",
+            param: ["uin": currentUin],
+            uin: currentUin,
+            cookies: active.cookies
+        ), let rows = baseData["v_playlist"] as? [[String: Any]] {
+            for row in rows {
+                appendDissItem(row, owned: true)
+            }
+        }
+
+        var euin = Self.encryptedUin(from: active.cookies)
+        if euin.isEmpty {
+            let discoverURL = "https://c.y.qq.com/rsc/fcgi-bin/fcg_get_profile_homepage.fcg?cid=205360838&ct=20&userid=0&reqfrom=1&reqtype=0&format=json"
+            for ck in cookieCandidates {
+                if let res = await Self.httpGetJSON(discoverURL, cookieHeader: ck, referer: "https://y.qq.com/portal/profile.html"),
+                   let data = res["data"] as? [String: Any],
+                   let creator = data["creator"] as? [String: Any] {
+                    let discovered = Self.stringValue(creator["encrypt_uin"] ?? creator["encryptUin"])
+                    if !discovered.isEmpty {
+                        euin = discovered
+                        if let idx = records.firstIndex(where: { $0.uin == currentUin }) {
+                            records[idx].cookies["encryptUin"] = discovered
+                            records[idx].cookies["euin"] = discovered
+                            _ = Self.saveRecordsToKeychain(records)
+                            if let updated = records.first(where: { $0.uin == currentUin }) {
+                                active = updated
+                            }
+                        }
+                        break
+                    }
+                }
+            }
+        }
+        if !euin.isEmpty {
+            var offset = 0
+            for _ in 0..<20 {
+                guard let favData = await Self.postAppMusicu(
+                    module: "music.musicasset.PlaylistFavRead",
+                    method: "CgiGetPlaylistFavInfo",
+                    param: ["uin": euin, "offset": offset, "size": 100],
+                    uin: currentUin,
+                    cookies: active.cookies
+                ), let rows = favData["v_list"] as? [[String: Any]] else {
+                    break
+                }
+                let prevCount = collected.count
+                for row in rows {
+                    appendDissItem(row, owned: false)
+                }
+                offset += rows.count
+                if rows.isEmpty || Self.intValue(favData["hasmore"]) != 1 || collected.count == prevCount {
+                    break
+                }
+            }
+        }
+
+        // 2. Legacy c.y.qq.com channel fallback (trying playlistCookieHeader without uin=wxuin first)
+        if liked == nil || created.isEmpty {
+            let homeURL = "https://c.y.qq.com/rsc/fcgi-bin/fcg_get_profile_homepage.fcg?cid=205360838&userid=\(currentUin)&reqfrom=1&g_tk=\(gtk)&loginUin=\(currentUin)&hostUin=0&format=json&inCharset=utf8&outCharset=utf-8&notice=0&platform=yqq.json&needNewCode=0"
+            for ck in cookieCandidates {
+                if let home = await Self.httpGetJSON(homeURL, cookieHeader: ck, referer: "https://y.qq.com/portal/profile.html"),
+                   Self.intValue(home["code"]) == 0,
+                   let data = home["data"] as? [String: Any] {
+                    if let creator = data["creator"] as? [String: Any] {
+                        let nick = Self.usableNickname(creator["nick"] as? String)
+                        let head = Self.httpsURL(creator["headpic"] as? String ?? "")
+                        var vip = Self.parseVipBadge(from: creator)
+                        if vip.isEmpty { vip = await Self.fetchVipBadge(uin: currentUin, cookieHeader: header, cookies: active.cookies) }
+                        if let idx = records.firstIndex(where: { $0.uin == currentUin }) {
+                            if !nick.isEmpty { records[idx].nickname = nick }
+                            if !head.isEmpty { records[idx].avatarURL = head }
+                            if !vip.isEmpty { records[idx].vipBadge = vip }
+                            _ = Self.saveRecordsToKeychain(records)
+                            publishState()
+                        }
+                    }
+                    if let mymusic = data["mymusic"] as? [[String: Any]], let fav = mymusic.first {
+                        let id = Self.stringValue(fav["id"])
+                        if !id.isEmpty, id != "0", liked == nil || liked?.id == "201" {
+                            liked = PlaylistSummary(
+                                id: id,
+                                name: "我喜欢的音乐",
+                                coverURL: resolvePlaylistCoverURL(playlistID: id, remoteURL: "", isLiked: true),
+                                trackCount: Self.intValue(fav["num0"]),
+                                dirid: 201
+                            )
+                        }
+                    }
+                    if let mydiss = data["mydiss"] as? [String: Any], let list = mydiss["list"] as? [[String: Any]] {
+                        for item in list {
+                            appendDissItem(item, owned: true)
+                        }
+                    }
+                    if liked != nil || !created.isEmpty { break }
+                }
+            }
+        }
+
+        if liked == nil || created.isEmpty {
+            let createdURL = "https://c.y.qq.com/rsc/fcgi-bin/fcg_user_created_diss?hostUin=0&hostuin=\(currentUin)&sin=0&size=200&g_tk=\(gtk)&loginUin=\(currentUin)&format=json&inCharset=utf8&outCharset=utf-8&notice=0&platform=yqq.json&needNewCode=0"
+            for ck in cookieCandidates {
+                if let res = await Self.httpGetJSON(createdURL, cookieHeader: ck, referer: "https://y.qq.com/portal/profile.html"),
+                   let data = res["data"] as? [String: Any],
+                   let list = data["disslist"] as? [[String: Any]], !list.isEmpty {
+                    for item in list {
+                        appendDissItem(item, owned: true)
+                    }
+                    break
+                }
+            }
+        }
+
+        if collected.isEmpty {
+            let favURL = "https://c.y.qq.com/fav/fcgi-bin/fcg_get_profile_order_asset.fcg?ct=20&cid=205360956&userid=\(currentUin)&reqtype=3&sin=0&ein=80&g_tk=\(gtk)&loginUin=\(currentUin)&hostUin=0&format=json&inCharset=utf8&outCharset=utf-8&notice=0&platform=yqq.json&needNewCode=0"
+            for ck in cookieCandidates {
+                if let res = await Self.httpGetJSON(favURL, cookieHeader: ck, referer: "https://y.qq.com/portal/profile.html"),
+                   let data = res["data"] as? [String: Any],
+                   let list = data["cdlist"] as? [[String: Any]], !list.isEmpty {
+                    for item in list {
+                        appendDissItem(item, owned: false)
+                    }
+                    break
+                }
+            }
+        }
+
+        // 3. Official PlayListDataServer.GetUserPlaylist fallback (order: 1=created, 2=collected, 3=liked)
+        let lt = Self.loginType(from: active.cookies)
+        let lk = Self.loginKey(from: active.cookies)
+        let numericUin = Int64(currentUin) ?? 0
+        for (order, missing) in [(1, created.isEmpty), (2, collected.isEmpty), (3, liked == nil)] where missing {
+            var comm: [String: Any] = [
+                "ct": 24,
+                "cv": 0,
+                "uin": numericUin,
+                "qq": currentUin,
+                "g_tk": gtk,
+                "platform": "yqq",
+                "tmeLoginType": lt,
+                "format": "json",
+            ]
+            if !lk.isEmpty { comm["authst"] = lk }
+            let payload: [String: Any] = [
+                "comm": comm,
+                "req_1": [
+                    "module": "music.musichallSong.PlayListDataServer",
+                    "method": "GetUserPlaylist",
+                    "param": [
+                        "uin": numericUin,
+                        "sin": 0,
+                        "size": 200,
+                        "order": order,
+                    ],
+                ],
+            ]
+            for ck in cookieCandidates {
+                if let res = await postMusicu(payload, cookieOverride: ck),
+                   let list = Self.extractPlaylistArray(from: res), !list.isEmpty {
+                    for item in list {
+                        appendDissItem(item, owned: order != 2)
+                    }
+                    break
+                }
             }
         }
 
@@ -551,7 +743,7 @@ final class QQMusicAuth: ObservableObject {
         createdPlaylists = created
         collectedPlaylists = collected
         storeCachedLibrary(for: currentUin)
-        if let likedId = liked?.id, !likedId.isEmpty {
+        if let likedId = liked?.id, !likedId.isEmpty, likedId != "201" {
             if let detail = try? await fetchPlaylistDetail(dissid: likedId), activeUin == currentUin {
                 likedTrackIDs = Set(detail.tracks.map(\.id))
                 storeCachedLibrary(for: currentUin)
@@ -799,42 +991,56 @@ final class QQMusicAuth: ObservableObject {
     func fetchPlaylistDetail(dissid: String) async throws -> PlaylistDetail {
         guard isLoggedIn else { throw AuthError.accountNotFound }
         let currentUin = activeUin.isEmpty ? "0" : activeUin
-        let header = cookieHeader
+        let activeCookies = records.first(where: { $0.uin == activeUin })?.cookies ?? [:]
+        let header = Self.playlistCookieHeader(activeCookies).isEmpty ? cookieHeader : Self.playlistCookieHeader(activeCookies)
         let bust = Int(Date().timeIntervalSince1970 * 1000)
         let urlString = "https://c.y.qq.com/qzone/fcg-bin/fcg_ucc_getcdinfo_byids_cp.fcg?type=1&json=1&utf8=1&onlysong=0&new_format=1&disstid=\(dissid)&loginUin=\(currentUin)&hostUin=0&format=json&inCharset=utf8&outCharset=utf-8&notice=0&platform=yqq.json&needNewCode=0&_=\(bust)"
-        guard let root = await Self.httpGetJSON(urlString, cookieHeader: header, referer: "https://y.qq.com/n/yqq/playlist"),
-              let cdlist = root["cdlist"] as? [[String: Any]],
-              let cd = cdlist.first
-        else {
-            let fallback = await fetchPlaylistDetailViaMusicu(dissid: dissid)
-            if !fallback.tracks.isEmpty { storePlaylistDetailCache(id: dissid, detail: fallback) }
-            return fallback
+        if let root = await Self.httpGetJSON(urlString, cookieHeader: header, referer: "https://y.qq.com/n/yqq/playlist"),
+           let cdlist = root["cdlist"] as? [[String: Any]],
+           let cd = cdlist.first {
+            let playCount = (cd["visitnum"] as? Int) ?? (cd["listennum"] as? Int) ?? (cd["listen_num"] as? Int) ?? 0
+            let desc = (cd["desc"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let songs = cd["songlist"] as? [[String: Any]] ?? []
+            let result = songs.enumerated().compactMap { decodeQQTrack($0.element, fallbackIndex: $0.offset) }
+            if !result.isEmpty {
+                let detail = PlaylistDetail(tracks: result, playCount: playCount, description: desc)
+                storePlaylistDetailCache(id: dissid, detail: detail)
+                return detail
+            }
         }
-
-        let playCount = (cd["visitnum"] as? Int) ?? (cd["listennum"] as? Int) ?? (cd["listen_num"] as? Int) ?? 0
-        let desc = (cd["desc"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let songs = cd["songlist"] as? [[String: Any]] ?? []
-        let result = songs.enumerated().compactMap { decodeQQTrack($0.element, fallbackIndex: $0.offset) }
-        let detail = PlaylistDetail(tracks: result, playCount: playCount, description: desc)
-        storePlaylistDetailCache(id: dissid, detail: detail)
-        return detail
+        let fallback = await fetchPlaylistDetailViaMusicu(dissid: dissid)
+        if !fallback.tracks.isEmpty { storePlaylistDetailCache(id: dissid, detail: fallback) }
+        return fallback
     }
 
     private func fetchPlaylistDetailViaMusicu(dissid: String) async -> PlaylistDetail {
         guard let tid = Int64(dissid.trimmingCharacters(in: .whitespacesAndNewlines)) else {
             return PlaylistDetail(tracks: [], playCount: 0, description: "")
         }
-        let res = await postMusicu([
+        let param: [String: Any] = ["disstid": tid, "userinfo": 1, "tag": 1, "song_begin": 0, "song_num": 500]
+        let activeCookies = records.first(where: { $0.uin == activeUin })?.cookies ?? [:]
+        let data: [String: Any]?
+        if let appData = await Self.postAppMusicu(
+            module: "music.srfDissInfo.aiDissInfo",
+            method: "uniform_get_Dissinfo",
+            param: param,
+            uin: activeUin.isEmpty ? "0" : activeUin,
+            cookies: activeCookies
+        ) {
+            data = appData
+        } else if let res = await postMusicu([
             "comm": ["ct": 24, "cv": 0],
             "req_0": [
                 "module": "music.srfDissInfo.aiDissInfo",
                 "method": "uniform_get_Dissinfo",
-                "param": ["disstid": tid, "userinfo": 1, "tag": 1, "song_begin": 0, "song_num": 200],
+                "param": param,
             ],
-        ])
-        guard let req0 = res?["req_0"] as? [String: Any],
-              let data = req0["data"] as? [String: Any]
-        else { return PlaylistDetail(tracks: [], playCount: 0, description: "") }
+        ]), let req0 = res["req_0"] as? [String: Any] {
+            data = req0["data"] as? [String: Any]
+        } else {
+            data = nil
+        }
+        guard let data else { return PlaylistDetail(tracks: [], playCount: 0, description: "") }
         let dirinfo = data["dirinfo"] as? [String: Any]
         let playCount = dirinfo?["listennum"] as? Int ?? 0
         let desc = Self.unescapeHTML(dirinfo?["desc"] as? String ?? "")
@@ -857,7 +1063,9 @@ final class QQMusicAuth: ObservableObject {
         let smid = songmid.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !smid.isEmpty else { return nil }
         let mmid = mediaMid.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? smid : mediaMid.trimmingCharacters(in: .whitespacesAndNewlines)
-        let currentUin = isLoggedIn && !activeUin.isEmpty ? activeUin : "0"
+        let activeRec = isLoggedIn ? records.first(where: { $0.uin == activeUin }) : records.first(where: { !$0.cookies.isEmpty })
+        let currentUin = activeRec?.uin ?? (isLoggedIn && !activeUin.isEmpty ? activeUin : "0")
+        let activeCookies = activeRec?.cookies
         let header = effectiveCookieHeader
         let g = guid()
 
@@ -881,14 +1089,14 @@ final class QQMusicAuth: ObservableObject {
         }
 
         for tier in tiers {
-            if let url = await Self.requestVkeyURL(songmid: smid, filename: "\(tier.prefix)\(mmid).\(tier.ext)", uin: currentUin, guid: g, cookieHeader: header) {
+            if let url = await Self.requestVkeyURL(songmid: smid, filename: "\(tier.prefix)\(mmid).\(tier.ext)", uin: currentUin, guid: g, cookieHeader: header, cookies: activeCookies) {
                 if ["AI00", "Q000", "RS01"].contains(tier.prefix), !(await Self.isReachableAudioURL(url)) {
                     continue
                 }
                 return ResolvedAudio(url: url, fileType: tier.ext, level: tier.level)
             }
         }
-        if let fallback = await Self.requestVkeyURL(songmid: smid, filename: nil, uin: currentUin, guid: g, cookieHeader: header) {
+        if let fallback = await Self.requestVkeyURL(songmid: smid, filename: nil, uin: currentUin, guid: g, cookieHeader: header, cookies: activeCookies) {
             let lower = fallback.absoluteString.lowercased()
             let ext = lower.contains(".flac") ? "flac" : lower.contains(".mp3") ? "mp3" : "m4a"
             return ResolvedAudio(url: fallback, fileType: ext, level: "standard")
@@ -945,7 +1153,7 @@ final class QQMusicAuth: ObservableObject {
         }
     }
 
-    private static func requestVkeyURL(songmid: String, filename: String?, uin: String, guid: String, cookieHeader: String) async -> URL? {
+    private static func requestVkeyURL(songmid: String, filename: String?, uin: String, guid: String, cookieHeader: String, cookies: [String: String]? = nil) async -> URL? {
         guard let url = URL(string: "https://u.y.qq.com/cgi-bin/musicu.fcg") else { return nil }
         var param: [String: Any] = [
             "guid": guid,
@@ -958,8 +1166,23 @@ final class QQMusicAuth: ObservableObject {
         if let filename, !filename.isEmpty {
             param["filename"] = [filename]
         }
+        var comm: [String: Any] = ["uin": uin, "format": "json", "ct": 20, "cv": 0]
+        var requestCookie = cookieHeader
+        if let cookies {
+            let key = loginKey(from: cookies)
+            let lt = loginType(from: cookies)
+            if !key.isEmpty { comm["authst"] = key }
+            if !uin.isEmpty && uin != "0" {
+                comm["qq"] = uin
+                comm["tmeLoginType"] = lt
+            }
+            if lt == 1 {
+                let appCookie = appCookieHeader(uin: uin, cookies: cookies)
+                if !appCookie.isEmpty { requestCookie = appCookie }
+            }
+        }
         let body: [String: Any] = [
-            "comm": ["uin": uin, "format": "json", "ct": 20, "cv": 0],
+            "comm": comm,
             "req": [
                 "module": "CDN.SrfCdnDispatchServer",
                 "method": "GetCdnDispatch",
@@ -978,7 +1201,7 @@ final class QQMusicAuth: ObservableObject {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("https://y.qq.com", forHTTPHeaderField: "Referer")
         req.setValue("Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:80.0) Gecko/20100101 Firefox/80.0", forHTTPHeaderField: "User-Agent")
-        req.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
+        req.setValue(requestCookie, forHTTPHeaderField: "Cookie")
 
         do {
             let (respData, response) = try await URLSession.shared.data(for: req)
@@ -1456,7 +1679,6 @@ final class QQMusicAuth: ObservableObject {
         return rows.enumerated().compactMap { decodeQQTrack($0.element, fallbackIndex: $0.offset) }
     }
 
-    #if os(iOS)
     func savedPlaybackAccounts() -> [SavedPlaybackAccount] {
         records.compactMap { record in
             guard !record.uin.isEmpty, !record.cookies.isEmpty else { return nil }
@@ -1492,14 +1714,14 @@ final class QQMusicAuth: ObservableObject {
         let rows = await searchSongRows(query: query, limit: 10, cookieOverride: cookie)
         for (index, song) in rows.enumerated() {
             guard let candidate = decodeQQTrack(song, fallbackIndex: index, register: false),
-                  PlaybackSources.matches(track, candidate),
+                  PlaybackTrackMatch.matches(track, candidate),
                   let mid = (song["mid"] ?? song["songmid"]) as? String, !mid.isEmpty else { continue }
             let file = song["file"] as? [String: Any]
             let variant = (file?["media_mid"] ?? song["strMediaMid"]) as? String ?? mid
             let media = variant.isEmpty ? mid : variant
             for tier in tiers {
                 if let url = await Self.requestVkeyURL(songmid: mid, filename: tier.prefix + media + "." + tier.ext,
-                    uin: account.id, guid: guid(), cookieHeader: cookie),
+                    uin: account.id, guid: guid(), cookieHeader: cookie, cookies: account.credentials),
                     !url.path.lowercased().contains("trial") {
                     return ResolvedAudio(url: url, fileType: tier.ext, level: tier.level)
                 }
@@ -1508,7 +1730,7 @@ final class QQMusicAuth: ObservableObject {
         }
         return nil
     }
-    #endif
+
 
     func searchPlaylists(query: String, limit: Int = 20) async -> [PlaylistSummary] {
         let res = await postMusicu([
@@ -1854,7 +2076,7 @@ final class QQMusicAuth: ObservableObject {
         return "uin=0; qqmusic_fromtag=66"
     }
 
-    // MARK: - Profile & VIP Fetch
+    // MARK: - Profile & VIP Fetch & WeChat Helpers
 
     private struct ProfileResult: Sendable {
         let nickname: String
@@ -1867,47 +2089,314 @@ final class QQMusicAuth: ObservableObject {
         }
     }
 
-    private static func fetchProfile(uin: String, cookieHeader: String, cookies: [String: String], usesFallback: Bool = true) async -> ProfileResult {
-        var fallbackNick = ""
-        for k in ["ptnick", "nick", "nickname"] {
-            if let raw = cookies[k]?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
-                fallbackNick = (raw.removingPercentEncoding ?? raw).trimmingCharacters(in: .whitespacesAndNewlines)
-                if !fallbackNick.isEmpty { break }
+    private static func intValue(_ raw: Any?) -> Int {
+        if let v = raw as? Int { return v }
+        if let v = raw as? Int64 { return Int(truncatingIfNeeded: v) }
+        if let v = raw as? NSNumber { return v.intValue }
+        if let v = raw as? Double { return Int(v) }
+        if let v = raw as? String { return Int(v.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0 }
+        return 0
+    }
+
+    private static func nonZeroID(_ raw: Any?) -> String {
+        let s = stringValue(raw)
+        return (s.isEmpty || s == "0") ? "" : s
+    }
+
+    private static func firstNonEmpty(_ values: Any?...) -> String {
+        for value in values {
+            let s = stringValue(value)
+            if !s.isEmpty { return s }
+        }
+        return ""
+    }
+
+    private static func usableNickname(_ raw: String?) -> String {
+        guard let raw else { return "" }
+        let nick = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !nick.isEmpty else { return "" }
+        let compact = nick.replacingOccurrences(of: " ", with: "")
+        if compact.hasPrefix("QQ音乐用户") { return "" }
+        return nick
+    }
+
+    private static func decodedPtNickname(_ cookies: [String: String]) -> String {
+        let keys = cookies.keys.sorted().filter { $0 == "ptnick" || $0.hasPrefix("ptnick_") }
+        for key in keys {
+            guard let raw = cookies[key]?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { continue }
+            let text = raw.removingPercentEncoding ?? raw
+            let bytes = Array(text.utf8)
+            if bytes.count >= 2 && bytes.count.isMultiple(of: 2)
+                && bytes.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) || (65...70).contains($0) }) {
+                let decodedBytes = stride(from: 0, to: bytes.count, by: 2).compactMap { idx -> UInt8? in
+                    UInt8(String(decoding: bytes[idx...idx + 1], as: UTF8.self), radix: 16)
+                }
+                if decodedBytes.count == bytes.count / 2,
+                   let utf8 = String(data: Data(decodedBytes), encoding: .utf8),
+                   !utf8.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) {
+                    let clean = usableNickname(utf8)
+                    if !clean.isEmpty { return clean }
+                }
+            }
+            let clean = usableNickname(text)
+            if !clean.isEmpty { return clean }
+        }
+        for key in ["nick", "nickname"] {
+            if let raw = cookies[key]?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
+                let clean = usableNickname(raw.removingPercentEncoding ?? raw)
+                if !clean.isEmpty { return clean }
             }
         }
-        if !usesFallback { fallbackNick = "" }
-        else if fallbackNick.isEmpty { fallbackNick = defaultNickname(for: uin) }
+        return ""
+    }
 
-        guard !uin.isEmpty, uin.allSatisfy(\.isNumber),
-              let url = URL(string: "https://c.y.qq.com/rsc/fcgi-bin/fcg_get_profile_homepage.fcg?cid=205360838&userid=\(uin)&reqfrom=1&g_tk=5381&loginUin=\(uin)&hostUin=0&format=json&inCharset=utf8&outCharset=utf-8&notice=0&platform=yqq.json&needNewCode=0")
-        else {
-            return ProfileResult(nickname: fallbackNick, avatarURL: "")
+    private static func isWeChatCookies(_ cookies: [String: String]) -> Bool {
+        let mlt = (cookies["music_login_type"] ?? cookies["tmeLoginType"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if mlt == "1" { return true }
+        if mlt == "2" { return false }
+        if (cookies["login_type"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines) == "2" { return true }
+        return !(cookies["wxuin"] ?? "").isEmpty || !(cookies["wxopenid"] ?? "").isEmpty || !(cookies["wxskey"] ?? "").isEmpty
+    }
+
+    private static func loginType(from cookies: [String: String]) -> Int {
+        let explicit = (cookies["music_login_type"] ?? cookies["tmeLoginType"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if explicit == "1" { return 1 }
+        if explicit == "2" { return 2 }
+        return isWeChatCookies(cookies) ? 1 : 2
+    }
+
+    private static func loginKey(from cookies: [String: String]) -> String {
+        for k in ["musickey", "qm_keyst", "qqmusic_key", "music_key", "wxskey", "wx_skey", "p_skey", "skey"] {
+            if let v = cookies[k]?.trimmingCharacters(in: .whitespacesAndNewlines), !v.isEmpty {
+                return v
+            }
         }
+        return ""
+    }
 
-        var req = URLRequest(url: url, timeoutInterval: 10)
-        req.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
+    private static func encryptedUin(from cookies: [String: String]) -> String {
+        for k in ["encryptUin", "euin", "encrypt_uin"] {
+            if let v = cookies[k]?.trimmingCharacters(in: .whitespacesAndNewlines), !v.isEmpty {
+                return v
+            }
+        }
+        return ""
+    }
+
+    private static func appCookieHeader(uin: String, cookies: [String: String]) -> String {
+        let key = loginKey(from: cookies)
+        let lt = loginType(from: cookies)
+        var pairs: [String] = []
+        if !uin.isEmpty && uin != "0" {
+            pairs.append("uin=\(uin)")
+            pairs.append("qqmusic_uin=\(uin)")
+        }
+        if !key.isEmpty {
+            pairs.append("qm_keyst=\(key)")
+            pairs.append("qqmusic_key=\(key)")
+            pairs.append("musickey=\(key)")
+        }
+        pairs.append("tmeLoginType=\(lt)")
+        if let wxuin = cookies["wxuin"], !wxuin.isEmpty { pairs.append("wxuin=\(wxuin)") }
+        if let wxopenid = cookies["wxopenid"], !wxopenid.isEmpty { pairs.append("wxopenid=\(wxopenid)") }
+        return pairs.joined(separator: "; ")
+    }
+
+    /// 微信登录态请求歌单/主页接口时不把 wxuin 塞进 uin，避免接口误把 64 位微信 ID 当成 QQ 号。
+    private static func playlistCookieHeader(_ cookies: [String: String]) -> String {
+        let excludeUin = isWeChatCookies(cookies) && !(cookies["wxuin"] ?? "").isEmpty
+        return cookies.sorted { $0.key < $1.key }
+            .filter { k, v in !v.isEmpty && !(excludeUin && k == "uin") }
+            .map { "\($0.key)=\($0.value)" }
+            .joined(separator: "; ")
+    }
+
+    private static func extractPlaylistArray(from json: [String: Any]) -> [[String: Any]]? {
+        for reqKey in ["req_1", "req_0", "req"] {
+            if let req = json[reqKey] as? [String: Any],
+               let data = req["data"] as? [String: Any] {
+                for field in ["v_playlist", "playlist", "list", "v_list"] {
+                    if let list = data[field] as? [[String: Any]], !list.isEmpty {
+                        return list
+                    }
+                }
+                if let body = data["body"] as? [String: Any], let list = body["v_playlist"] as? [[String: Any]], !list.isEmpty {
+                    return list
+                }
+            }
+        }
+        return nil
+    }
+
+    private static func postMusicuRaw(_ body: [String: Any], cookieHeader: String, userAgent: String = apiUserAgent) async -> [String: Any]? {
+        guard let url = URL(string: "https://u.y.qq.com/cgi-bin/musicu.fcg"),
+              let data = try? JSONSerialization.data(withJSONObject: body)
+        else { return nil }
+        var req = URLRequest(url: url, timeoutInterval: 15)
+        req.httpMethod = "POST"
+        req.httpBody = data
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("https://y.qq.com/", forHTTPHeaderField: "Referer")
-        req.setValue(apiUserAgent, forHTTPHeaderField: "User-Agent")
-
-        do {
-            let (data, response) = try await URLSession.shared.data(for: req)
-            guard (response as? HTTPURLResponse)?.statusCode == 200,
-                  let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let payload = root["data"] as? [String: Any],
-                  let creator = payload["creator"] as? [String: Any]
-            else {
-                return ProfileResult(nickname: fallbackNick, avatarURL: "")
-            }
-            let nick = (creator["nick"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            var head = (creator["headpic"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            if head.hasPrefix("http://") {
-                head = "https://" + head.dropFirst(7)
-            }
-            let vip = Self.parseVipBadge(from: creator)
-            return ProfileResult(nickname: nick.isEmpty ? fallbackNick : nick, avatarURL: head, vipBadge: vip)
-        } catch {
-            return ProfileResult(nickname: fallbackNick, avatarURL: "")
+        req.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        if !cookieHeader.isEmpty {
+            req.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
         }
+        do {
+            let (respData, response) = try await URLSession.shared.data(for: req)
+            guard (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
+            return try JSONSerialization.jsonObject(with: respData) as? [String: Any]
+        } catch {
+            return nil
+        }
+    }
+
+    private static func postAppMusicu(module: String, method: String, param: [String: Any], uin: String, cookies: [String: String]) async -> [String: Any]? {
+        let key = loginKey(from: cookies)
+        let lt = loginType(from: cookies)
+        var comm: [String: Any] = [
+            "ct": 11,
+            "cv": 14090008,
+            "v": 14090008,
+            "chid": "10003505",
+            "tmeAppID": "qqmusic",
+            "format": "json",
+            "inCharset": "utf-8",
+            "outCharset": "utf-8",
+            "tmeLoginType": lt,
+        ]
+        if !uin.isEmpty && uin != "0" {
+            comm["qq"] = uin
+            comm["uin"] = uin
+        }
+        if !key.isEmpty {
+            comm["authst"] = key
+        }
+        let payload: [String: Any] = [
+            "comm": comm,
+            "req_0": [
+                "module": module,
+                "method": method,
+                "param": param,
+            ],
+        ]
+        let ck = appCookieHeader(uin: uin, cookies: cookies)
+        guard let root = await postMusicuRaw(payload, cookieHeader: ck, userAgent: "QQMusic 14090008(android 10)"),
+              intValue(root["code"]) == 0,
+              let req0 = root["req_0"] as? [String: Any],
+              intValue(req0["code"]) == 0,
+              let data = req0["data"] as? [String: Any]
+        else { return nil }
+        return data
+    }
+
+    private static func fetchProfile(uin: String, cookieHeader: String, cookies: [String: String], usesFallback: Bool = true) async -> ProfileResult {
+        let fallbackNick = usesFallback ? (decodedPtNickname(cookies).isEmpty ? defaultNickname(for: uin) : decodedPtNickname(cookies)) : decodedPtNickname(cookies)
+        let fallbackAvatar = httpsURL(cookies["logo"] ?? "")
+
+        var resolvedNick = ""
+        var resolvedAvatar = fallbackAvatar
+        var resolvedVip = ""
+
+        // 1. App 会话 UnifiedHomepageSrv.GetHomepageHeader（微信登录需传 encryptUin 或 str_musicid）
+        let euin = encryptedUin(from: cookies)
+        let headerTargets = [euin, uin]
+            .filter { !$0.isEmpty && $0 != "0" }
+            .reduce(into: [String]()) { out, val in
+                if !out.contains(val) { out.append(val) }
+            }
+        for target in headerTargets {
+            if let data = await postAppMusicu(
+                module: "music.UnifiedHomepage.UnifiedHomepageSrv",
+                method: "GetHomepageHeader",
+                param: ["uin": target, "IsQueryTabDetail": 0],
+                uin: uin,
+                cookies: cookies
+            ), let info = data["Info"] as? [String: Any], let base = info["BaseInfo"] as? [String: Any] {
+                let candidateNick = usableNickname(firstNonEmpty(base["Name"], base["Nick"], base["Nickname"]))
+                let candidateAvatar = httpsURL(firstNonEmpty(base["BigAvatar"], base["Avatar"], base["HeadPic"], base["Logo"]))
+                if resolvedNick.isEmpty && !candidateNick.isEmpty { resolvedNick = candidateNick }
+                if resolvedAvatar.isEmpty && !candidateAvatar.isEmpty { resolvedAvatar = candidateAvatar }
+                if !resolvedNick.isEmpty && !resolvedAvatar.isEmpty { break }
+            }
+        }
+
+        // 2. GetLoginUserInfo（App comm 与 Web comm 依次尝试）
+        if resolvedNick.isEmpty || resolvedAvatar.isEmpty {
+            let key = loginKey(from: cookies)
+            let lt = loginType(from: cookies)
+            let infoData: [String: Any]?
+            if let appInfo = await postAppMusicu(
+                module: "music.UserInfo.userInfoServer",
+                method: "GetLoginUserInfo",
+                param: [:],
+                uin: uin,
+                cookies: cookies
+            ) {
+                infoData = appInfo
+            } else {
+                var webComm: [String: Any] = ["ct": 24, "cv": 0, "uin": Int64(uin) ?? 0, "format": "json", "tmeLoginType": lt]
+                if !uin.isEmpty && uin != "0" { webComm["qq"] = uin }
+                if !key.isEmpty { webComm["authst"] = key }
+                if let root = await postMusicuRaw([
+                    "comm": webComm,
+                    "req_0": ["module": "music.UserInfo.userInfoServer", "method": "GetLoginUserInfo", "param": [String: Any]()],
+                ], cookieHeader: cookieHeader),
+                   let req0 = root["req_0"] as? [String: Any],
+                   intValue(req0["code"]) == 0 {
+                    infoData = req0["data"] as? [String: Any]
+                } else {
+                    infoData = nil
+                }
+            }
+            if let info = infoData?["info"] as? [String: Any] {
+                let n = usableNickname(firstNonEmpty(info["nick"], info["nickname"]))
+                let a = httpsURL(firstNonEmpty(info["logo"], info["headpic"], info["headurl"], info["avatar"], info["avatarUrl"], info["pic"]))
+                if resolvedNick.isEmpty && !n.isEmpty { resolvedNick = n }
+                if resolvedAvatar.isEmpty && !a.isEmpty { resolvedAvatar = a }
+            }
+        }
+
+        // 3. Legacy fcg_get_profile_homepage（使用真实 gtk，兼容 userid=0 探测）
+        if resolvedNick.isEmpty || resolvedAvatar.isEmpty {
+            let gtk = calcGtk(cookies)
+            let pCookie = playlistCookieHeader(cookies)
+            let cookieCandidates = [pCookie, cookieHeader]
+                .filter { !$0.isEmpty }
+                .reduce(into: [String]()) { out, val in if !out.contains(val) { out.append(val) } }
+            var homeURLs: [String] = []
+            if !uin.isEmpty && uin.allSatisfy(\.isNumber) {
+                homeURLs.append("https://c.y.qq.com/rsc/fcgi-bin/fcg_get_profile_homepage.fcg?cid=205360838&userid=\(uin)&reqfrom=1&g_tk=\(gtk)&loginUin=\(uin)&hostUin=0&format=json&inCharset=utf8&outCharset=utf-8&notice=0&platform=yqq.json&needNewCode=0")
+            }
+            homeURLs.append("https://c.y.qq.com/rsc/fcgi-bin/fcg_get_profile_homepage.fcg?cid=205360838&ct=20&userid=0&reqfrom=1&reqtype=0&g_tk=\(gtk)&format=json")
+
+            outer: for url in homeURLs {
+                for ck in cookieCandidates {
+                    if let root = await httpGetJSON(url, cookieHeader: ck, referer: "https://y.qq.com/"),
+                       intValue(root["code"]) == 0,
+                       let payload = root["data"] as? [String: Any],
+                       let creator = payload["creator"] as? [String: Any] {
+                        let n = usableNickname(firstNonEmpty(creator["nick"], creator["nickname"]))
+                        let a = httpsURL(firstNonEmpty(creator["headpic"], creator["logo"], creator["headurl"]))
+                        let v = parseVipBadge(from: creator)
+                        if resolvedNick.isEmpty && !n.isEmpty { resolvedNick = n }
+                        if resolvedAvatar.isEmpty && !a.isEmpty { resolvedAvatar = a }
+                        if resolvedVip.isEmpty && !v.isEmpty { resolvedVip = v }
+                        if !resolvedNick.isEmpty && !resolvedAvatar.isEmpty { break outer }
+                    }
+                }
+            }
+        }
+
+        // 4. QQ 头像兜底（仅纯 QQ 号，微信登录不使用）
+        if resolvedAvatar.isEmpty, !isWeChatCookies(cookies), !uin.isEmpty, uin.allSatisfy(\.isNumber) {
+            resolvedAvatar = "https://q.qlogo.cn/headimg_dl?dst_uin=\(uin)&spec=640"
+        }
+
+        return ProfileResult(
+            nickname: resolvedNick.isEmpty ? fallbackNick : resolvedNick,
+            avatarURL: resolvedAvatar,
+            vipBadge: resolvedVip
+        )
     }
 
     private static func parseVipBadge(from creator: [String: Any]) -> String {
@@ -1939,44 +2428,65 @@ final class QQMusicAuth: ObservableObject {
         return best
     }
 
-    private static func fetchVipBadge(uin: String, cookieHeader: String) async -> String {
-        guard let url = URL(string: "https://u.y.qq.com/cgi-bin/musicu.fcg") else { return "" }
-        let body: [String: Any] = [
-            "comm": ["ct": 24, "cv": 0, "uin": uin.isEmpty ? "0" : uin],
+    private static func fetchVipBadge(uin: String, cookieHeader: String, cookies: [String: String] = [:]) async -> String {
+        let key = loginKey(from: cookies)
+        let lt = loginType(from: cookies)
+
+        // 1. VipLogin.VipLoginInter.vip_login_base（支持微信 tmeLoginType=1）
+        if let appData = await postAppMusicu(
+            module: "VipLogin.VipLoginInter",
+            method: "vip_login_base",
+            param: [:],
+            uin: uin,
+            cookies: cookies
+        ), let identity = appData["identity"] as? [String: Any] {
+            if intValue(identity["HugeVip"]) > 0 { return "超级会员" }
+            if intValue(identity["LMFlag"]) > 0 || intValue(identity["svip"]) > 0 { return "豪华绿钻" }
+            if intValue(identity["vip"]) > 0 { return "绿钻 VIP" }
+        }
+
+        var comm: [String: Any] = ["ct": 24, "cv": 0, "uin": Int64(uin) ?? 0, "format": "json", "tmeLoginType": lt]
+        if !uin.isEmpty && uin != "0" { comm["qq"] = uin }
+        if !key.isEmpty { comm["authst"] = key }
+        let ck = appCookieHeader(uin: uin, cookies: cookies)
+        if let vipRoot = await postMusicuRaw([
+            "comm": comm,
+            "req_0": [
+                "module": "VipLogin.VipLoginInter",
+                "method": "vip_login_base",
+                "param": [String: Any](),
+            ],
+        ], cookieHeader: ck.isEmpty ? cookieHeader : ck),
+           let req0 = vipRoot["req_0"] as? [String: Any],
+           intValue(req0["code"]) == 0,
+           let payload = req0["data"] as? [String: Any],
+           let identity = payload["identity"] as? [String: Any] {
+            if intValue(identity["HugeVip"]) > 0 { return "超级会员" }
+            if intValue(identity["LMFlag"]) > 0 || intValue(identity["svip"]) > 0 { return "豪华绿钻" }
+            if intValue(identity["vip"]) > 0 { return "绿钻 VIP" }
+        }
+
+        // 2. Fallback: music.member.getVipInfo.get_vip_info
+        if let root = await postMusicuRaw([
+            "comm": comm,
             "req_0": [
                 "module": "music.member.getVipInfo",
                 "method": "get_vip_info",
                 "param": [String: Any](),
             ],
-        ]
-        guard let jsonData = try? JSONSerialization.data(withJSONObject: body) else { return "" }
-
-        var req = URLRequest(url: url, timeoutInterval: 10)
-        req.httpMethod = "POST"
-        req.httpBody = jsonData
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
-        req.setValue("https://y.qq.com/", forHTTPHeaderField: "Referer")
-        req.setValue(apiUserAgent, forHTTPHeaderField: "User-Agent")
-
-        do {
-            let (data, response) = try await URLSession.shared.data(for: req)
-            guard (response as? HTTPURLResponse)?.statusCode == 200,
-                  let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let req0 = root["req_0"] as? [String: Any],
-                  let payload = req0["data"] as? [String: Any]
-            else { return "" }
-
-            if (payload["super_vip"] as? Int ?? 0) > 0 || (payload["svip"] as? Int ?? 0) > 0 {
+        ], cookieHeader: cookieHeader.isEmpty ? ck : cookieHeader),
+           let req0 = root["req_0"] as? [String: Any],
+           let payload = req0["data"] as? [String: Any] {
+            if intValue(payload["super_vip"]) > 0 || intValue(payload["svip"]) > 0 {
                 return "超级会员"
             }
-            if (payload["vip"] as? Int ?? 0) > 0 || (payload["green_vip"] as? Int ?? 0) > 0 || (payload["is_vip"] as? Int ?? 0) > 0 {
+            if intValue(payload["vip"]) > 0 || intValue(payload["green_vip"]) > 0 || intValue(payload["is_vip"]) > 0 {
                 return "绿钻 VIP"
             }
             if let vipType = payload["vip_type"] as? String, !vipType.isEmpty, vipType != "0" {
                 return "VIP"
             }
-        } catch {}
+        }
         return ""
     }
 
@@ -2001,23 +2511,23 @@ final class QQMusicAuth: ObservableObject {
 
     private func androidComm() -> [String: Any] {
         var authst = ""
+        var lt = 2
         if let rec = records.first(where: { $0.uin == activeUin }) {
-            for k in ["qm_keyst", "qqmusic_key", "musickey", "music_key", "p_skey", "skey"] {
-                if let v = rec.cookies[k]?.trimmingCharacters(in: .whitespacesAndNewlines), !v.isEmpty {
-                    authst = v
-                    break
-                }
-            }
+            authst = Self.loginKey(from: rec.cookies)
+            lt = Self.loginType(from: rec.cookies)
         }
         var comm: [String: Any] = [
             "ct": 11,
-            "cv": 13020508,
+            "cv": 14090008,
+            "v": 14090008,
             "tmeAppID": "qqmusic",
             "format": "json",
             "inCharset": "utf-8",
             "outCharset": "utf-8",
             "uin": activeUin.isEmpty ? "0" : activeUin,
+            "tmeLoginType": lt,
         ]
+        if !activeUin.isEmpty && activeUin != "0" { comm["qq"] = activeUin }
         if !authst.isEmpty { comm["authst"] = authst }
         return comm
     }
@@ -2927,15 +3437,20 @@ final class QQMusicAuth: ObservableObject {
         if !exactID.isEmpty && exactID != "0" {
             cookies["str_musicid"] = exactID
             cookies["uin"] = exactID
+            cookies["qqmusic_uin"] = exactID
         } else if let musicID = data["musicid"] as? NSNumber, musicID.int64Value > 0 {
-            cookies["uin"] = musicID.stringValue
-            cookies["str_musicid"] = musicID.stringValue
+            let uid = musicID.stringValue
+            cookies["uin"] = uid
+            cookies["str_musicid"] = uid
+            cookies["qqmusic_uin"] = uid
         } else if let musicID = data["musicid"] as? String, !musicID.isEmpty && musicID != "0" {
             cookies["uin"] = musicID
             cookies["str_musicid"] = musicID
+            cookies["qqmusic_uin"] = musicID
         }
         let loginType = (data["loginType"] as? Int) ?? defaultLoginType
         cookies["music_login_type"] = String(loginType)
+        cookies["tmeLoginType"] = String(loginType)
         cookies["login_type"] = String(loginType)
         if loginType == 1, let uid = cookies["uin"], !uid.isEmpty {
             cookies["wxuin"] = uid.hasPrefix("o") ? uid : "o\(uid)"

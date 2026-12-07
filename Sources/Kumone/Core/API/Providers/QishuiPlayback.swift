@@ -259,7 +259,6 @@ extension QishuiMusicAPI {
         }
     }
 
-    #if os(iOS)
     func firstPartyPlaybackForAlternateAccount(track: Track, query: String,
                                                quality: AudioQuality? = nil) async throws -> PlaybackResource? {
         guard isLoggedIn else { return nil }
@@ -269,7 +268,7 @@ extension QishuiMusicAPI {
         let resources = (found["result_groups"] as? [[String: Any]] ?? [])
             .flatMap { $0["data"] as? [[String: Any]] ?? [] }
         guard let candidate = resources.compactMap(Self.trackEntity).compactMap(Self.song).first(where: {
-            PlaybackSources.matches(track, title: $0.name, artist: $0.artists, durationMS: $0.duration * 1_000)
+            PlaybackTrackMatch.matches(track, title: $0.name, artist: $0.artists, durationMS: $0.duration * 1_000)
         }), let id = candidate.qishui?.trackID else { return nil }
         // Only use a full, directly authorized stream from the first-party response.
         let body = try await send(host: .pc, path: Self.trackPath,
@@ -284,7 +283,7 @@ extension QishuiMusicAPI {
         }
         return offered.first { $0.playAuth.isEmpty }
     }
-    #endif
+
 
     private func playbackStreams(trackID: String) async throws -> [PlaybackResource] {
         let account = credentials

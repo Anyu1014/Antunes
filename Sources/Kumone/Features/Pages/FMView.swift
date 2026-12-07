@@ -34,9 +34,9 @@ struct FMView: View {
         }
         .navigationTitle("漫游")
         .compatHiddenToolbarBackground()
+        #if os(iOS)
         // 横屏不要那条系统顶栏（右半会露出一块材质），标题自己画在左上角。
         .toolbar(isLandscape ? .hidden : .visible, for: .navigationBar)
-        #if os(iOS)
         .task(id: artworkURL) { await loadArtwork() }
         #endif
     }

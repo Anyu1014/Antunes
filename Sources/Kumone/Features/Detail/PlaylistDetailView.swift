@@ -95,6 +95,10 @@ struct PlaylistDetailView: View {
         model.detail?.specialType == 5 && isOwnPlaylist
     }
 
+    private var isNeteaseLikedPlaylist: Bool {
+        isLikedList || isOwnLikedSongs
+    }
+
     /// iOS reveals the in-list search for every playlist (macOS keeps its
     /// search field in the action row).
     private var supportsPlaylistSearch: Bool {
@@ -370,6 +374,9 @@ struct PlaylistDetailView: View {
                     Text(detail.playCount > 0 ? "\(detail.trackCount) 首 · \(Formatters.playCount(detail.playCount)) 次播放" : "\(detail.trackCount) 首")
                         .font(.footnote).foregroundStyle(.secondary).lineLimit(1)
                     Spacer(minLength: 4)
+                    if isNeteaseLikedPlaylist {
+                        heartbeatCircleButton()
+                    }
                     selectToggleButton()
                     downloadButton(detail, compact: true)
                 }
@@ -481,6 +488,7 @@ struct PlaylistDetailView: View {
     /// The play-all row. Only this row stays pinned while the list scrolls.
     @ViewBuilder
     private var pinnedActionBar: some View {
+        #if os(iOS)
         if isCompact, !isSearchActive, model.loadedScope == account.offlineScope, let detail = model.detail {
             compactActionBar(detail)
                 .padding(.horizontal, 16)
@@ -491,6 +499,7 @@ struct PlaylistDetailView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 // 吸顶条自己不再铺底：横屏的底由系统导航栏提供，这里只留按钮本身。
         }
+        #endif
     }
 
     /// Everything below the pinned header.
@@ -499,6 +508,7 @@ struct PlaylistDetailView: View {
         if model.loadedScope == account.offlineScope, let detail = model.detail {
             let filteredTracks = model.filteredTracks
             VStack(alignment: .leading, spacing: isCompact ? 16 : 20) {
+                #if os(iOS)
                 if isSearchActive {
                     ListSearchBar(text: $model.filter, isFocused: $searchFocused) {
                         model.filter = ""
@@ -509,6 +519,7 @@ struct PlaylistDetailView: View {
                     .padding(.top, 8)
                     .transition(.opacity)
                 }
+                #endif
 
                 if supportsPlaylistSearch && TrackSearch.query(model.filter) != nil {
                     SongSearchSummary(
@@ -544,6 +555,7 @@ struct PlaylistDetailView: View {
         if model.loadedScope == account.offlineScope, let detail = model.detail {
             let filteredTracks = model.filteredTracks
             if !isSearchActive {
+                #if os(iOS)
                 if isCompact {
                     compactHeader(detail)
                         .padding(.horizontal, 16)
@@ -553,6 +565,11 @@ struct PlaylistDetailView: View {
                         .padding(.horizontal, Theme.Layout.contentInset)
                         .padding(.top, 16)
                 }
+                #else
+                regularHeader(detail)
+                    .padding(.horizontal, Theme.Layout.contentInset)
+                    .padding(.top, 16)
+                #endif
             }
 
             #if os(iOS)
@@ -643,12 +660,15 @@ struct PlaylistDetailView: View {
 
     // MARK: - Compact (Mobile) Header
 
+    #if os(iOS)
     private func compactHeader(_ detail: PlaylistDetail) -> some View {
         VStack(alignment: .leading, spacing: 14) {
             compactHero(detail)
             compactActionBar(detail)
         }
     }
+
+    #endif
 
     private var playlistEditorChevron: some View {
         Button { showFullDescription = true } label: {
@@ -811,6 +831,7 @@ struct PlaylistDetailView: View {
         #endif
     }
 
+    #if os(iOS)
     private func compactActionBar(_ detail: PlaylistDetail) -> some View {
         Group {
             if isSelecting {
@@ -837,22 +858,15 @@ struct PlaylistDetailView: View {
                 .buttonStyle(.pressable)
                 .disabled(playable.isEmpty)
 
+                if isNeteaseLikedPlaylist {
+                    heartbeatCircleButton()
+                }
+
                 selectToggleButton()
 
                 downloadButton(detail, compact: true)
 
-                if isLikedList {
-                    Button {
-                        startHeartbeat()
-                    } label: {
-                        Image(systemName: "heart.circle.fill")
-                            .font(.system(size: 18))
-                            .foregroundStyle(Theme.accent)
-                            .frame(width: 38, height: 38)
-                            .background(.primary.opacity(0.06), in: Circle())
-                    }
-                    .buttonStyle(.pressable)
-                } else if !isOwnPlaylist, account.isLoggedIn {
+                if !isNeteaseLikedPlaylist, !isOwnPlaylist, account.isLoggedIn {
                     Button {
                         toggleSubscribe(detail)
                     } label: {
@@ -870,6 +884,8 @@ struct PlaylistDetailView: View {
         }
         .animation(AppAnimation.standard, value: isSelecting)
     }
+
+    #endif
 
     // MARK: - Regular (Desktop / iPad) Header
 
@@ -947,12 +963,24 @@ struct PlaylistDetailView: View {
         .frame(height: 210)
     }
 
+    @ViewBuilder
     private func actionRow(_ detail: PlaylistDetail) -> some View {
+        #if os(iOS)
         Group {
             if isSelecting {
                 selectionBar(detail)
             } else {
-            HStack(spacing: 10) {
+                regularActions(detail)
+            }
+        }
+        .animation(AppAnimation.standard, value: isSelecting)
+        #else
+        regularActions(detail)
+        #endif
+    }
+
+    private func regularActions(_ detail: PlaylistDetail) -> some View {
+        HStack(spacing: 10) {
             Button {
                 player.play(tracks: playable, source: .playlist(playlistID),
                             context: .playlist(id: playlistID, name: detail.name))
@@ -968,7 +996,9 @@ struct PlaylistDetailView: View {
             .buttonStyle(.pressable)
             .disabled(playable.isEmpty)
 
+            #if os(iOS)
             selectToggleButton()
+            #endif
 
             if isLikedList {
                 Button {
@@ -1007,10 +1037,7 @@ struct PlaylistDetailView: View {
 
             ListFilterField(placeholder: "搜索歌单内歌曲", text: $model.filter)
             #endif
-            }
-            }
         }
-        .animation(AppAnimation.standard, value: isSelecting)
     }
 
     private var playable: [Track] {
@@ -1052,7 +1079,24 @@ struct PlaylistDetailView: View {
         }
     }
 
+    #if os(iOS)
     // MARK: - Selection
+
+    private func heartbeatCircleButton() -> some View {
+        Button {
+            startHeartbeat()
+        } label: {
+            Image(systemName: "heart.circle.fill")
+                .font(.system(size: 18))
+                .foregroundStyle(Theme.accent)
+                .frame(width: 38, height: 38)
+                .background(.primary.opacity(0.06), in: Circle())
+        }
+        .buttonStyle(.pressable)
+        .disabled(playable.isEmpty)
+        .accessibilityLabel("心动模式")
+        .accessibilityIdentifier("playlist-heartbeat-button")
+    }
 
     private func selectToggleButton() -> some View {
         Button {
@@ -1161,6 +1205,8 @@ struct PlaylistDetailView: View {
             ToastCenter.shared.show(String(localized: "已收藏 \(tracks.count) 首"))
         }
     }
+
+    #endif
 
     private func downloadButton(_ detail: PlaylistDetail, compact: Bool = false) -> some View {
         DownloadCollectionButton(tracks: model.tracks, owner: "playlist:\(playlistID)", name: detail.name,

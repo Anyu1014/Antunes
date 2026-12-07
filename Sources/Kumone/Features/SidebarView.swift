@@ -9,15 +9,101 @@ struct SidebarView: View {
     @State private var showNewPlaylist = false
     @State private var newPlaylistName = ""
     @State private var avatarImage: PlatformImage?
-#if os(iOS)
+#if os(macOS)
+    @AppStorage("tabOrder") private var tabOrder = "home,explore,fm,search,library"
+    @AppStorage("libraryOrder") private var libraryOrder = "liked,daily,recents,collections,downloads,cloud,rank"
+    @AppStorage("libraryShowsLiked") private var libraryShowsLiked = true
+    @AppStorage("libraryShowsDaily") private var libraryShowsDaily = true
+    @AppStorage("libraryShowsRecents") private var libraryShowsRecents = true
+    @AppStorage("libraryShowsRank") private var libraryShowsRank = true
+    @AppStorage("libraryShowsCollections") private var libraryShowsCollections = true
+    @AppStorage("libraryShowsDownloads") private var libraryShowsDownloads = true
+    @AppStorage("libraryShowsCloud") private var libraryShowsCloud = true
+    @AppStorage("libraryShowsCreatedPlaylists") private var libraryShowsCreatedPlaylists = true
+    @AppStorage("libraryShowsCollectedPlaylists") private var libraryShowsCollectedPlaylists = true
+
+    private func ordered(_ keys: [String], by raw: String) -> [String] {
+        let order = raw.split(separator: ",").map(String.init)
+        return keys.sorted { (order.firstIndex(of: $0) ?? 99) < (order.firstIndex(of: $1) ?? 99) }
+    }
+#endif
+#if os(macOS)
+    @Environment(\.openSettings) private var openSettings
+#elseif os(iOS)
     // iPad renders this sidebar layout (IOSMainWindow routes .pad to MainWindow)
     // and, unlike the iPhone tab bar, had no Settings entry — leaving audio
     // quality and other options unreachable (#67/#59). Surface it in the footer.
     @Environment(\.presentSettingsSheet) private var presentSettingsSheet
 #endif
 
+    private var showsPlaylistGroups: Bool {
+#if os(macOS)
+        account.hasAuthCookie && (settings.showLibrary || !settings.anySectionEnabled)
+#else
+        account.hasAuthCookie
+#endif
+    }
+
+    private var showsCreatedPlaylists: Bool {
+#if os(macOS)
+        libraryShowsCreatedPlaylists
+#else
+        true
+#endif
+    }
+
+    private var showsCollectedPlaylists: Bool {
+#if os(macOS)
+        libraryShowsCollectedPlaylists
+#else
+        true
+#endif
+    }
+
     var body: some View {
         List {
+#if os(macOS)
+            Section {
+                ForEach(ordered(["home", "explore", "fm", "search"], by: tabOrder), id: \.self) { key in
+                    switch key {
+                    case "home":
+                        if settings.showHome { row(.home, title: "推荐", icon: "house.fill") }
+                    case "explore":
+                        if settings.showExplore { row(.explore, title: account.activePlatform.isExtraPlatform ? "探索" : "精选", icon: "square.grid.2x2.fill") }
+                    case "fm":
+                        if settings.showFM { row(.fm, title: "漫游", icon: "wave.3.right.circle.fill") }
+                    case "search":
+                        if settings.showSearch { row(.search, title: "搜索", icon: "magnifyingglass") }
+                    default:
+                        EmptyView()
+                    }
+                }
+            }
+            if settings.showLibrary || !settings.anySectionEnabled {
+                Section("我的") {
+                    ForEach(ordered(["liked", "daily", "recents", "collections", "downloads", "cloud", "rank"], by: libraryOrder), id: \.self) { key in
+                        switch key {
+                        case "liked":
+                            if account.hasAuthCookie && libraryShowsLiked { row(.likedSongs, title: "我喜欢的音乐", icon: "heart.fill") }
+                        case "daily":
+                            if account.hasAuthCookie && libraryShowsDaily { row(.daily, title: "每日推荐", icon: "calendar") }
+                        case "recents":
+                            if account.hasAuthCookie && libraryShowsRecents { row(.recents, title: "最近播放", icon: "clock.fill") }
+                        case "rank":
+                            if account.hasAuthCookie && libraryShowsRank { row(.listeningRank, title: "听歌排行", icon: "chart.bar.fill") }
+                        case "collections":
+                            if account.hasAuthCookie && libraryShowsCollections { row(.collections, title: "我的收藏", icon: "star.fill") }
+                        case "downloads":
+                            if libraryShowsDownloads { row(.downloaded, title: "已下载", icon: "arrow.down.circle.fill") }
+                        case "cloud":
+                            if account.hasAuthCookie && libraryShowsCloud { row(.cloud, title: "音乐云盘", icon: "icloud.fill") }
+                        default:
+                            EmptyView()
+                        }
+                    }
+                }
+            }
+#else
             Section {
                 if settings.showHome {
                     row(.home, title: "推荐", icon: "house.fill")
@@ -42,8 +128,10 @@ struct SidebarView: View {
                     row(.collections, title: "我的收藏", icon: "star.fill")
                     row(.cloud, title: "音乐云盘", icon: "icloud.fill")
                 }
-
-                if !account.createdPlaylists.isEmpty {
+            }
+#endif
+            if showsPlaylistGroups {
+                if !account.createdPlaylists.isEmpty && showsCreatedPlaylists {
                     Section {
                         ForEach(account.createdPlaylists) { playlist in
                             playlistRow(playlist)
@@ -69,7 +157,7 @@ struct SidebarView: View {
                     }
                 }
 
-                if !account.subscribedPlaylists.isEmpty {
+                if !account.subscribedPlaylists.isEmpty && showsCollectedPlaylists {
                     Section("收藏的歌单") {
                         ForEach(account.subscribedPlaylists) { playlist in
                             playlistRow(playlist)
@@ -190,8 +278,13 @@ struct SidebarView: View {
                 .accessibilityLabel(Text("搜索"))
                 }
 
+#endif
                 Button {
+#if os(macOS)
+                    openSettings()
+#else
                     presentSettingsSheet()
+#endif
                 } label: {
                     Image(systemName: "gearshape")
                         .font(.system(size: 17))
@@ -202,7 +295,6 @@ struct SidebarView: View {
                 .buttonStyle(.plain)
                 .padding(.trailing, 6)
                 .accessibilityLabel(Text("设置"))
-#endif
             }
         }
         .background(.ultraThinMaterial)

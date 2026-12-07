@@ -80,7 +80,11 @@ struct LoginSheet: View {
                 .pickerStyle(.segmented)
                 .labelsHidden()
                 .padding(.horizontal, 12)
+                #if os(macOS)
+                .frame(maxWidth: 420)
+                #else
                 .frame(maxWidth: 360)
+                #endif
                 .disabled(smsLoggingIn || syncedLoggingIn)
 
                 if platform == .netease {
@@ -139,7 +143,11 @@ struct LoginSheet: View {
             .padding(.vertical, platform == .qq ? 10 : 0)
             .padding(.bottom, platform == .qq ? 8 : 20)
         }
+        #if os(macOS)
+        .frame(minWidth: 440, maxWidth: platform == .qq ? .infinity : 440)
+        #else
         .frame(minWidth: 320, maxWidth: platform == .qq ? .infinity : 320)
+        #endif
         .overlay(alignment: .top) {
             if let toast = toasts.current { ToastView(toast: toast).padding(.top, 8) }
         }

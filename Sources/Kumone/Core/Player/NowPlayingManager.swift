@@ -208,22 +208,13 @@ final class NowPlayingManager {
             return .success
         }
 
-        #if os(macOS)
-        player.$queueOrder
-            .map { $0 == .shuffled }
-            .removeDuplicates()
-            .sink { enabled in
-                center.changeShuffleModeCommand.currentShuffleType = enabled ? .items : .off
-            }
-            .store(in: &playbackStateCancellables)
-        #else
         player.$shuffleEnabled
             .removeDuplicates()
             .sink { enabled in
                 center.changeShuffleModeCommand.currentShuffleType = enabled ? .items : .off
             }
             .store(in: &playbackStateCancellables)
-        #endif
+
 
         player.$repeatMode
             .removeDuplicates()

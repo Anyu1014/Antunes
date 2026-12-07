@@ -68,7 +68,7 @@ struct MessagesView: View {
         }
         .safeAreaInset(edge: .bottom, spacing: 0) { PlayerClearanceSpacer() }
         .navigationTitle("私信")
-        .navigationBarTitleDisplayMode(.inline)
+        .compatInlineNavigationTitle()
         .task(id: isQQ ? "qq:\(qqAuth.uin)" : "ne:\(currentUserID ?? 0)") {
             if isQQ { await loadQQ() } else { await load(ownerID: currentUserID) }
         }
@@ -217,7 +217,7 @@ struct ConversationView: View {
             }
         }
         .navigationTitle(ownsConversation ? nickname : String(localized: "私信"))
-        .navigationBarTitleDisplayMode(.inline)
+        .compatInlineNavigationTitle()
         .task(id: currentAccount) {
             guard !Task.isCancelled, currentAccount == account.authenticatedAccountID else { return }
             resetIfAccountChanged()
@@ -443,7 +443,7 @@ private struct QQChatView: View {
             .padding(.vertical, 10)
         }
         .navigationTitle(session.nickname)
-        .navigationBarTitleDisplayMode(.inline)
+        .compatInlineNavigationTitle()
         .task(id: session.id) { await load() }
     }
 

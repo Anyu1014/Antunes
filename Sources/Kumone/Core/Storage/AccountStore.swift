@@ -75,9 +75,7 @@ final class AccountStore: ObservableObject {
     }
 
     private init() {
-        #if os(iOS)
         if let records = try? SavedMusicAccounts.load() { publishSavedAccounts(records) }
-        #endif
         if let snapshot = AccountSnapshotStorage.shared.load(fingerprint: MusicClient.shared.authenticationFingerprint) {
             profile = snapshot.profile
             likedTrackIDs = snapshot.likedTrackIDs
@@ -121,11 +119,9 @@ final class AccountStore: ObservableObject {
             let fetched = try await MusicAPI.userAccount()
             guard generation == bootstrapGeneration, binding == MusicClient.shared.authenticationFingerprint else { return }
             applyProfile(fetched, binding: binding)
-            #if os(iOS)
             if let fetched {
                 try? saveActiveAccount(fetched)
             }
-            #endif
             saveSnapshot()
         } catch {
             return
@@ -148,9 +144,7 @@ final class AccountStore: ObservableObject {
             let name = fresh.nickname.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !name.isEmpty, name != current.nickname else { return }
             current.nickname = name
-            #if os(iOS)
             do { try saveActiveAccount(current) } catch { return }
-            #endif
             profile = current
             saveSnapshot()
         }
@@ -259,21 +253,15 @@ final class AccountStore: ObservableObject {
         let cookies = MusicClient.shared.authenticationCookies()
         let id = authenticatedAccountID
         let revokeSession = SyncService.shared.shouldRevokeLoginSession(accountID: id)
-        #if os(iOS)
         let previous = try SavedMusicAccounts.load()
         let records = previous.filter { $0.id != id }
         if records.count != previous.count { try SavedMusicAccounts.save(records) }
-        #endif
         do { try MusicClient.shared.clearAuthCookies() }
         catch {
-            #if os(iOS)
             if records.count != previous.count { try? SavedMusicAccounts.save(previous) }
-            #endif
             throw error
         }
-        #if os(iOS)
         publishSavedAccounts(records)
-        #endif
         bootstrapGeneration += 1
         AccountSnapshotStorage.shared.clear()
         applyProfile(nil, binding: nil)
@@ -316,7 +304,6 @@ final class AccountStore: ObservableObject {
                          generation: generation, binding: binding, authorization: authorization)
     }
 
-    #if os(iOS)
     func switchSavedAccount(_ id: Int) async throws {
         guard !(hasAuthCookie && id == authenticatedAccountID) else { return }
         guard let record = try SavedMusicAccounts.load().first(where: { $0.id == id }) else {
@@ -332,13 +319,11 @@ final class AccountStore: ObservableObject {
         try SavedMusicAccounts.save(records)
         publishSavedAccounts(records)
     }
-    #endif
 
     private func publishSavedAccounts(_ records: [SavedMusicAccounts.Record]) {
         savedAccounts = records.map { .init(id: $0.id, nickname: $0.nickname, avatarUrl: $0.avatarUrl) }
     }
 
-    #if os(iOS)
     func savedPlaybackAccounts() -> [SavedPlaybackAccount] {
         ((try? SavedMusicAccounts.load()) ?? []).compactMap { record in
             guard record.cookies["MUSIC_U"]?.isEmpty == false else { return nil }
@@ -346,7 +331,7 @@ final class AccountStore: ObservableObject {
                                         isMember: record.vipType.map { $0 > 0 }, credentials: record.cookies)
         }
     }
-    #endif
+
 
     private func saveActiveAccount(_ profile: UserProfile) throws {
         let previous = try SavedMusicAccounts.load()
@@ -358,11 +343,9 @@ final class AccountStore: ObservableObject {
     /// Deactivates the active NetEase session when switching to a QQ Music account,
     /// preserving the NetEase account in SavedMusicAccounts without revoking its server session.
     func deactivateForSwitch() {
-        #if os(iOS)
         if hasAuthCookie, let current = profile, authenticatedAccountID == current.userId {
             try? saveActiveAccount(current)
         }
-        #endif
         guard hasAuthCookie || profile != nil else { return }
         try? MusicClient.shared.clearAuthCookies()
         bootstrapGeneration += 1
@@ -376,7 +359,6 @@ final class AccountStore: ObservableObject {
         try Task.checkCancellation()
         guard authorization(), generation == bootstrapGeneration,
               binding == MusicClient.shared.authenticationFingerprint else { throw CancellationError() }
-        #if os(iOS)
         let previous = try SavedMusicAccounts.load()
         var records = previous
         if hasAuthCookie, let current = profile, authenticatedAccountID == current.userId {
@@ -387,17 +369,12 @@ final class AccountStore: ObservableObject {
         records = try SavedMusicAccounts.updating(records, profile: verified.profile, cookies: verified.cookies,
                                                    otherPlatformCount: QQMusicAuth.shared.savedAccounts.count + ExtraPlatformAuthStore.shared.savedAccounts.count)
         try SavedMusicAccounts.save(records)
-        #endif
         do { try MusicClient.shared.replaceAuthentication(with: verified.cookies) }
         catch {
-            #if os(iOS)
             try? SavedMusicAccounts.save(previous)
-            #endif
             throw error
         }
-        #if os(iOS)
         publishSavedAccounts(records)
-        #endif
         QQMusicAuth.shared.deactivateForSwitch()
         ExtraPlatformAuthStore.shared.deactivateForSwitch()
         Theme.activePlatform = .netease

@@ -1,10 +1,6 @@
-// macOS player: the dual-deck `PlaybackEngine` with AutoMix, stems and the
-// output-device picker. iOS never gets AutoMix and keeps the original
-// AVPlayer-based `PlayerService` in PlayerServiceIOS.swift (kept identical to
-// the pre-AutoMix file). Exactly one of the two compiles per platform, so
-// every call site sees a single `PlayerService`; anything shared UI calls on
-// it must exist in both, or be guarded with `#if os(macOS)` at the call site.
-#if os(macOS)
+// Historical macOS dual-deck implementation, retained for rollback only.
+// The active implementation on both platforms is PlayerServiceIOS.swift.
+#if false
 import Combine
 import AVFoundation
 import Foundation
@@ -1088,10 +1084,129 @@ final class PlayerService: ObservableObject {
     /// unblock rescue) plus cache-key derivation — shared by playback and
     /// prefetch so both always derive identical keys. Pure: no toasts, no
     /// state changes.
+    func reloadCurrentTrackForSourceChange() {
+        guard let track = currentTrack else { return }
+        bypassLocalForSourceOnce = PlaybackSources.shared.mode != .automatic
+        startPlaying(track, resumeAt: progress)
+    }
+
+    private var bypassLocalForSourceOnce = false
+
+    private func resolveSavedSource(_ account: SavedPlaybackAccount, track: Track, query: String) async throws -> (url: URL, quality: String, durationSeconds: Double)? {
+        // 跨平台借源也跟随用户在设置里选的档位（此前一律 standard，才只能拿到标准音质）。
+        let wantedQuality = SettingsManager.shared.audioQuality.normalized
+        let wantedLevel = wantedQuality.apiLevel
+        let providerQuality: ProviderAudioQuality = {
+            switch wantedQuality {
+            case .hires, .jyeffect, .sky, .jymaster: return .hires
+            case .lossless: return .lossless
+            case .exhigh: return .exhigh
+            case .higher, .standard: return .standard
+            }
+        }()
+        let source: (String, String)?
+        switch account.platform {
+        case .netease:
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.timeoutIntervalForRequest = 8
+            let client = MusicClient(configuration: configuration, persistsCookies: false)
+            client.setCookies(account.credentials)
+            let result = try await MusicAPI.search(query, type: .songs, limit: 10, useActivePlatform: false, using: client)
+            guard let song = result.songs?.first(where: { PlaybackTrackMatch.matches(track, $0) }),
+                  let response = try await MusicAPI.songURL(ids: [song.id], level: wantedLevel, using: client, useActivePlatform: false).first,
+                  response.freeTrialInfo == nil, response.code == 200, let url = response.url else { return nil }
+            source = (url, response.servedQualityLevel(forRequested: wantedLevel))
+        case .qq:
+            source = await QQMusicAuth.shared.playbackFromSavedAccount(account, track: track, query: query, quality: wantedQuality)
+                .map { ($0.url.absoluteString, $0.level) }
+        case .kugou:
+            let api = KugouMusicAPI(playbackCredentials: account.credentials)
+            let songs = try await api.searchSongs(keyword: query, limit: 10)
+            guard let song = songs.first(where: { PlaybackTrackMatch.matches(track, title: $0.name, artist: $0.artists,
+                                                                           durationMS: $0.duration * 1_000) }),
+                  let result = try await api.songURLResult(song: song, quality: providerQuality) else { return nil }
+            source = (result.url, result.quality?.rawValue ?? "standard")
+        case .bodian:
+            let api = BodianMusicAPI()
+            try api.restore(account.credentials)
+            let songs = try await api.searchSongs(keyword: query, limit: 10, offset: 0).songs
+            guard let reference = songs.first(where: { PlaybackTrackMatch.matches(track, title: $0.name, artist: $0.artists,
+                                                                                durationMS: $0.duration * 1_000) })?.bodian else { return nil }
+            let result = try await api.playback(reference, quality: wantedQuality)
+            source = (result.url, result.quality.rawValue)
+        case .qishui:
+            let api = QishuiMusicAPI()
+            try api.restore(account.credentials)
+            source = try await api.firstPartyPlaybackForAlternateAccount(track: track, query: query, quality: wantedQuality).map { ($0.url, $0.level.rawValue) }
+        }
+        guard let source, let url = PlaybackSources.mediaURL(source.0) else { return nil }
+        // Reject previews or unusable links before replacing the current queue item.
+        let asset = AVURLAsset(url: url)
+        let duration = await withTaskGroup(of: Double?.self) { group in
+            group.addTask { (try? await asset.load(.duration))?.seconds }
+            group.addTask { try? await Task.sleep(for: .seconds(5)); return nil }
+            let first = await group.next() ?? nil
+            group.cancelAll()
+            return first
+        }
+        guard let duration, PlaybackTrackMatch.matches(track, title: track.name, artist: track.artistNames,
+                                                     durationMS: duration * 1_000) else { return nil }
+        return (url, source.1, duration)
+    }
+
+    private func resolveAlternateSource(for track: Track, mode: PlaybackSources.Mode) async -> ResolvedSource? {
+        guard !track.isCloud, !usesOfflineQueue else { return nil }
+        let source = track.platformSong?.source ?? (QQMusicAuth.shared.trackMeta(for: track.id) != nil ? .qq : .netease)
+        let active = AccountStore.shared.activePlatform
+        let rawQuality = SettingsManager.shared.audioQuality
+        let wanted: AudioQuality = rawQuality == .higher ? .exhigh : rawQuality
+        if mode.allowsCustom, CustomSourceStore.shared.hasEnabledSources,
+           let result = await CustomSourceResolver.resolve(track: track, quality: wanted),
+           !Task.isCancelled, PlaybackSources.shared.mode == mode {
+            let ext = result.url.pathExtension.isEmpty ? (result.isFLAC ? "flac" : "mp3") : result.url.pathExtension.lowercased()
+            return ResolvedSource(url: result.url,
+                key: EngineAudioCache.Key(trackID: track.id, level: result.quality,
+                    source: "custom:\(result.scriptName)", fileExtension: ext),
+                level: result.quality, unblockSource: result.scriptName, isTrial: false, durationMS: nil)
+        }
+        guard !Task.isCancelled, PlaybackSources.shared.mode == mode, mode.allowsAccounts else { return nil }
+        let excluded = mode.allowsOfficial ? source : active.source
+        var candidates = await PlaybackSources.shared.rankedAccounts(excluding: excluded)
+        if !mode.allowsOfficial, source != active.source {
+            candidates.sort { ($0.platform == source ? 0 : 1) < ($1.platform == source ? 0 : 1) }
+        }
+        let query = track.name + " " + track.artistNames
+        for account in candidates {
+            guard !Task.isCancelled, PlaybackSources.shared.mode == mode else { return nil }
+            guard let result = try? await resolveSavedSource(account, track: track, query: query),
+                  !Task.isCancelled, PlaybackSources.shared.mode == mode,
+                  PlaybackSources.shared.savedAccounts(excluding: excluded).contains(where: { $0.key == account.key && $0.credentials == account.credentials }) else { continue }
+            let ext = result.url.pathExtension.isEmpty ? "mp3" : result.url.pathExtension.lowercased()
+            return ResolvedSource(url: result.url,
+                key: EngineAudioCache.Key(trackID: track.id, level: result.quality,
+                    source: "account:\(account.key)", fileExtension: ext),
+                level: result.quality, unblockSource: account.platform.displayTag, isTrial: false,
+                durationMS: Int((result.durationSeconds * 1000).rounded()))
+        }
+        return nil
+    }
+
     private func resolveSource(for track: Track) async -> ResolvedSource? {
-        let quality = AudioQuality.exhigh.rawValue
+        let quality = SettingsManager.shared.audioQuality.normalized.apiLevel
+        let mode = PlaybackSources.shared.mode
         lastResolveFailure = nil
         guard !Task.isCancelled else { return nil }
+        if !mode.allowsOfficial { return await resolveAlternateSource(for: track, mode: mode) }
+        if let meta = QQMusicAuth.shared.trackMeta(for: track.id) {
+            if let resolved = await QQMusicAuth.shared.resolveAudio(songmid: meta.mid, mediaMid: meta.mediaMid, preferredQuality: quality),
+               !Task.isCancelled, PlaybackSources.shared.mode == mode {
+                let ext = resolved.url.pathExtension.isEmpty ? resolved.fileType : resolved.url.pathExtension.lowercased()
+                return ResolvedSource(url: resolved.url,
+                    key: EngineAudioCache.Key(trackID: track.id, level: resolved.level, source: "qq", fileExtension: ext),
+                    level: resolved.level, unblockSource: nil, isTrial: false, durationMS: nil)
+            }
+            return await resolveAlternateSource(for: track, mode: mode)
+        }
         var data: SongURLData?
         do {
             data = try await MusicAPI.songURLRetrying(ids: [track.id], level: quality).first
@@ -1106,42 +1221,32 @@ final class PlayerService: ObservableObject {
         }
         guard !Task.isCancelled else { return nil }
         var url: URL?
-        var unblock: String?
         if let urlString = data?.url {
             url = URL(string: urlString.replacingOccurrences(of: "http://", with: "https://"))
         }
-        // The service refused — try third-party sources (unblock-style).
-        // #104 made the source list configurable; resolve through the enabled
-        // sources (single-shot here, so nothing is excluded).
-        if url == nil || data?.freeTrialInfo != nil, SettingsManager.shared.enableUnblock {
-            let resolution = await UnblockService.resolve(
-                track,
-                enabledSources: SettingsManager.shared.enabledAudioSourceIDs,
-                excluding: []
-            )
-            if let unblocked = resolution.source {
-                url = unblocked.url
-                unblock = unblocked.displayName
-                data = nil
-            }
+        if (url == nil || data?.freeTrialInfo != nil),
+           let alternate = await resolveAlternateSource(for: track, mode: mode) {
+            return alternate
         }
         guard !Task.isCancelled, let url else { return nil }
         let ext = url.pathExtension.isEmpty ? "mp3" : url.pathExtension.lowercased()
         return ResolvedSource(
             url: url,
             key: EngineAudioCache.Key(trackID: track.id, level: data?.level ?? quality,
-                                source: unblock.map { "unblock:\($0)" } ?? Upstream.tag,
+                                source: Upstream.tag,
                                 fileExtension: ext),
             level: data?.level,
-            unblockSource: unblock,
+            unblockSource: nil,
             isTrial: data?.freeTrialInfo != nil,
             durationMS: data?.time)
     }
 
     private func resolveAndLoad(_ track: Track, generation: Int,
                                 localLease: OfflinePlaybackLease? = nil, resumeAt: TimeInterval = 0) async {
-        // A downloaded copy beats the network, and is all there is without one.
-        if let lease = await acquireOfflineLease(for: track, generation: generation, reusing: localLease) {
+        let bypassLocal = bypassLocalForSourceOnce || PlaybackSources.shared.mode != .automatic
+        bypassLocalForSourceOnce = false
+        // A downloaded copy beats the network unless a specific source was requested.
+        if !bypassLocal, let lease = await acquireOfflineLease(for: track, generation: generation, reusing: localLease) {
             playLocalFile(lease.url, lease: lease, for: track, generation: generation, from: resumeAt)
             return
         }
@@ -2751,33 +2856,77 @@ final class PlayerService: ObservableObject {
         }
     }
 
-    private func loadLyrics(for track: Track, generation: Int) async {
+    func selectLyricsSource(_ source: LyricsSourcePreference, for track: Track) {
+        FallbackLyricsService.setSource(source, for: track.id)
+        guard currentTrack?.id == track.id else {
+            ToastCenter.shared.show("已设为：\(source.title)")
+            return
+        }
+        lyricsTask?.cancel()
+        let generation = resolveGeneration
+        lyricsTask = Task { [weak self] in
+            guard let self else { return }
+            let loaded = await self.loadLyrics(for: track, generation: generation, forceReload: true)
+            guard !Task.isCancelled, self.resolveGeneration == generation, self.currentTrack?.id == track.id else { return }
+            ToastCenter.shared.show(loaded ? "歌词来源已切换为：\(source.title)" : "\(source.title) 未找到该歌曲歌词")
+        }
+    }
+
+    @discardableResult
+    private func loadLyrics(for track: Track, generation: Int, forceReload: Bool = false) async -> Bool {
         isLoadingLyrics = true
         defer {
-            if generation == resolveGeneration {
+            if generation == resolveGeneration && !Task.isCancelled {
                 isLoadingLyrics = false
             }
         }
         let scope = offlineAccountScope
-        if let scope, let saved = await OfflineMetadataStore.shared.lyrics(trackID: track.id, scope: scope) {
-            guard !Task.isCancelled, generation == resolveGeneration else { return }
+        let source = FallbackLyricsService.source(for: track.id)
+        if !forceReload && source == .auto, let scope,
+           let saved = await OfflineMetadataStore.shared.lyrics(trackID: track.id, scope: scope),
+           FallbackLyricsService.hasUsableLyrics(saved) {
+            guard !Task.isCancelled, generation == resolveGeneration else { return false }
             applyLyrics(saved)
         }
-        guard !Task.isCancelled, generation == resolveGeneration, !usesOfflineQueue else { return }
-        let response = try? await MusicAPI.lyric(id: track.id)
-        guard !Task.isCancelled, generation == resolveGeneration, let response else { return }
+        guard !Task.isCancelled, generation == resolveGeneration else { return false }
+        guard !usesOfflineQueue else { return lyrics != nil }
+        var response: LyricResponse?
+        if source != .auto {
+            response = await FallbackLyricsService.resolve(for: track, source: source)
+        } else {
+            if let qqMeta = QQMusicAuth.shared.trackMeta(for: track.id) {
+                response = await QQMusicAuth.shared.fetchLyrics(songmid: qqMeta.mid)
+            } else if QQMusicAuth.shared.isActivePlatform {
+                response = nil
+            } else {
+                response = try? await MusicAPI.lyric(id: track.id)
+            }
+            if !FallbackLyricsService.hasUsableLyrics(response),
+               let matched = await FallbackLyricsService.resolveWithSource(for: track) {
+                guard !Task.isCancelled, generation == resolveGeneration else { return false }
+                response = matched.response
+                FallbackLyricsService.setSource(matched.source, for: track.id)
+            }
+        }
+        guard !Task.isCancelled, generation == resolveGeneration else { return false }
+        guard let response, FallbackLyricsService.hasUsableLyrics(response) else {
+            if forceReload {
+                lyrics = nil
+                currentLyricLRC = nil
+                updateLyricsCursor(at: livePlaybackTime)
+            }
+            return false
+        }
         applyLyrics(response)
-        // The engine caches every song it streams, so each one may play offline.
         if let scope { await OfflineMetadataStore.shared.keepPlaybackData(track: track, lyrics: response, scope: scope) }
+        return true
     }
 
     private func applyLyrics(_ response: LyricResponse) {
         // 同一首歌词会被读两次（离线缓存 + 网络），内容一致时不再覆盖，
         // 否则冷启动后按播放的瞬间歌词会重绘一次，看起来像在闪。
         let parsed = LyricsParser.parse(response)
-        let unchanged = parsed.count == lyrics.count
-            && zip(parsed, lyrics).allSatisfy { $0.at == $1.at && $0.text == $1.text }
-        if unchanged {
+        if parsed == lyrics {
             currentLyricLRC = response.lrc?.lyric
             return
         }

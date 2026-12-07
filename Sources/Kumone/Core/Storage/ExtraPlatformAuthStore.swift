@@ -120,7 +120,6 @@ final class ExtraPlatformAuthStore: ObservableObject {
         AccountStore.shared.savedAccounts.count + QQMusicAuth.shared.savedAccounts.count + records.count
     }
 
-    #if os(iOS)
     func savedPlaybackAccounts() -> [SavedPlaybackAccount] {
         records.compactMap { record in
             guard let platform = ProviderSongSource(rawValue: record.platform.rawValue) else { return nil }
@@ -134,7 +133,7 @@ final class ExtraPlatformAuthStore: ObservableObject {
                                         isMember: SavedPlaybackAccount.memberBadge(record.vipBadge), credentials: record.credentials)
         }
     }
-    #endif
+
 
     func savedAccounts(for platform: MusicPlatform) -> [SavedAccountSummary] {
         savedAccounts.filter { $0.platform == platform }

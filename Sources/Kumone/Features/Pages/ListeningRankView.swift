@@ -36,7 +36,7 @@ struct ListeningRankView: View {
                     HStack(spacing: 0) {
                         column(records: displayedKey == key ? weekRecords : [], periodWeek: true)
                         Rectangle()
-                            .fill(Color(.separator))
+                            .fill(Color.primary.opacity(0.12))
                             .frame(width: 0.5)
                         column(records: displayedKey == key ? allRecords : [], periodWeek: false)
                     }
@@ -56,7 +56,7 @@ struct ListeningRankView: View {
             }
         }
         .navigationTitle(isLandscape ? Text(verbatim: "") : Text("听歌排行"))
-        .navigationBarTitleDisplayMode(.inline)
+        .compatInlineNavigationTitle()
         .progressiveTopBarInLandscape()
         .task(id: key) { await load(key) }
     }

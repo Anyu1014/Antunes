@@ -42,7 +42,6 @@ struct SettingsSheet: View {
 #endif
 
 struct SettingsView: View {
-    #if os(iOS)
     @ObservedObject private var playbackSources = PlaybackSources.shared
     private var playbackSourceMode: Binding<String> {
         Binding(
@@ -56,6 +55,7 @@ struct SettingsView: View {
         )
     }
 
+    #if os(iOS)
     private var coverPreference = CollectionCoverPreference()
     #endif
     @AppStorage("tabBarShowsLabels") private var showsTabBarLabels = false
@@ -76,6 +76,7 @@ struct SettingsView: View {
     @AppStorage("libraryShowsDownloads") private var libraryShowsDownloads = true
     @AppStorage("libraryShowsCloud") private var libraryShowsCloud = true
     @StateObject private var customSourcesPresentation = CustomSourcesPresentation()
+    @StateObject private var fileImporter = FilePicker()
     @EnvironmentObject private var settings: SettingsManager
     @EnvironmentObject private var account: AccountStore
     @ObservedObject private var qqAuth = QQMusicAuth.shared
@@ -91,10 +92,10 @@ struct SettingsView: View {
     private func profileBioPlatform(for key: String) -> MusicPlatform {
         MusicPlatform.allCases.first { key.hasPrefix("\($0.scopePrefix):") } ?? .netease
     }
+    #endif
     @State private var showAddAccount = false
     @State private var switchingAccount: String?
-    @EnvironmentObject private var toasts: ToastCenter
-    #endif
+    @ObservedObject private var toasts = ToastCenter.shared
 
     fileprivate enum SettingsPage: Hashable {
         case storage
@@ -125,10 +126,12 @@ struct SettingsView: View {
             .background(SettingsWindowToolbar(onClose: { navigationPath.removeAll() }))
             .frame(width: 520, height: 620)
             .overlay(alignment: .top) { SettingsToastOverlay() }
+            .filePickerHost(fileImporter)
             .modifier(CustomSourcesPresenter(presentation: customSourcesPresentation))
         #else
         // Navigation lives in `SettingsSheet`, which observes no settings.
         settingsForm
+            .filePickerHost(fileImporter)
             .modifier(CustomSourcesPresenter(presentation: customSourcesPresentation))
         #endif
     }
@@ -200,6 +203,56 @@ struct SettingsView: View {
                 hiddenHomeSections = hidden.sorted().joined(separator: ",")
             }
         ))
+    }
+
+    private var recommendedSectionControls: some View {
+        DisclosureGroup("推荐页板块") {
+            switch account.activePlatform {
+            case .qq:
+                ForEach(HomeSupplement.shortcuts, id: \.self) { section in
+                    homeSectionToggle(section.title, key: section.rawValue)
+                }
+                homeSectionToggle("推荐歌单", key: HomeFeedSlot.recommendedPlaylists.rawValue)
+                homeSectionToggle("新歌首发", key: HomeFeedSlot.regionalHits.rawValue)
+                homeSectionToggle("排行榜", key: HomeFeedSlot.charts.rawValue)
+                homeSectionToggle("新碟上架", key: HomeSupplement.newAlbums.rawValue)
+                homeSectionToggle("推荐歌手", key: HomeSupplement.topArtists.rawValue)
+            case .kugou:
+                homeSectionToggle(HomeSupplement.daily.title, key: HomeSupplement.daily.rawValue)
+                homeSectionToggle(HomeSupplement.privateFM.title, key: HomeSupplement.privateFM.rawValue)
+                homeSectionToggle("近期热播", key: ExtraHomeSectionKey.kugouTrending)
+                homeSectionToggle("专属好歌", key: ExtraHomeSectionKey.kugouForYou)
+                homeSectionToggle("新歌速递", key: ExtraHomeSectionKey.kugouNewSongs)
+                homeSectionToggle("小众宝藏", key: ExtraHomeSectionKey.kugouHiddenGems)
+                homeSectionToggle("排行榜", key: HomeFeedSlot.charts.rawValue)
+                homeSectionToggle("推荐歌单", key: HomeFeedSlot.recommendedPlaylists.rawValue)
+                homeSectionToggle("新碟上架", key: HomeSupplement.newAlbums.rawValue)
+                homeSectionToggle("推荐歌手", key: HomeSupplement.topArtists.rawValue)
+            case .qishui:
+                homeSectionToggle("听歌模式", key: ExtraHomeSectionKey.qishuiListeningModes)
+                homeSectionToggle("排行榜", key: HomeFeedSlot.charts.rawValue)
+                homeSectionToggle("精选电台", key: ExtraHomeSectionKey.qishuiRadios)
+            case .bodian:
+                homeSectionToggle(HomeSupplement.daily.title, key: HomeSupplement.daily.rawValue)
+                homeSectionToggle(HomeSupplement.privateFM.title, key: HomeSupplement.privateFM.rawValue)
+                homeSectionToggle("偶遇心动单曲", key: ExtraHomeSectionKey.bodianEncounterSongs)
+                homeSectionToggle("心动收藏相似推荐", key: ExtraHomeSectionKey.bodianSimilarSongs)
+                homeSectionToggle("排行榜", key: HomeFeedSlot.charts.rawValue)
+                homeSectionToggle("个性化歌单", key: ExtraHomeSectionKey.bodianPersonalPlaylists)
+                homeSectionToggle("宝藏歌单库", key: ExtraHomeSectionKey.bodianTreasurePlaylists)
+                homeSectionToggle("你的主题歌单", key: ExtraHomeSectionKey.bodianThemePlaylists)
+            case .netease:
+                ForEach(HomeSupplement.shortcuts, id: \.self) { section in
+                    homeSectionToggle(section.title, key: section.rawValue)
+                }
+                ForEach(HomeFeedSlot.allCases, id: \.self) { slot in
+                    homeSectionToggle(HomeFeed.defaultTitle(for: slot), key: slot.rawValue)
+                }
+                ForEach(HomeSupplement.shelves, id: \.self) { section in
+                    homeSectionToggle(section.title, key: section.rawValue)
+                }
+            }
+        }
     }
 
     #if os(iOS)
@@ -356,21 +409,17 @@ struct SettingsView: View {
     private var settingsForm: some View {
         Form {
             Section {
-                #if os(iOS)
                 Picker("播放来源", selection: playbackSourceMode) {
                     ForEach(PlaybackSources.Mode.allCases, id: \.rawValue) { mode in
                         Text(mode.title).tag(mode.rawValue)
                     }
                 }
-                #endif
                 Picker("音质", selection: Binding(
                     get: { settings.audioQuality.normalized },
                     set: { newValue in
                         guard settings.audioQuality.normalized != newValue else { return }
                         settings.audioQuality = newValue
-                        #if os(iOS)
                         PlayerService.shared.reloadCurrentTrackForQualityChange()
-                        #endif
                     }
                 )) {
                     ForEach(AudioQuality.selectable) { quality in
@@ -399,12 +448,6 @@ struct SettingsView: View {
                 .accessibilityValue(settings.soundEffectPreset.displayName)
                 .accessibilityIdentifier("settingsSoundEffectsButton")
                 #endif
-                #if os(macOS)
-                Toggle("灰色歌曲解锁", isOn: $settings.enableUnblock)
-                Text("无版权或下架歌曲将从已启用音源中匹配播放")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                #endif
             } header: {
                 #if os(iOS)
                 Text("播放与音效")
@@ -413,29 +456,6 @@ struct SettingsView: View {
                 #endif
             }
             CustomSourcesSection(presentation: customSourcesPresentation)
-            #if os(macOS)
-            AutoMixSettingsSection()
-
-            if settings.enableUnblock {
-                Section {
-                    ForEach(AudioSourceID.allCases, id: \.self) { source in
-                        Toggle(source.displayName, isOn: Binding(
-                            get: { settings.enabledAudioSourceIDs.contains(source) },
-                            set: { isEnabled in
-                                if isEnabled {
-                                    settings.enabledAudioSourceIDs.insert(source)
-                                } else {
-                                    settings.enabledAudioSourceIDs.remove(source)
-                                }
-                            }
-                        ))
-                    }
-                } header: {
-                    Text("音源")
-                }
-            }
-            #endif
-
             #if os(iOS)
             Section("板块管理") {
                 DisclosureGroup("主页板块") {
@@ -479,53 +499,30 @@ struct SettingsView: View {
                         .foregroundStyle(.secondary)
                 }
 
-                DisclosureGroup("推荐页板块") {
-                    switch account.activePlatform {
-                    case .qq:
-                        ForEach(HomeSupplement.shortcuts, id: \.self) { section in
-                            homeSectionToggle(section.title, key: section.rawValue)
-                        }
-                        homeSectionToggle("推荐歌单", key: HomeFeedSlot.recommendedPlaylists.rawValue)
-                        homeSectionToggle("新歌首发", key: HomeFeedSlot.regionalHits.rawValue)
-                        homeSectionToggle("排行榜", key: HomeFeedSlot.charts.rawValue)
-                        homeSectionToggle("新碟上架", key: HomeSupplement.newAlbums.rawValue)
-                        homeSectionToggle("推荐歌手", key: HomeSupplement.topArtists.rawValue)
-                    case .kugou:
-                        homeSectionToggle(HomeSupplement.daily.title, key: HomeSupplement.daily.rawValue)
-                        homeSectionToggle(HomeSupplement.privateFM.title, key: HomeSupplement.privateFM.rawValue)
-                        homeSectionToggle("近期热播", key: ExtraHomeSectionKey.kugouTrending)
-                        homeSectionToggle("专属好歌", key: ExtraHomeSectionKey.kugouForYou)
-                        homeSectionToggle("新歌速递", key: ExtraHomeSectionKey.kugouNewSongs)
-                        homeSectionToggle("小众宝藏", key: ExtraHomeSectionKey.kugouHiddenGems)
-                        homeSectionToggle("排行榜", key: HomeFeedSlot.charts.rawValue)
-                        homeSectionToggle("推荐歌单", key: HomeFeedSlot.recommendedPlaylists.rawValue)
-                        homeSectionToggle("新碟上架", key: HomeSupplement.newAlbums.rawValue)
-                        homeSectionToggle("推荐歌手", key: HomeSupplement.topArtists.rawValue)
-                    case .qishui:
-                        homeSectionToggle("听歌模式", key: ExtraHomeSectionKey.qishuiListeningModes)
-                        homeSectionToggle("排行榜", key: HomeFeedSlot.charts.rawValue)
-                        homeSectionToggle("精选电台", key: ExtraHomeSectionKey.qishuiRadios)
-                    case .bodian:
-                        homeSectionToggle(HomeSupplement.daily.title, key: HomeSupplement.daily.rawValue)
-                        homeSectionToggle(HomeSupplement.privateFM.title, key: HomeSupplement.privateFM.rawValue)
-                        homeSectionToggle("偶遇心动单曲", key: ExtraHomeSectionKey.bodianEncounterSongs)
-                        homeSectionToggle("心动收藏相似推荐", key: ExtraHomeSectionKey.bodianSimilarSongs)
-                        homeSectionToggle("排行榜", key: HomeFeedSlot.charts.rawValue)
-                        homeSectionToggle("个性化歌单", key: ExtraHomeSectionKey.bodianPersonalPlaylists)
-                        homeSectionToggle("宝藏歌单库", key: ExtraHomeSectionKey.bodianTreasurePlaylists)
-                        homeSectionToggle("你的主题歌单", key: ExtraHomeSectionKey.bodianThemePlaylists)
-                    case .netease:
-                        ForEach(HomeSupplement.shortcuts, id: \.self) { section in
-                            homeSectionToggle(section.title, key: section.rawValue)
-                        }
-                        ForEach(HomeFeedSlot.allCases, id: \.self) { slot in
-                            homeSectionToggle(HomeFeed.defaultTitle(for: slot), key: slot.rawValue)
-                        }
-                        ForEach(HomeSupplement.shelves, id: \.self) { section in
-                            homeSectionToggle(section.title, key: section.rawValue)
-                        }
+                recommendedSectionControls
+            }
+            #endif
+            #if os(macOS)
+            Section("板块管理") {
+                DisclosureGroup("主页板块") {
+                    ForEach(orderedTabs, id: \.self) { tab in
+                        sectionRow(tab)
+                    }
+                    Text("使用右侧菜单调整侧边栏顺序；关闭的板块不会显示。")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+                DisclosureGroup("我的音乐板块") {
+                    ForEach(orderedLibraryRows, id: \.self) { key in
+                        librarySectionRow(key)
                     }
                 }
+                DisclosureGroup("主页歌单展示") {
+                    Toggle("展示创建的歌单", isOn: $libraryShowsCreatedPlaylists)
+                    Toggle("展示收藏的歌单", isOn: $libraryShowsCollectedPlaylists)
+                    Toggle("我喜欢的音乐显示在创建的歌单", isOn: $settings.showLikedInCreated)
+                }
+                recommendedSectionControls
             }
             #endif
 
@@ -544,20 +541,6 @@ struct SettingsView: View {
                         Text(appearance.displayName).tag(appearance)
                     }
                 }
-                #if os(macOS)
-                // macOS only renders two now-playing layouts — 黑胶 and the
-                // regular page; the iOS 沉浸/简洁 options all fall back to the
-                // regular page here, so offering four was misleading (#105).
-                // Map any non-vinyl value onto 经典模式 so a stored default (e.g.
-                // 沉浸模式) still shows a valid selection.
-                Picker("播放页模式", selection: Binding(
-                    get: { settings.nowPlayingMode == .vinyl ? .vinyl : .classic },
-                    set: { settings.nowPlayingMode = $0 }
-                )) {
-                    Text(NowPlayingMode.vinyl.displayName).tag(NowPlayingMode.vinyl)
-                    Text(NowPlayingMode.classic.displayName).tag(NowPlayingMode.classic)
-                }
-                #endif
                 Toggle("点击封面打开专辑", isOn: $settings.openAlbumOnArtworkClick)
                 Toggle("显示歌词翻译", isOn: $settings.showLyricsTranslation)
                 Toggle("逐字歌词（卡拉OK）", isOn: $settings.verbatimLyrics)
@@ -715,7 +698,6 @@ struct SettingsView: View {
             }
 
             Section {
-                #if os(iOS)
                 let totalSavedCount = account.savedAccounts.count + qqAuth.savedAccounts.count + extraAuth.savedAccounts.count
                 ForEach(account.savedAccounts.filter { !account.hasAuthCookie || $0.id != account.authenticatedAccountID }) { saved in
                     let key = "ne:\(saved.id)"
@@ -834,7 +816,6 @@ struct SettingsView: View {
                     Button("重新登录已保存账号（\(AccountSlotPolicy.maxAccounts)/\(AccountSlotPolicy.maxAccounts)）") { showAddAccount = true }
                         .disabled(switchingAccount != nil)
                 }
-                #endif
                 if account.profile != nil || qqAuth.isLoggedIn || extraAuth.isLoggedIn {
                     Button("退出登录", role: .destructive) {
                         Task {
@@ -873,12 +854,12 @@ struct SettingsView: View {
 
         }
         .formStyle(.grouped)
-        #if os(iOS)
         .sheet(isPresented: $showAddAccount) {
             LoginSheet()
                 .environmentObject(account)
                 .environmentObject(toasts)
         }
+        #if os(iOS)
         .alert("自定义个人简介", isPresented: Binding(
             get: { editingProfileBioFor != nil },
             set: { if !$0 { editingProfileBioFor = nil } }

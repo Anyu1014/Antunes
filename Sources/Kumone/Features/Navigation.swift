@@ -134,6 +134,7 @@ enum SidebarItem: Hashable {
     case likedSongs
     case daily
     case recents
+    case listeningRank
     case collections
     case cloud
     case playlist(Int)

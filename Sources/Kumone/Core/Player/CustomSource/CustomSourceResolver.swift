@@ -3,7 +3,12 @@ import Foundation
 /// 通过用户启用的自定义音源脚本解析音频直链与测量延迟。
 enum CustomSourceResolver {
     static let searchablePlatforms = ["wy", "tx", "kg"]
-    static let tokenOrder = ["128k", "320k", "flac", "flac24bit"]
+    static let tokenOrder = [
+        "128k", "320k", "flac", "flac24bit",
+        "hires", "dolby", "viper_clear", "atmos",
+        "jyeffect", "viper_atmos", "atmos_2", "atmos_plus",
+        "sky", "viper_tape", "master", "jymaster",
+    ]
     static let minimumBitrate: Double = 96_000
     static let preferenceWindow: TimeInterval = 8
 
@@ -122,24 +127,78 @@ enum CustomSourceResolver {
         return order.filter { declared[$0] != nil }
     }
 
-    static func token(for quality: AudioQuality, declared: [String]) -> String {
-        let wanted: String
-        switch quality {
-        case .standard: wanted = "128k"
-        case .higher, .exhigh: wanted = "320k"
-        case .lossless: wanted = "flac"
-        case .hires, .jyeffect, .sky, .jymaster: wanted = "flac24bit"
+    static func quality(forToken token: String) -> AudioQuality {
+        switch token.lowercased() {
+        case "128k": return .standard
+        case "320k": return .exhigh
+        case "flac": return .lossless
+        case "flac24bit", "hires": return .hires
+        case "jyeffect", "atmos", "dolby", "viper_clear": return .jyeffect
+        case "sky", "atmos_plus", "atmos_2", "viper_atmos": return .sky
+        case "jymaster", "master", "viper_tape": return .jymaster
+        default: return .exhigh
         }
-        let known = tokenOrder.filter(declared.contains)
-        guard !known.isEmpty, let limit = tokenOrder.firstIndex(of: wanted) else { return wanted }
-        return known.last { tokenOrder.firstIndex(of: $0)! <= limit } ?? known[0]
+    }
+
+    static func tierTokens(for quality: AudioQuality) -> [String] {
+        switch quality {
+        case .standard: return ["128k"]
+        case .higher, .exhigh: return ["320k"]
+        case .lossless: return ["flac"]
+        case .hires: return ["flac24bit", "hires"]
+        case .jyeffect: return ["jyeffect", "atmos", "viper_clear", "dolby"]
+        case .sky: return ["sky", "atmos_plus", "atmos_2", "viper_atmos", "atmos", "dolby"]
+        case .jymaster: return ["jymaster", "master", "viper_tape"]
+        }
+    }
+
+    private static func tierLadder(for quality: AudioQuality) -> [AudioQuality] {
+        switch quality {
+        case .jymaster: return [.jymaster, .sky, .jyeffect, .hires, .lossless, .exhigh, .standard]
+        case .sky: return [.sky, .jyeffect, .hires, .lossless, .exhigh, .standard]
+        case .jyeffect: return [.jyeffect, .hires, .lossless, .exhigh, .standard]
+        case .hires: return [.hires, .lossless, .exhigh, .standard]
+        case .lossless: return [.lossless, .exhigh, .standard]
+        case .higher, .exhigh: return [.exhigh, .standard]
+        case .standard: return [.standard]
+        }
+    }
+
+    static func token(for quality: AudioQuality, declared: [String]) -> String {
+        tokens(for: quality, declared: declared).first ?? "320k"
     }
 
     static func tokens(for quality: AudioQuality, declared: [String]) -> [String] {
-        let first = token(for: quality, declared: declared)
-        let available = tokenOrder.filter { declared.isEmpty || declared.contains($0) }
-        guard let limit = tokenOrder.firstIndex(of: first) else { return [first] }
-        return [first] + available.filter { tokenOrder.firstIndex(of: $0)! < limit }.reversed()
+        let ladder = tierLadder(for: quality)
+        if !declared.isEmpty {
+            var out: [String] = []
+            var seen = Set<String>()
+            for tier in ladder {
+                for tok in tierTokens(for: tier) where declared.contains(tok) && seen.insert(tok).inserted {
+                    out.append(tok)
+                }
+            }
+            if !out.isEmpty { return out }
+            if let lowest = tokenOrder.first(where: declared.contains) { return [lowest] }
+            return [declared[0]]
+        }
+        var out: [String] = []
+        var seen = Set<String>()
+        let defaults: [AudioQuality: [String]] = [
+            .jymaster: ["jymaster", "master"],
+            .sky: ["sky", "atmos_plus"],
+            .jyeffect: ["jyeffect", "atmos"],
+            .hires: ["flac24bit"],
+            .lossless: ["flac"],
+            .exhigh: ["320k"],
+            .standard: ["128k"],
+        ]
+        for tier in ladder {
+            for tok in (defaults[tier] ?? tierTokens(for: tier)) where seen.insert(tok).inserted {
+                out.append(tok)
+            }
+        }
+        return out
     }
 
     private static func interval(_ durationMS: Int) -> String {
@@ -174,7 +233,7 @@ enum CustomSourceResolver {
                 return info
             }
             let res = try? await MusicAPI.search(keyword, type: .songs, limit: 10, useActivePlatform: false)
-            guard let found = res?.songs?.first(where: { PlaybackSources.matches(track, $0) }) else { return nil }
+            guard let found = res?.songs?.first(where: { PlaybackTrackMatch.matches(track, $0) }) else { return nil }
             info["songmid"] = String(found.id)
             return info
         case "tx":
@@ -185,7 +244,7 @@ enum CustomSourceResolver {
                 return info
             }
             let songs = await QQMusicAuth.shared.searchSongs(query: keyword, limit: 10)
-            guard let found = songs.first(where: { PlaybackSources.matches(track, $0) }),
+            guard let found = songs.first(where: { PlaybackTrackMatch.matches(track, $0) }),
                   let meta = await MainActor.run(body: { QQMusicAuth.shared.trackMeta(for: found.id) }) else { return nil }
             info["songmid"] = meta.mid
             info["strMediaMid"] = meta.mediaMid.isEmpty ? meta.mid : meta.mediaMid
@@ -201,7 +260,7 @@ enum CustomSourceResolver {
             }
             let songs = (try? await KugouMusicAPI.shared.searchSongs(keyword: keyword, limit: 10)) ?? []
             guard let found = songs.first(where: {
-                PlaybackSources.matches(track, title: $0.name, artist: $0.artists, durationMS: $0.duration * 1000)
+                PlaybackTrackMatch.matches(track, title: $0.name, artist: $0.artists, durationMS: $0.duration * 1000)
             }), let hash = found.kugouHash, !hash.isEmpty else { return nil }
             let aa = found.kugouAlbumAudioId ?? ""
             info["hash"] = hash.uppercased()
@@ -232,21 +291,26 @@ enum CustomSourceResolver {
         guard let url = LXScriptRuntime.url(address), url.host != nil else {
             throw ResolveError.noStream("返回的播放地址无效")
         }
-        let fallbackQuality: String = switch requestedToken {
-        case "128k": AudioQuality.standard.apiLevel
-        case "320k": AudioQuality.exhigh.apiLevel
-        case "flac": AudioQuality.lossless.apiLevel
-        case "flac24bit": AudioQuality.hires.apiLevel
-        default: AudioQuality.exhigh.apiLevel
-        }
+        let requestedQuality = Self.quality(forToken: requestedToken)
+        let fallbackQuality = requestedQuality.rawValue
+        let highTiers: Set<AudioQuality> = [.lossless, .hires, .jyeffect, .sky, .jymaster]
         guard let (file, bitrate) = try await audioFile(at: url, durationMS: durationMS) else {
-            let isFlac = url.pathExtension.lowercased() == "flac" || requestedToken.hasPrefix("flac")
+            let isFlac = url.pathExtension.lowercased() == "flac" || highTiers.contains(requestedQuality)
             return ResolvedStream(url: url, quality: fallbackQuality, scriptName: scriptName, isFLAC: isFlac)
         }
         let served = AudioQualityCheck.flacTier(header: file.header)
             ?? AudioQualityCheck.lossyTier(bitrate: bitrate.map { $0 * 0.95 })
-        let level = served?.apiLevel ?? fallbackQuality
-        let isFlac = file.isFLAC || level == AudioQuality.lossless.apiLevel || level == AudioQuality.hires.apiLevel
+        let level: String
+        if requestedQuality == .jymaster && served == .hires {
+            level = requestedQuality.rawValue
+        } else if (requestedQuality == .sky || requestedQuality == .jyeffect)
+                    && (served == .hires || served == .lossless || (file.isMP4 && (bitrate ?? 0) >= 240_000)) {
+            level = requestedQuality.rawValue
+        } else {
+            level = served?.rawValue ?? fallbackQuality
+        }
+        let flacLevels: Set<String> = ["lossless", "hires", "jyeffect", "sky", "jymaster"]
+        let isFlac = file.isFLAC || (!file.isMP4 && flacLevels.contains(level))
         return ResolvedStream(url: url, quality: level, scriptName: scriptName, isFLAC: isFlac)
     }
 

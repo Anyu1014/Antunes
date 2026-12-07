@@ -1,4 +1,4 @@
-#if os(macOS) && DEBUG
+#if os(macOS) && DEBUG && LEGACY_MAC_PLAYBACK
 import AppKit
 import SwiftUI
 

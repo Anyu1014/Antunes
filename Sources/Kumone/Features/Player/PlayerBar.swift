@@ -85,35 +85,19 @@ struct PlayerBar: View {
     /// `listed → shuffled → autoMix`; iOS has no AutoMix and toggles shuffle.
 
     private var queueOrderIcon: String {
-        #if os(macOS)
-        player.queueOrder.symbolName
-        #else
         "shuffle"
-        #endif
     }
 
     private var queueOrderIsActive: Bool {
-        #if os(macOS)
-        player.queueOrder != .listed
-        #else
         player.shuffleEnabled
-        #endif
     }
 
     private var queueOrderHelp: LocalizedStringKey {
-        #if os(macOS)
-        player.queueOrder.controlHelp
-        #else
         "随机播放"
-        #endif
     }
 
     private func cycleQueueOrder() {
-        #if os(macOS)
-        player.cycleQueueOrder()
-        #else
         player.toggleShuffle()
-        #endif
     }
 
     // MARK: - Center: transport + scrubber
@@ -211,7 +195,7 @@ struct PlayerBar: View {
                     .padding(.trailing, 2)
             }
             #if os(macOS)
-            if !compact, quality == nil, let source = player.unblockSource {
+            if !compact, quality == nil, let source = player.borrowedPlatform {
                 QualityTag(text: String(localized: "音源"))
                     .padding(.trailing, 2)
                     .help("来自 \(source)")
@@ -238,10 +222,6 @@ struct PlayerBar: View {
                 player.activePanel = player.activePanel == .queue ? nil : .queue
             }
             .help("播放队列")
-            #if os(macOS)
-            RoutePickerButton(diameter: 26, glyphSize: 13,
-                              tint: .secondary, background: .clear)
-            #endif
             VolumeControl()
         }
     }

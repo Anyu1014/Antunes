@@ -4,7 +4,6 @@ import UniformTypeIdentifiers
 /// 挂在设置页根视图上的自定义音源弹窗/文件选择器状态（避免 Section 重绘时关闭弹窗）。
 @MainActor
 final class CustomSourcesPresentation: ObservableObject {
-    @Published var showsFileImporter = false
     @Published var showsLinkPrompt = false
     @Published var link = ""
     @Published var isImporting = false
@@ -24,29 +23,45 @@ final class CustomSourcesPresentation: ObservableObject {
         }
     }
 
+    nonisolated private static func readSecurityScopedFile(_ url: URL) throws -> Data {
+        let accessing = url.startAccessingSecurityScopedResource()
+        defer { if accessing { url.stopAccessingSecurityScopedResource() } }
+        var coordError: NSError?
+        var fileData: Data?
+        var readError: Error?
+        let coordinator = NSFileCoordinator()
+        coordinator.coordinate(readingItemAt: url, options: [], error: &coordError) { coordinatedURL in
+            do {
+                fileData = try Data(contentsOf: coordinatedURL)
+            } catch {
+                readError = error
+            }
+        }
+        if let fileData { return fileData }
+        if let direct = try? Data(contentsOf: url) { return direct }
+        throw readError ?? coordError ?? CocoaError(.fileReadUnknown)
+    }
+
     private func importFiles(_ urls: [URL]) {
         guard !urls.isEmpty else { return }
         guard !isImporting else {
             ToastCenter.shared.show(String(localized: "正在导入音源，请稍候"))
             return
         }
-        let files: [(data: Data?, url: URL)] = urls.map { url in
-            let accessing = url.startAccessingSecurityScopedResource()
-            defer { if accessing { url.stopAccessingSecurityScopedResource() } }
-            return (try? Data(contentsOf: url), url)
-        }
         isImporting = true
         Task { @MainActor in
             defer { isImporting = false }
             var imported = 0
             var failures: [String] = []
-            for file in files {
+            for url in urls {
                 do {
-                    guard let data = file.data else { throw CocoaError(.fileReadUnknown) }
-                    _ = try await CustomSourceStore.shared.importScript(data, fileName: file.url.lastPathComponent)
+                    let data = try await Task.detached(priority: .userInitiated) {
+                        try Self.readSecurityScopedFile(url)
+                    }.value
+                    _ = try await CustomSourceStore.shared.importScript(data, fileName: url.lastPathComponent)
                     imported += 1
                 } catch {
-                    failures.append("\(file.url.lastPathComponent)：\(error.localizedDescription)")
+                    failures.append("\(url.lastPathComponent)：\(error.localizedDescription)")
                 }
             }
             if failures.isEmpty {
@@ -58,49 +73,16 @@ final class CustomSourcesPresentation: ObservableObject {
     }
 
     func importFile(_ url: URL) {
-        guard !isImporting else {
-            ToastCenter.shared.show(String(localized: "正在导入音源，请稍候"))
-            return
-        }
-        let accessing = url.startAccessingSecurityScopedResource()
-        defer { if accessing { url.stopAccessingSecurityScopedResource() } }
-        do {
-            let data = try Data(contentsOf: url)
-            run { try await CustomSourceStore.shared.importScript(data, fileName: url.lastPathComponent) }
-        } catch {
-            importError = error.localizedDescription
+        run {
+            let data = try await Task.detached(priority: .userInitiated) {
+                try Self.readSecurityScopedFile(url)
+            }.value
+            return try await CustomSourceStore.shared.importScript(data, fileName: url.lastPathComponent)
         }
     }
 
     func importLink(_ address: String) {
         run { try await CustomSourceStore.shared.importOnline(address) }
-    }
-
-    func exportToClipboard() {
-        do {
-            Platform.copyToPasteboard(string: try CustomSourceStore.shared.exportData())
-            ToastCenter.shared.show(String(localized: "已复制 \(CustomSourceStore.shared.sources.count) 个音源到剪贴板"))
-        } catch {
-            importError = error.localizedDescription
-        }
-    }
-
-    func importFromClipboard() {
-        guard !isImporting else { return }
-        guard let text = Platform.pasteboardString, !text.isEmpty else {
-            importError = String(localized: "剪贴板里没有音源")
-            return
-        }
-        isImporting = true
-        Task { @MainActor in
-            defer { isImporting = false }
-            do {
-                let count = try await CustomSourceStore.shared.importData(text)
-                ToastCenter.shared.show(String(localized: "已从剪贴板导入 \(count) 个音源"))
-            } catch {
-                importError = error.localizedDescription
-            }
-        }
     }
 
     private func run(_ operation: @escaping @MainActor () async throws -> CustomSource) {
@@ -129,6 +111,7 @@ final class CustomSourcesPresentation: ObservableObject {
 struct CustomSourcesSection: View {
     @ObservedObject private var store = CustomSourceStore.shared
     @ObservedObject var presentation: CustomSourcesPresentation
+    @EnvironmentObject private var fileImporter: FilePicker
     @Environment(\.openURL) private var openURL
     #if os(iOS)
     @Environment(\.editMode) private var editMode
@@ -162,7 +145,9 @@ struct CustomSourcesSection: View {
                 .disabled(store.isMeasuringLatency)
             }
             Button {
-                presentation.showsFileImporter = true
+                fileImporter.present(CustomSourcesPresentation.scriptContentTypes, asCopy: true, allowsMultipleSelection: true) { result in
+                    presentation.importFiles(result)
+                }
             } label: {
                 actionLabel("从文件导入", systemImage: "doc.badge.plus")
             }
@@ -172,15 +157,6 @@ struct CustomSourcesSection: View {
                 presentation.showsLinkPrompt = true
             } label: {
                 actionLabel("从链接导入", systemImage: "link.badge.plus")
-            }
-            .tint(Theme.accent)
-            Button { presentation.exportToClipboard() } label: {
-                actionLabel("导出音源到剪贴板", systemImage: "square.and.arrow.up")
-            }
-            .tint(Theme.accent)
-            .disabled(store.sources.isEmpty)
-            Button { presentation.importFromClipboard() } label: {
-                actionLabel("从剪贴板导入音源", systemImage: "square.and.arrow.down")
             }
             .tint(Theme.accent)
             if presentation.isImporting { ProgressView("正在导入音源…") }
@@ -393,13 +369,6 @@ struct CustomSourcesPresenter: ViewModifier {
 
     func body(content: Content) -> some View {
         content
-            .fileImporter(
-                isPresented: $presentation.showsFileImporter,
-                allowedContentTypes: CustomSourcesPresentation.scriptContentTypes,
-                allowsMultipleSelection: true
-            ) { result in
-                presentation.importFiles(result)
-            }
             .alert("从链接导入", isPresented: $presentation.showsLinkPrompt) {
                 TextField("https://", text: $presentation.link)
                     #if os(iOS)

@@ -17,7 +17,7 @@ import java.net.URL;
 import java.net.URLDecoder;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
-import java.security.KeyStore;
+import java.security.GeneralSecurityException;
 import java.util.*;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.regex.Matcher;
@@ -36,12 +36,14 @@ final class QQMusicAuth {
         "wxskey", "wx_skey", "p_skey", "skey"
     };
     private static final Set<String> RETAINED_KEYS = new HashSet<>(Arrays.asList(
-        "uin", "p_uin", "wxuin", "wxopenid", "euin",
+        "uin", "p_uin", "qqmusic_uin", "wxuin", "wxopenid", "euin", "encryptUin", "encrypt_uin", "str_musicid",
         "qm_keyst", "qqmusic_key", "music_key", "musickey",
         "wxskey", "wx_skey", "p_skey", "skey",
         "pt4_token", "pt2gguin", "pt_login_sig", "pt4_aid",
         "qmusic_st", "pgv_pvid", "pgv_info",
-        "ptnick", "nick", "nickname", "login_type", "tmeLoginType",
+        "ptnick", "nick", "nickname", "logo",
+        "login_type", "music_login_type", "tmeLoginType",
+        "openid", "unionid", "refresh_token", "refresh_key", "musickeyCreateTime", "keyExpiresIn",
         "qqmusic_fromtag", "psrf_qqopenid", "psrf_qqaccess_token",
         "psrf_qqrefresh_token", "psrf_qqunionid", "psrf_musickey_createtime"
     ));
@@ -92,23 +94,23 @@ final class QQMusicAuth {
     }
 
     private SecretKey key() throws Exception {
-        KeyStore ks = KeyStore.getInstance("AndroidKeyStore");
-        ks.load(null);
-        if (ks.containsAlias("kumone-auth")) return (SecretKey) ks.getKey("kumone-auth", null);
-        KeyGenerator gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore");
-        gen.init(new KeyGenParameterSpec.Builder("kumone-auth",
-            KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
-            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-            .build());
-        return gen.generateKey();
+        return MusicApi.getOrCreateAuthKey(false);
     }
 
     private String seal(String plain) throws Exception {
-        Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
-        c.init(Cipher.ENCRYPT_MODE, key());
-        return Base64.encodeToString(c.getIV(), Base64.NO_WRAP) + ":" +
-            Base64.encodeToString(c.doFinal(plain.getBytes(StandardCharsets.UTF_8)), Base64.NO_WRAP);
+        byte[] bytes = plain.getBytes(StandardCharsets.UTF_8);
+        try {
+            Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
+            c.init(Cipher.ENCRYPT_MODE, key());
+            return Base64.encodeToString(c.getIV(), Base64.NO_WRAP) + ":" +
+                Base64.encodeToString(c.doFinal(bytes), Base64.NO_WRAP);
+        } catch (GeneralSecurityException e) {
+            SecretKey fresh = MusicApi.getOrCreateAuthKey(true);
+            Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
+            c.init(Cipher.ENCRYPT_MODE, fresh);
+            return Base64.encodeToString(c.getIV(), Base64.NO_WRAP) + ":" +
+                Base64.encodeToString(c.doFinal(bytes), Base64.NO_WRAP);
+        }
     }
 
     private String open(String value) throws Exception {
@@ -258,7 +260,7 @@ final class QQMusicAuth {
         String resolvedUin = extractUin(filtered);
         String header = buildCookieHeader(filtered);
         ProfileResult profile = fetchProfile(resolvedUin, header, filtered);
-        String badge = !profile.vipBadge.isEmpty() ? profile.vipBadge : fetchVipBadge(resolvedUin, header);
+        String badge = !profile.vipBadge.isEmpty() ? profile.vipBadge : fetchVipBadge(resolvedUin, header, filtered);
 
         JSONObject record = new JSONObject()
             .put("uin", resolvedUin)
@@ -300,18 +302,31 @@ final class QQMusicAuth {
             cookie = rec == null ? null : rec.optJSONObject("cookies");
             if (cookie == null || !hasCredential(cookie)) return "";
         }
-        String nickname = fetchProfile(id, buildCookieHeader(cookie), cookie, false).nickname;
+        String header = buildCookieHeader(cookie);
+        ProfileResult fresh = fetchProfile(id, header, cookie, false);
+        String vip = !fresh.vipBadge.isEmpty() ? fresh.vipBadge : fetchVipBadge(id, header, cookie);
         synchronized (this) {
-            if (!id.equals(activeUin) || rec != findRecord(id) || nickname.isEmpty()) return "";
-            if (!nickname.equals(rec.optString("nickname"))) {
+            if (!id.equals(activeUin) || rec != findRecord(id)) return "";
+            boolean nickChanged = !fresh.nickname.isEmpty() && !fresh.nickname.equals(rec.optString("nickname"));
+            boolean avatarChanged = !fresh.avatarUrl.isEmpty() && !fresh.avatarUrl.equals(rec.optString("avatarUrl"));
+            boolean vipChanged = !vip.isEmpty() && !vip.equals(rec.optString("vipBadge"));
+            if (nickChanged || avatarChanged || vipChanged) {
                 JSONArray next = new JSONArray();
                 for (int i = 0; i < savedAccounts.length(); i++) {
                     JSONObject record = savedAccounts.getJSONObject(i);
-                    next.put(record == rec ? new JSONObject(rec.toString()).put("nickname", nickname) : record);
+                    if (record == rec) {
+                        JSONObject updated = new JSONObject(rec.toString());
+                        if (nickChanged) updated.put("nickname", fresh.nickname);
+                        if (avatarChanged) updated.put("avatarUrl", fresh.avatarUrl);
+                        if (vipChanged) updated.put("vipBadge", vip);
+                        next.put(updated);
+                    } else {
+                        next.put(record);
+                    }
                 }
                 commit(next, id);
             }
-            return nickname;
+            return fresh.nickname;
         }
     }
 
@@ -327,7 +342,7 @@ final class QQMusicAuth {
         }
         String header = buildCookieHeader(targetCookies);
         ProfileResult profile = fetchProfile(targetUin, header, targetCookies);
-        String badge = !profile.vipBadge.isEmpty() ? profile.vipBadge : fetchVipBadge(targetUin, header);
+        String badge = !profile.vipBadge.isEmpty() ? profile.vipBadge : fetchVipBadge(targetUin, header, targetCookies);
 
         synchronized (this) {
             JSONArray next = new JSONArray();
@@ -482,60 +497,347 @@ final class QQMusicAuth {
         }
     }
 
-    private static ProfileResult fetchProfile(String uin, String cookieHeader, JSONObject cookiesObj) {
-        return fetchProfile(uin, cookieHeader, cookiesObj, true);
+    private static String usableNickname(String raw) {
+        if (raw == null) return "";
+        String nick = raw.trim();
+        if (nick.isEmpty()) return "";
+        String compact = nick.replace(" ", "");
+        if (compact.startsWith("QQ音乐用户")) return "";
+        return nick;
     }
 
-    private static ProfileResult fetchProfile(String uin, String cookieHeader, JSONObject cookiesObj, boolean usesFallback) {
-        String fallbackNick = "";
-        for (String k : new String[]{"ptnick", "nick", "nickname"}) {
-            String raw = cookiesObj.optString(k, "").trim();
-            if (!raw.isEmpty()) {
+    private static String decodedPtNickname(JSONObject cookiesObj) {
+        if (cookiesObj == null) return "";
+        List<String> keys = new ArrayList<>();
+        Iterator<String> it = cookiesObj.keys();
+        while (it.hasNext()) {
+            String k = it.next();
+            if ("ptnick".equals(k) || k.startsWith("ptnick_")) keys.add(k);
+        }
+        Collections.sort(keys);
+        for (String key : keys) {
+            String raw = cookiesObj.optString(key, "").trim();
+            if (raw.isEmpty()) continue;
+            String text = raw;
+            try { text = URLDecoder.decode(raw, "UTF-8"); } catch (Exception ignored) {}
+            if (text.length() >= 2 && (text.length() % 2 == 0) && text.matches("[0-9a-fA-F]+")) {
                 try {
-                    fallbackNick = URLDecoder.decode(raw, "UTF-8").trim();
-                } catch (Exception e) {
-                    fallbackNick = raw;
-                }
-                if (!fallbackNick.isEmpty()) break;
+                    byte[] bytes = new byte[text.length() / 2];
+                    for (int i = 0; i < bytes.length; i++) {
+                        bytes[i] = (byte) Integer.parseInt(text.substring(i * 2, i * 2 + 2), 16);
+                    }
+                    String decoded = new String(bytes, StandardCharsets.UTF_8);
+                    boolean hasControl = false;
+                    for (int i = 0; i < decoded.length(); i++) {
+                        if (Character.isISOControl(decoded.charAt(i))) { hasControl = true; break; }
+                    }
+                    if (!hasControl) {
+                        String clean = usableNickname(decoded);
+                        if (!clean.isEmpty()) return clean;
+                    }
+                } catch (Exception ignored) {}
+            }
+            String clean = usableNickname(text);
+            if (!clean.isEmpty()) return clean;
+        }
+        for (String key : new String[]{"nick", "nickname"}) {
+            String raw = cookiesObj.optString(key, "").trim();
+            if (!raw.isEmpty()) {
+                try { raw = URLDecoder.decode(raw, "UTF-8"); } catch (Exception ignored) {}
+                String clean = usableNickname(raw);
+                if (!clean.isEmpty()) return clean;
             }
         }
-        if (!usesFallback) fallbackNick = "";
-        else if (fallbackNick.isEmpty()) fallbackNick = defaultNickname(uin);
+        return "";
+    }
 
-        if (uin.isEmpty() || !uin.matches("[0-9]+")) {
-            return new ProfileResult(fallbackNick, "");
+    private static boolean isWeChatCookies(JSONObject cookiesObj) {
+        if (cookiesObj == null) return false;
+        String explicit = cookiesObj.optString("music_login_type", cookiesObj.optString("tmeLoginType", "")).trim();
+        if ("1".equals(explicit)) return true;
+        if ("2".equals(explicit)) return false;
+        if ("2".equals(cookiesObj.optString("login_type", "").trim())) return true;
+        return !cookiesObj.optString("wxuin", "").isEmpty()
+            || !cookiesObj.optString("wxopenid", "").isEmpty()
+            || !cookiesObj.optString("wxskey", "").isEmpty();
+    }
+
+    private static int loginType(JSONObject cookiesObj) {
+        if (cookiesObj == null) return 2;
+        String explicit = cookiesObj.optString("music_login_type", cookiesObj.optString("tmeLoginType", "")).trim();
+        if ("1".equals(explicit)) return 1;
+        if ("2".equals(explicit)) return 2;
+        return isWeChatCookies(cookiesObj) ? 1 : 2;
+    }
+
+    private static String loginKey(JSONObject cookiesObj) {
+        if (cookiesObj == null) return "";
+        for (String k : new String[]{"musickey", "qm_keyst", "qqmusic_key", "music_key", "wxskey", "wx_skey", "p_skey", "skey"}) {
+            String v = cookiesObj.optString(k, "").trim();
+            if (!v.isEmpty()) return v;
         }
+        return "";
+    }
 
+    private static String encryptedUin(JSONObject cookiesObj) {
+        if (cookiesObj == null) return "";
+        for (String k : new String[]{"encryptUin", "euin", "encrypt_uin"}) {
+            String v = cookiesObj.optString(k, "").trim();
+            if (!v.isEmpty()) return v;
+        }
+        return "";
+    }
+
+    private static String appCookieHeader(String uin, JSONObject cookiesObj) {
+        String key = loginKey(cookiesObj);
+        int lt = loginType(cookiesObj);
+        List<String> pairs = new ArrayList<>();
+        if (uin != null && !uin.isEmpty() && !"0".equals(uin)) {
+            pairs.add("uin=" + uin);
+            pairs.add("qqmusic_uin=" + uin);
+        }
+        if (!key.isEmpty()) {
+            pairs.add("qm_keyst=" + key);
+            pairs.add("qqmusic_key=" + key);
+            pairs.add("musickey=" + key);
+        }
+        pairs.add("tmeLoginType=" + lt);
+        if (cookiesObj != null) {
+            String wxuin = cookiesObj.optString("wxuin", "").trim();
+            String wxopenid = cookiesObj.optString("wxopenid", "").trim();
+            if (!wxuin.isEmpty()) pairs.add("wxuin=" + wxuin);
+            if (!wxopenid.isEmpty()) pairs.add("wxopenid=" + wxopenid);
+        }
+        return android.text.TextUtils.join("; ", pairs);
+    }
+
+    private static String playlistCookieHeader(JSONObject cookiesObj) {
+        if (cookiesObj == null) return "";
+        boolean excludeUin = isWeChatCookies(cookiesObj) && !cookiesObj.optString("wxuin", "").isEmpty();
+        StringBuilder sb = new StringBuilder();
+        Iterator<String> it = cookiesObj.keys();
+        while (it.hasNext()) {
+            String k = it.next();
+            if (excludeUin && "uin".equals(k)) continue;
+            String v = cookiesObj.optString(k, "");
+            if (v.isEmpty()) continue;
+            if (sb.length() > 0) sb.append("; ");
+            sb.append(k).append("=").append(v);
+        }
+        return sb.toString();
+    }
+
+    private static String firstNonEmptyString(JSONObject obj, String... keys) {
+        if (obj == null) return "";
+        for (String k : keys) {
+            Object raw = obj.opt(k);
+            if (raw == null || raw == JSONObject.NULL) continue;
+            String s = String.valueOf(raw).trim();
+            if (!s.isEmpty() && !"null".equalsIgnoreCase(s)) return s;
+        }
+        return "";
+    }
+
+    private static String nonZeroId(JSONObject obj, String... keys) {
+        String s = firstNonEmptyString(obj, keys);
+        return (s.isEmpty() || "0".equals(s)) ? "" : s;
+    }
+
+    private static JSONObject postMusicuRaw(JSONObject payload, String cookieHeader, String userAgent) {
         HttpURLConnection con = null;
         try {
-            String url = "https://c.y.qq.com/rsc/fcgi-bin/fcg_get_profile_homepage.fcg?cid=205360838&userid="
-                + uin + "&reqfrom=1&g_tk=5381&loginUin=" + uin
-                + "&hostUin=0&format=json&inCharset=utf8&outCharset=utf-8&notice=0&platform=yqq.json&needNewCode=0";
-            con = (HttpURLConnection) new URL(url).openConnection();
-            con.setRequestMethod("GET");
+            con = (HttpURLConnection) new URL("https://u.y.qq.com/cgi-bin/musicu.fcg").openConnection();
+            con.setRequestMethod("POST");
+            con.setDoOutput(true);
             con.setConnectTimeout(10000);
-            con.setReadTimeout(10000);
-            con.setRequestProperty("Cookie", cookieHeader);
+            con.setReadTimeout(15000);
+            con.setRequestProperty("Content-Type", "application/json");
+            if (cookieHeader != null && !cookieHeader.isEmpty()) con.setRequestProperty("Cookie", cookieHeader);
             con.setRequestProperty("Referer", "https://y.qq.com/");
-            con.setRequestProperty("User-Agent", API_UA);
+            con.setRequestProperty("User-Agent", userAgent != null ? userAgent : API_UA);
+            byte[] bytes = payload.toString().getBytes(StandardCharsets.UTF_8);
+            try (OutputStream out = con.getOutputStream()) {
+                out.write(bytes);
+            }
             if (con.getResponseCode() == 200) {
-                String body = readStream(con.getInputStream());
-                JSONObject json = new JSONObject(body);
-                JSONObject data = json.optJSONObject("data");
-                JSONObject creator = data != null ? data.optJSONObject("creator") : null;
-                if (creator != null) {
-                    String nick = creator.optString("nick", "").trim();
-                    String head = creator.optString("headpic", "").trim();
-                    if (head.startsWith("http://")) head = "https://" + head.substring(7);
-                    String vip = parseVipBadgeFromCreator(creator);
-                    return new ProfileResult(nick.isEmpty() ? fallbackNick : nick, head, vip);
-                }
+                return new JSONObject(readStream(con.getInputStream()));
             }
         } catch (Exception ignored) {
         } finally {
             if (con != null) con.disconnect();
         }
-        return new ProfileResult(fallbackNick, "");
+        return null;
+    }
+
+    private static JSONObject postAppMusicu(String module, String method, JSONObject param, String uin, JSONObject cookiesObj) {
+        try {
+            String key = loginKey(cookiesObj);
+            int lt = loginType(cookiesObj);
+            JSONObject comm = new JSONObject()
+                .put("ct", 11)
+                .put("cv", 14090008)
+                .put("v", 14090008)
+                .put("chid", "10003505")
+                .put("tmeAppID", "qqmusic")
+                .put("format", "json")
+                .put("inCharset", "utf-8")
+                .put("outCharset", "utf-8")
+                .put("tmeLoginType", lt);
+            if (uin != null && !uin.isEmpty() && !"0".equals(uin)) {
+                comm.put("qq", uin);
+                comm.put("uin", uin);
+            }
+            if (!key.isEmpty()) comm.put("authst", key);
+            JSONObject payload = new JSONObject()
+                .put("comm", comm)
+                .put("req_0", new JSONObject()
+                    .put("module", module)
+                    .put("method", method)
+                    .put("param", param != null ? param : new JSONObject()));
+            JSONObject root = postMusicuRaw(payload, appCookieHeader(uin, cookiesObj), "QQMusic 14090008(android 10)");
+            if (root == null || root.optInt("code", -1) != 0) return null;
+            JSONObject req0 = root.optJSONObject("req_0");
+            if (req0 == null || req0.optInt("code", -1) != 0) return null;
+            return req0.optJSONObject("data");
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    private static JSONArray extractPlaylistArray(JSONObject json) {
+        if (json == null) return null;
+        for (String reqKey : new String[]{"req_1", "req_0", "req"}) {
+            JSONObject req = json.optJSONObject(reqKey);
+            JSONObject data = req != null ? req.optJSONObject("data") : null;
+            if (data == null) continue;
+            for (String field : new String[]{"v_playlist", "playlist", "list", "v_list"}) {
+                JSONArray arr = data.optJSONArray(field);
+                if (arr != null && arr.length() > 0) return arr;
+            }
+            JSONObject body = data.optJSONObject("body");
+            if (body != null) {
+                JSONArray arr = body.optJSONArray("v_playlist");
+                if (arr != null && arr.length() > 0) return arr;
+            }
+        }
+        return null;
+    }
+
+    private static ProfileResult fetchProfile(String uin, String cookieHeader, JSONObject cookiesObj) {
+        return fetchProfile(uin, cookieHeader, cookiesObj, true);
+    }
+
+    private static ProfileResult fetchProfile(String uin, String cookieHeader, JSONObject cookiesObj, boolean usesFallback) {
+        String ptNick = decodedPtNickname(cookiesObj);
+        String fallbackNick = usesFallback ? (ptNick.isEmpty() ? defaultNickname(uin) : ptNick) : ptNick;
+        String fallbackAvatar = cookiesObj != null ? httpsUrl(cookiesObj.optString("logo", "")) : "";
+
+        String resolvedNick = "";
+        String resolvedAvatar = fallbackAvatar;
+        String resolvedVip = "";
+
+        // 1. App 会话 UnifiedHomepageSrv.GetHomepageHeader
+        String euin = encryptedUin(cookiesObj);
+        List<String> targets = new ArrayList<>();
+        if (!euin.isEmpty()) targets.add(euin);
+        if (uin != null && !uin.isEmpty() && !"0".equals(uin) && !targets.contains(uin)) targets.add(uin);
+        for (String target : targets) {
+            try {
+                JSONObject data = postAppMusicu(
+                    "music.UnifiedHomepage.UnifiedHomepageSrv",
+                    "GetHomepageHeader",
+                    new JSONObject().put("uin", target).put("IsQueryTabDetail", 0),
+                    uin,
+                    cookiesObj
+                );
+                JSONObject info = data != null ? data.optJSONObject("Info") : null;
+                JSONObject base = info != null ? info.optJSONObject("BaseInfo") : null;
+                if (base != null) {
+                    String n = usableNickname(firstNonEmptyString(base, "Name", "Nick", "Nickname"));
+                    String a = httpsUrl(firstNonEmptyString(base, "BigAvatar", "Avatar", "HeadPic", "Logo"));
+                    if (resolvedNick.isEmpty() && !n.isEmpty()) resolvedNick = n;
+                    if (resolvedAvatar.isEmpty() && !a.isEmpty()) resolvedAvatar = a;
+                    if (!resolvedNick.isEmpty() && !resolvedAvatar.isEmpty()) break;
+                }
+            } catch (Exception ignored) {}
+        }
+
+        // 2. GetLoginUserInfo
+        if (resolvedNick.isEmpty() || resolvedAvatar.isEmpty()) {
+            try {
+                JSONObject infoData = postAppMusicu(
+                    "music.UserInfo.userInfoServer",
+                    "GetLoginUserInfo",
+                    new JSONObject(),
+                    uin,
+                    cookiesObj
+                );
+                if (infoData == null) {
+                    String key = loginKey(cookiesObj);
+                    int lt = loginType(cookiesObj);
+                    long numUin = 0L;
+                    try { if (uin != null && !uin.isEmpty()) numUin = Long.parseLong(uin); } catch (Exception ignored) {}
+                    JSONObject webComm = new JSONObject()
+                        .put("ct", 24).put("cv", 0).put("uin", numUin).put("format", "json").put("tmeLoginType", lt);
+                    if (uin != null && !uin.isEmpty() && !"0".equals(uin)) webComm.put("qq", uin);
+                    if (!key.isEmpty()) webComm.put("authst", key);
+                    JSONObject root = postMusicuRaw(new JSONObject()
+                        .put("comm", webComm)
+                        .put("req_0", new JSONObject()
+                            .put("module", "music.UserInfo.userInfoServer")
+                            .put("method", "GetLoginUserInfo")
+                            .put("param", new JSONObject())), cookieHeader, API_UA);
+                    JSONObject req0 = root != null ? root.optJSONObject("req_0") : null;
+                    if (req0 != null && req0.optInt("code", -1) == 0) infoData = req0.optJSONObject("data");
+                }
+                JSONObject info = infoData != null ? infoData.optJSONObject("info") : null;
+                if (info != null) {
+                    String n = usableNickname(firstNonEmptyString(info, "nick", "nickname"));
+                    String a = httpsUrl(firstNonEmptyString(info, "logo", "headpic", "headurl", "avatar", "avatarUrl", "pic"));
+                    if (resolvedNick.isEmpty() && !n.isEmpty()) resolvedNick = n;
+                    if (resolvedAvatar.isEmpty() && !a.isEmpty()) resolvedAvatar = a;
+                }
+            } catch (Exception ignored) {}
+        }
+
+        // 3. Legacy fcg_get_profile_homepage with real gtk + userid=0 fallback
+        if (resolvedNick.isEmpty() || resolvedAvatar.isEmpty()) {
+            int gtk = calcGtk(cookiesObj != null ? cookiesObj : new JSONObject());
+            String pCookie = playlistCookieHeader(cookiesObj);
+            List<String> cookieCandidates = new ArrayList<>();
+            if (!pCookie.isEmpty()) cookieCandidates.add(pCookie);
+            if (cookieHeader != null && !cookieHeader.isEmpty() && !cookieCandidates.contains(cookieHeader)) cookieCandidates.add(cookieHeader);
+            List<String> homeUrls = new ArrayList<>();
+            if (uin != null && uin.matches("[0-9]+")) {
+                homeUrls.add("https://c.y.qq.com/rsc/fcgi-bin/fcg_get_profile_homepage.fcg?cid=205360838&userid="
+                    + uin + "&reqfrom=1&g_tk=" + gtk + "&loginUin=" + uin
+                    + "&hostUin=0&format=json&inCharset=utf8&outCharset=utf-8&notice=0&platform=yqq.json&needNewCode=0");
+            }
+            homeUrls.add("https://c.y.qq.com/rsc/fcgi-bin/fcg_get_profile_homepage.fcg?cid=205360838&ct=20&userid=0&reqfrom=1&reqtype=0&g_tk=" + gtk + "&format=json");
+            outer: for (String url : homeUrls) {
+                for (String ck : cookieCandidates) {
+                    JSONObject json = httpGetJson(url, ck, "https://y.qq.com/");
+                    if (json == null || json.optInt("code", -1) != 0) continue;
+                    JSONObject data = json.optJSONObject("data");
+                    JSONObject creator = data != null ? data.optJSONObject("creator") : null;
+                    if (creator != null) {
+                        String n = usableNickname(firstNonEmptyString(creator, "nick", "nickname"));
+                        String a = httpsUrl(firstNonEmptyString(creator, "headpic", "logo", "headurl"));
+                        String v = parseVipBadgeFromCreator(creator);
+                        if (resolvedNick.isEmpty() && !n.isEmpty()) resolvedNick = n;
+                        if (resolvedAvatar.isEmpty() && !a.isEmpty()) resolvedAvatar = a;
+                        if (resolvedVip.isEmpty() && !v.isEmpty()) resolvedVip = v;
+                        if (!resolvedNick.isEmpty() && !resolvedAvatar.isEmpty()) break outer;
+                    }
+                }
+            }
+        }
+
+        if (resolvedAvatar.isEmpty() && !isWeChatCookies(cookiesObj) && uin != null && uin.matches("[0-9]+")) {
+            resolvedAvatar = "https://q.qlogo.cn/headimg_dl?dst_uin=" + uin + "&spec=640";
+        }
+
+        return new ProfileResult(resolvedNick.isEmpty() ? fallbackNick : resolvedNick, resolvedAvatar, resolvedVip);
     }
 
     private static String parseVipBadgeFromCreator(JSONObject creator) {
@@ -570,43 +872,65 @@ final class QQMusicAuth {
         return best;
     }
 
-    private static String fetchVipBadge(String uin, String cookieHeader) {
-        HttpURLConnection con = null;
+    private static String fetchVipBadge(String uin, String cookieHeader, JSONObject cookiesObj) {
         try {
-            con = (HttpURLConnection) new URL("https://u.y.qq.com/cgi-bin/musicu.fcg").openConnection();
-            con.setRequestMethod("POST");
-            con.setDoOutput(true);
-            con.setConnectTimeout(10000);
-            con.setReadTimeout(10000);
-            con.setRequestProperty("Content-Type", "application/json");
-            con.setRequestProperty("Cookie", cookieHeader);
-            con.setRequestProperty("Referer", "https://y.qq.com/");
-            con.setRequestProperty("User-Agent", API_UA);
-            JSONObject payload = new JSONObject()
-                .put("comm", new JSONObject().put("ct", 24).put("cv", 0).put("uin", uin.isEmpty() ? "0" : uin))
+            JSONObject appData = postAppMusicu(
+                "VipLogin.VipLoginInter",
+                "vip_login_base",
+                new JSONObject(),
+                uin,
+                cookiesObj
+            );
+            JSONObject identity = appData != null ? appData.optJSONObject("identity") : null;
+            if (identity != null) {
+                if (identity.optInt("HugeVip", 0) > 0) return "超级会员";
+                if (identity.optInt("LMFlag", 0) > 0 || identity.optInt("svip", 0) > 0) return "豪华绿钻";
+                if (identity.optInt("vip", 0) > 0) return "绿钻 VIP";
+            }
+
+            String key = loginKey(cookiesObj);
+            int lt = loginType(cookiesObj);
+            long numUin = 0L;
+            try { if (uin != null && !uin.isEmpty()) numUin = Long.parseLong(uin); } catch (Exception ignored) {}
+            JSONObject comm = new JSONObject()
+                .put("ct", 24).put("cv", 0).put("uin", numUin).put("format", "json").put("tmeLoginType", lt);
+            if (uin != null && !uin.isEmpty() && !"0".equals(uin)) comm.put("qq", uin);
+            if (!key.isEmpty()) comm.put("authst", key);
+            String ck = appCookieHeader(uin, cookiesObj);
+            String effectiveCk = !ck.isEmpty() ? ck : (cookieHeader == null ? "" : cookieHeader);
+
+            JSONObject vipRoot = postMusicuRaw(new JSONObject()
+                .put("comm", comm)
+                .put("req_0", new JSONObject()
+                    .put("module", "VipLogin.VipLoginInter")
+                    .put("method", "vip_login_base")
+                    .put("param", new JSONObject())), effectiveCk, API_UA);
+            JSONObject vipReq0 = vipRoot != null ? vipRoot.optJSONObject("req_0") : null;
+            if (vipReq0 != null && vipReq0.optInt("code", -1) == 0) {
+                JSONObject vipData = vipReq0.optJSONObject("data");
+                JSONObject webIdentity = vipData != null ? vipData.optJSONObject("identity") : null;
+                if (webIdentity != null) {
+                    if (webIdentity.optInt("HugeVip", 0) > 0) return "超级会员";
+                    if (webIdentity.optInt("LMFlag", 0) > 0 || webIdentity.optInt("svip", 0) > 0) return "豪华绿钻";
+                    if (webIdentity.optInt("vip", 0) > 0) return "绿钻 VIP";
+                }
+            }
+
+            JSONObject res = postMusicuRaw(new JSONObject()
+                .put("comm", comm)
                 .put("req_0", new JSONObject()
                     .put("module", "music.member.getVipInfo")
                     .put("method", "get_vip_info")
-                    .put("param", new JSONObject()));
-            byte[] bytes = payload.toString().getBytes(StandardCharsets.UTF_8);
-            try (OutputStream out = con.getOutputStream()) {
-                out.write(bytes);
+                    .put("param", new JSONObject())), cookieHeader != null && !cookieHeader.isEmpty() ? cookieHeader : effectiveCk, API_UA);
+            JSONObject req0 = res != null ? res.optJSONObject("req_0") : null;
+            JSONObject data = req0 != null ? req0.optJSONObject("data") : null;
+            if (data != null) {
+                if (data.optInt("super_vip", 0) > 0 || data.optInt("svip", 0) > 0) return "超级会员";
+                if (data.optInt("vip", 0) > 0 || data.optInt("green_vip", 0) > 0 || data.optInt("is_vip", 0) > 0) return "绿钻 VIP";
+                String vipType = data.optString("vip_type", "").trim();
+                if (!vipType.isEmpty() && !"0".equals(vipType)) return "VIP";
             }
-            if (con.getResponseCode() == 200) {
-                JSONObject res = new JSONObject(readStream(con.getInputStream()));
-                JSONObject req0 = res.optJSONObject("req_0");
-                JSONObject data = req0 != null ? req0.optJSONObject("data") : null;
-                if (data != null) {
-                    if (data.optInt("super_vip", 0) > 0 || data.optInt("svip", 0) > 0) return "超级会员";
-                    if (data.optInt("vip", 0) > 0 || data.optInt("green_vip", 0) > 0 || data.optInt("is_vip", 0) > 0) return "绿钻 VIP";
-                    String vipType = data.optString("vip_type", "").trim();
-                    if (!vipType.isEmpty() && !"0".equals(vipType)) return "VIP";
-                }
-            }
-        } catch (Exception ignored) {
-        } finally {
-            if (con != null) con.disconnect();
-        }
+        } catch (Exception ignored) {}
         return "";
     }
 
@@ -663,6 +987,106 @@ final class QQMusicAuth {
         return null;
     }
 
+    private static final class LibraryBuckets {
+        final String currentUin;
+        JSONObject likedPlaylist = null;
+        final JSONArray created = new JSONArray();
+        final JSONArray collected = new JSONArray();
+        final Set<String> createdIds = new HashSet<>();
+        final Set<String> collectedIds = new HashSet<>();
+        LibraryBuckets(String currentUin) { this.currentUin = currentUin; }
+    }
+
+    private static int parseIntFlexible(JSONObject item, int fallback, String... keys) {
+        if (item == null) return fallback;
+        for (String k : keys) {
+            if (!item.has(k) || item.isNull(k)) continue;
+            Object raw = item.opt(k);
+            if (raw instanceof Number) return ((Number) raw).intValue();
+            try {
+                String s = String.valueOf(raw).trim();
+                if (!s.isEmpty()) return (int) Double.parseDouble(s);
+            } catch (Exception ignored) {}
+        }
+        return fallback;
+    }
+
+    private void appendLibraryItem(LibraryBuckets b, JSONObject item, boolean owned) throws JSONException {
+        if (item == null) return;
+        int dirid = parseIntFlexible(item, 0, "dirid", "dirId");
+        String dissidStr = nonZeroId(item, "dissid", "diss_id", "dissId");
+        String tidStr = nonZeroId(item, "tid");
+        String fallbackIdStr = nonZeroId(item, "id");
+        String rawName = firstNonEmptyString(item, "dirName", "diss_name", "dissname", "name", "title", "dissName");
+        String hostname = firstNonEmptyString(item, "hostname");
+        String checkText = (rawName + " " + hostname).toLowerCase(Locale.US);
+        if (checkText.contains("qzone") || checkText.contains("空间") || checkText.contains("背景音乐")) return;
+
+        if (dirid == 201 || (dirid == 0 && ("我喜欢".equals(rawName) || "我的喜欢".equals(rawName) || "喜欢的音乐".equals(rawName)))) {
+            String resolvedId = !dissidStr.isEmpty() ? dissidStr : (!tidStr.isEmpty() ? tidStr : (!fallbackIdStr.isEmpty() ? fallbackIdStr : "201"));
+            int count = parseIntFlexible(item, 0, "songNum", "song_cnt", "songnum", "total_song_num", "num0", "song_count");
+            if (b.likedPlaylist == null
+                || (("201".equals(b.likedPlaylist.optString("id")) || b.likedPlaylist.optInt("trackCount", 0) == 0)
+                    && ((!"201".equals(resolvedId) && !resolvedId.isEmpty()) || count > 0))) {
+                b.likedPlaylist = new JSONObject()
+                    .put("id", resolvedId)
+                    .put("dirid", 201)
+                    .put("name", rawName.isEmpty() ? "我喜欢的音乐" : rawName)
+                    .put("coverImgUrl", resolvePlaylistCover(resolvedId, ""))
+                    .put("trackCount", count)
+                    .put("specialType", 5)
+                    .put("platform", "qq");
+            }
+            return;
+        }
+
+        if (dissidStr.isEmpty() && tidStr.isEmpty() && dirid > 0) return;
+        String id = !dissidStr.isEmpty() ? dissidStr : (!tidStr.isEmpty() ? tidStr : fallbackIdStr);
+        if (id.isEmpty() || "0".equals(id)) return;
+        String remoteCover = httpsUrl(firstNonEmptyString(
+            item, "diss_cover", "dir_pic_url", "logo", "albumPicUrl", "bigpicUrl", "picUrl", "picurl", "pic_url", "cover", "cover_url", "headurl", "imgurl"
+        ));
+        int count = parseIntFlexible(item, 0, "songNum", "song_cnt", "songnum", "total_song_num", "song_count");
+        if (count == 0) {
+            String sub = item.optString("subtitle", "");
+            java.util.regex.Matcher m = java.util.regex.Pattern.compile("(\\d+)").matcher(sub);
+            if (m.find()) {
+                try { count = Integer.parseInt(m.group(1)); } catch (Exception ignored) {}
+            }
+        }
+        String name = rawName.isEmpty() ? "未命名歌单" : rawName;
+
+        if (owned) {
+            if (!b.createdIds.add(id)) {
+                for (int j = 0; j < b.created.length(); j++) {
+                    JSONObject existing = b.created.optJSONObject(j);
+                    if (existing != null && id.equals(existing.optString("id"))) {
+                        if (dirid > 0 && existing.optInt("dirid", 0) == 0) existing.put("dirid", dirid);
+                        if (existing.optInt("trackCount", 0) == 0 && count > 0) existing.put("trackCount", count);
+                        break;
+                    }
+                }
+                return;
+            }
+            b.created.put(new JSONObject()
+                .put("id", id)
+                .put("dirid", dirid)
+                .put("name", name)
+                .put("coverImgUrl", resolvePlaylistCover(id, remoteCover))
+                .put("trackCount", count)
+                .put("platform", "qq"));
+        } else {
+            if (!b.collectedIds.add(id)) return;
+            b.collected.put(new JSONObject()
+                .put("id", id)
+                .put("dirid", dirid)
+                .put("name", name)
+                .put("coverImgUrl", resolvePlaylistCover(id, remoteCover))
+                .put("trackCount", count)
+                .put("platform", "qq"));
+        }
+    }
+
     JSONObject fetchLibrary() throws Exception {
         String currentUin;
         JSONObject currentCookies;
@@ -671,174 +1095,266 @@ final class QQMusicAuth {
             if (!isLoggedIn()) throw new IOException("请先登录 QQ 音乐");
             JSONObject rec = findRecord(activeUin);
             currentUin = activeUin;
-            currentCookies = rec.getJSONObject("cookies");
+            currentCookies = new JSONObject(rec.getJSONObject("cookies").toString());
             currentStatus = status();
         }
         String cookieHeader = buildCookieHeader(currentCookies);
+
+        boolean needsProfileHeal = usableNickname(currentStatus.optString("nickname", "")).isEmpty()
+            || currentStatus.optString("avatarUrl", "").trim().isEmpty()
+            || currentStatus.optString("vipBadge", "").trim().isEmpty();
+        if (needsProfileHeal) {
+            ProfileResult healedProfile = fetchProfile(currentUin, cookieHeader, currentCookies, false);
+            String healedVip = !healedProfile.vipBadge.isEmpty() ? healedProfile.vipBadge : fetchVipBadge(currentUin, cookieHeader, currentCookies);
+            boolean changed = false;
+            if (!healedProfile.nickname.isEmpty() && !healedProfile.nickname.equals(currentStatus.optString("nickname"))) {
+                currentStatus.put("nickname", healedProfile.nickname);
+                changed = true;
+            }
+            if (!healedProfile.avatarUrl.isEmpty() && !healedProfile.avatarUrl.equals(currentStatus.optString("avatarUrl"))) {
+                currentStatus.put("avatarUrl", healedProfile.avatarUrl);
+                changed = true;
+            }
+            if (!healedVip.isEmpty() && !healedVip.equals(currentStatus.optString("vipBadge"))) {
+                currentStatus.put("vipBadge", healedVip);
+                changed = true;
+            }
+            if (changed) {
+                synchronized (this) {
+                    JSONObject rec = findRecord(currentUin);
+                    if (rec != null) {
+                        if (!healedProfile.nickname.isEmpty()) rec.put("nickname", healedProfile.nickname);
+                        if (!healedProfile.avatarUrl.isEmpty()) rec.put("avatarUrl", healedProfile.avatarUrl);
+                        if (!healedVip.isEmpty()) rec.put("vipBadge", healedVip);
+                        try { commit(savedAccounts, activeUin); } catch (Exception ignored) {}
+                    }
+                }
+            }
+        }
+
+        String playlistCookie = playlistCookieHeader(currentCookies);
+        List<String> cookieCandidates = new ArrayList<>();
+        if (!playlistCookie.isEmpty()) cookieCandidates.add(playlistCookie);
+        if (!cookieHeader.isEmpty() && !cookieCandidates.contains(cookieHeader)) cookieCandidates.add(cookieHeader);
         int gtk = calcGtk(currentCookies);
 
-        JSONObject likedPlaylist = null;
-        JSONArray created = new JSONArray();
-        JSONArray collected = new JSONArray();
-        Set<String> createdIds = new HashSet<>();
-        Set<String> collectedIds = new HashSet<>();
+        LibraryBuckets buckets = new LibraryBuckets(currentUin);
 
-        // 1. Profile homepage (returns creator info, mymusic liked list, and mydiss created lists)
+        // 1. Modern App channel (required for WeChat 64-bit wxuin / str_musicid accounts)
         if (currentUin.matches("[0-9]+")) {
-            String homeUrl = "https://c.y.qq.com/rsc/fcgi-bin/fcg_get_profile_homepage.fcg?cid=205360838&userid="
-                + currentUin + "&reqfrom=1&g_tk=" + gtk + "&loginUin=" + currentUin
-                + "&hostUin=0&format=json&inCharset=utf8&outCharset=utf-8&notice=0&platform=yqq.json&needNewCode=0";
-            JSONObject home = httpGetJson(homeUrl, cookieHeader, "https://y.qq.com/portal/profile.html");
-            JSONObject data = home != null ? home.optJSONObject("data") : null;
-            if (data != null) {
-                JSONObject creator = data.optJSONObject("creator");
-                if (creator != null) {
-                    String nick = creator.optString("nick", "").trim();
-                    String head = httpsUrl(creator.optString("headpic", ""));
-                    String vip = parseVipBadgeFromCreator(creator);
-                    if (vip.isEmpty()) vip = fetchVipBadge(currentUin, cookieHeader);
-                    if (!nick.isEmpty()) currentStatus.put("nickname", nick);
-                    if (!head.isEmpty()) currentStatus.put("avatarUrl", head);
-                    if (!vip.isEmpty()) currentStatus.put("vipBadge", vip);
+            JSONObject baseData = postAppMusicu(
+                "music.musicasset.PlaylistBaseRead",
+                "GetPlaylistByUin",
+                new JSONObject().put("uin", currentUin),
+                currentUin,
+                currentCookies
+            );
+            JSONArray baseRows = baseData != null ? baseData.optJSONArray("v_playlist") : null;
+            if (baseRows != null) {
+                for (int i = 0; i < baseRows.length(); i++) {
+                    appendLibraryItem(buckets, baseRows.optJSONObject(i), true);
+                }
+            }
+        }
+
+        String euin = encryptedUin(currentCookies);
+        if (euin.isEmpty()) {
+            String discoverUrl = "https://c.y.qq.com/rsc/fcgi-bin/fcg_get_profile_homepage.fcg?cid=205360838&ct=20&userid=0&reqfrom=1&reqtype=0&format=json";
+            for (String ck : cookieCandidates) {
+                JSONObject res = httpGetJson(discoverUrl, ck, "https://y.qq.com/portal/profile.html");
+                JSONObject data = res != null ? res.optJSONObject("data") : null;
+                JSONObject creator = data != null ? data.optJSONObject("creator") : null;
+                String discovered = firstNonEmptyString(creator, "encrypt_uin", "encryptUin");
+                if (!discovered.isEmpty()) {
+                    euin = discovered;
+                    currentCookies.put("encryptUin", discovered);
+                    currentCookies.put("euin", discovered);
                     synchronized (this) {
                         JSONObject rec = findRecord(currentUin);
-                        if (rec != null) {
-                            if (!nick.isEmpty()) rec.put("nickname", nick);
-                            if (!head.isEmpty()) rec.put("avatarUrl", head);
-                            if (!vip.isEmpty()) rec.put("vipBadge", vip);
+                        JSONObject ckObj = rec != null ? rec.optJSONObject("cookies") : null;
+                        if (ckObj != null) {
+                            ckObj.put("encryptUin", discovered);
+                            ckObj.put("euin", discovered);
                             try { commit(savedAccounts, activeUin); } catch (Exception ignored) {}
                         }
                     }
-                }
-                JSONArray mymusic = data.optJSONArray("mymusic");
-                if (mymusic != null && mymusic.length() > 0) {
-                    JSONObject fav = mymusic.optJSONObject(0);
-                    if (fav != null) {
-                        String id = fav.optString("id", "").trim();
-                        if (!id.isEmpty() && !"0".equals(id)) {
-                            likedPlaylist = new JSONObject()
-                                .put("id", id)
-                                .put("dirid", 201)
-                                .put("name", "我喜欢的音乐")
-                                .put("coverImgUrl", resolvePlaylistCover(id, ""))
-                                .put("trackCount", fav.optInt("num0", 0))
-                                .put("specialType", 5)
-                                .put("platform", "qq");
-                        }
-                    }
-                }
-                JSONObject mydiss = data.optJSONObject("mydiss");
-                JSONArray list = mydiss != null ? mydiss.optJSONArray("list") : null;
-                if (list != null) {
-                    for (int i = 0; i < list.length(); i++) {
-                        JSONObject item = list.optJSONObject(i);
-                        if (item == null) continue;
-                        String id = item.optString("dissid", "").trim();
-                        if (id.isEmpty() || "0".equals(id) || !createdIds.add(id)) continue;
-                        String name = item.optString("title", "").trim();
-                        int count = item.optInt("song_cnt", 0);
-                        if (count == 0) {
-                            String sub = item.optString("subtitle", "");
-                            java.util.regex.Matcher m = java.util.regex.Pattern.compile("(\\d+)").matcher(sub);
-                            if (m.find()) count = Integer.parseInt(m.group(1));
-                        }
-                        created.put(new JSONObject()
-                            .put("id", id)
-                            .put("name", name.isEmpty() ? "未命名歌单" : name)
-                            .put("coverImgUrl", resolvePlaylistCover(id, item.optString("picurl", "")))
-                            .put("trackCount", count)
-                            .put("platform", "qq"));
-                    }
+                    break;
                 }
             }
+        }
+        if (!euin.isEmpty()) {
+            int offset = 0;
+            for (int page = 0; page < 20; page++) {
+                JSONObject favData = postAppMusicu(
+                    "music.musicasset.PlaylistFavRead",
+                    "CgiGetPlaylistFavInfo",
+                    new JSONObject().put("uin", euin).put("offset", offset).put("size", 100),
+                    currentUin,
+                    currentCookies
+                );
+                JSONArray favRows = favData != null ? favData.optJSONArray("v_list") : null;
+                if (favRows == null || favRows.length() == 0) break;
+                int prevCount = buckets.collected.length();
+                for (int i = 0; i < favRows.length(); i++) {
+                    appendLibraryItem(buckets, favRows.optJSONObject(i), false);
+                }
+                offset += favRows.length();
+                if (favData.optInt("hasmore", 0) != 1 || buckets.collected.length() == prevCount) break;
+            }
+        }
 
-            // 2. Supplement created playlists via fcg_user_created_diss
-            String createdUrl = "https://c.y.qq.com/rsc/fcgi-bin/fcg_user_created_diss?hostUin=0&hostuin="
-                + currentUin + "&sin=0&size=200&g_tk=" + gtk + "&loginUin=" + currentUin
-                + "&format=json&inCharset=utf8&outCharset=utf-8&notice=0&platform=yqq.json&needNewCode=0";
-            JSONObject createdRes = httpGetJson(createdUrl, cookieHeader, "https://y.qq.com/portal/profile.html");
-            JSONObject cData = createdRes != null ? createdRes.optJSONObject("data") : null;
-            JSONArray disslist = cData != null ? cData.optJSONArray("disslist") : null;
-            if (disslist != null) {
-                for (int i = 0; i < disslist.length(); i++) {
-                    JSONObject item = disslist.optJSONObject(i);
-                    if (item == null) continue;
-                    String tid = item.optString("tid", "").trim();
-                    if (tid.isEmpty() || "0".equals(tid)) continue;
-                    int dirid = item.optInt("dirid", 0);
-                    String name = item.optString("diss_name", "").trim();
-                    String cover = httpsUrl(item.optString("diss_cover", ""));
-                    int count = item.optInt("song_cnt", 0);
-                    if (dirid == 201) {
-                        if (likedPlaylist == null) {
-                            likedPlaylist = new JSONObject()
-                                .put("id", tid)
-                                .put("dirid", 201)
-                                .put("name", name.isEmpty() ? "我喜欢的音乐" : name)
-                                .put("coverImgUrl", resolvePlaylistCover(tid, ""))
-                                .put("trackCount", count)
-                                .put("specialType", 5)
-                                .put("platform", "qq");
-                        }
-                        continue;
-                    }
-                    if (!createdIds.add(tid)) {
-                        for (int j = 0; j < created.length(); j++) {
-                            JSONObject existing = created.optJSONObject(j);
-                            if (existing != null && tid.equals(existing.optString("id"))) {
-                                if (dirid > 0) existing.put("dirid", dirid);
-                                break;
+        // 2. Legacy c.y.qq.com channel fallback (trying playlistCookieHeader without uin=wxuin first)
+        if (currentUin.matches("[0-9]+")) {
+            if (buckets.likedPlaylist == null || buckets.created.length() == 0) {
+                String homeUrl = "https://c.y.qq.com/rsc/fcgi-bin/fcg_get_profile_homepage.fcg?cid=205360838&userid="
+                    + currentUin + "&reqfrom=1&g_tk=" + gtk + "&loginUin=" + currentUin
+                    + "&hostUin=0&format=json&inCharset=utf8&outCharset=utf-8&notice=0&platform=yqq.json&needNewCode=0";
+                for (String ck : cookieCandidates) {
+                    JSONObject home = httpGetJson(homeUrl, ck, "https://y.qq.com/portal/profile.html");
+                    JSONObject data = home != null && home.optInt("code", -1) == 0 ? home.optJSONObject("data") : null;
+                    if (data == null) continue;
+                    JSONObject creator = data.optJSONObject("creator");
+                    if (creator != null) {
+                        String nick = usableNickname(firstNonEmptyString(creator, "nick", "nickname"));
+                        String head = httpsUrl(firstNonEmptyString(creator, "headpic", "logo"));
+                        String vip = parseVipBadgeFromCreator(creator);
+                        if (vip.isEmpty()) vip = fetchVipBadge(currentUin, cookieHeader, currentCookies);
+                        if (!nick.isEmpty()) currentStatus.put("nickname", nick);
+                        if (!head.isEmpty()) currentStatus.put("avatarUrl", head);
+                        if (!vip.isEmpty()) currentStatus.put("vipBadge", vip);
+                        synchronized (this) {
+                            JSONObject rec = findRecord(currentUin);
+                            if (rec != null) {
+                                if (!nick.isEmpty()) rec.put("nickname", nick);
+                                if (!head.isEmpty()) rec.put("avatarUrl", head);
+                                if (!vip.isEmpty()) rec.put("vipBadge", vip);
+                                try { commit(savedAccounts, activeUin); } catch (Exception ignored) {}
                             }
                         }
-                        continue;
                     }
-                    created.put(new JSONObject()
-                        .put("id", tid)
-                        .put("dirid", dirid)
-                        .put("name", name.isEmpty() ? "未命名歌单" : name)
-                        .put("coverImgUrl", cover)
-                        .put("trackCount", count)
-                        .put("platform", "qq"));
+                    JSONArray mymusic = data.optJSONArray("mymusic");
+                    if (mymusic != null && mymusic.length() > 0) {
+                        JSONObject fav = mymusic.optJSONObject(0);
+                        if (fav != null) {
+                            String id = fav.optString("id", "").trim();
+                            if (!id.isEmpty() && !"0".equals(id) && (buckets.likedPlaylist == null || "201".equals(buckets.likedPlaylist.optString("id")))) {
+                                buckets.likedPlaylist = new JSONObject()
+                                    .put("id", id)
+                                    .put("dirid", 201)
+                                    .put("name", "我喜欢的音乐")
+                                    .put("coverImgUrl", resolvePlaylistCover(id, ""))
+                                    .put("trackCount", fav.optInt("num0", 0))
+                                    .put("specialType", 5)
+                                    .put("platform", "qq");
+                            }
+                        }
+                    }
+                    JSONObject mydiss = data.optJSONObject("mydiss");
+                    JSONArray list = mydiss != null ? mydiss.optJSONArray("list") : null;
+                    if (list != null) {
+                        for (int i = 0; i < list.length(); i++) {
+                            appendLibraryItem(buckets, list.optJSONObject(i), true);
+                        }
+                    }
+                    if (buckets.likedPlaylist != null || buckets.created.length() > 0) break;
                 }
             }
 
-            // 3. Collected playlists
-            String favUrl = "https://c.y.qq.com/fav/fcgi-bin/fcg_get_profile_order_asset.fcg?ct=20&cid=205360956&userid="
-                + currentUin + "&reqtype=3&sin=0&ein=80&g_tk=" + gtk + "&loginUin=" + currentUin
-                + "&hostUin=0&format=json&inCharset=utf8&outCharset=utf-8&notice=0&platform=yqq.json&needNewCode=0";
-            JSONObject favRes = httpGetJson(favUrl, cookieHeader, "https://y.qq.com/portal/profile.html");
-            JSONObject fData = favRes != null ? favRes.optJSONObject("data") : null;
-            JSONArray cdlist = fData != null ? fData.optJSONArray("cdlist") : null;
-            if (cdlist != null) {
-                for (int i = 0; i < cdlist.length(); i++) {
-                    JSONObject item = cdlist.optJSONObject(i);
-                    if (item == null) continue;
-                    String id = item.optString("dissid", "").trim();
-                    if (id.isEmpty() || "0".equals(id) || !collectedIds.add(id)) continue;
-                    collected.put(new JSONObject()
-                        .put("id", id)
-                        .put("name", item.optString("dissname", "未命名歌单"))
-                        .put("coverImgUrl", httpsUrl(item.optString("logo", "")))
-                        .put("trackCount", item.optInt("songnum", 0))
-                        .put("platform", "qq"));
+            if (buckets.likedPlaylist == null || buckets.created.length() == 0) {
+                String createdUrl = "https://c.y.qq.com/rsc/fcgi-bin/fcg_user_created_diss?hostUin=0&hostuin="
+                    + currentUin + "&sin=0&size=200&g_tk=" + gtk + "&loginUin=" + currentUin
+                    + "&format=json&inCharset=utf8&outCharset=utf-8&notice=0&platform=yqq.json&needNewCode=0";
+                for (String ck : cookieCandidates) {
+                    JSONObject createdRes = httpGetJson(createdUrl, ck, "https://y.qq.com/portal/profile.html");
+                    JSONObject cData = createdRes != null ? createdRes.optJSONObject("data") : null;
+                    JSONArray disslist = cData != null ? cData.optJSONArray("disslist") : null;
+                    if (disslist != null && disslist.length() > 0) {
+                        for (int i = 0; i < disslist.length(); i++) {
+                            appendLibraryItem(buckets, disslist.optJSONObject(i), true);
+                        }
+                        break;
+                    }
+                }
+            }
+
+            if (buckets.collected.length() == 0) {
+                String favUrl = "https://c.y.qq.com/fav/fcgi-bin/fcg_get_profile_order_asset.fcg?ct=20&cid=205360956&userid="
+                    + currentUin + "&reqtype=3&sin=0&ein=80&g_tk=" + gtk + "&loginUin=" + currentUin
+                    + "&hostUin=0&format=json&inCharset=utf8&outCharset=utf-8&notice=0&platform=yqq.json&needNewCode=0";
+                for (String ck : cookieCandidates) {
+                    JSONObject favRes = httpGetJson(favUrl, ck, "https://y.qq.com/portal/profile.html");
+                    JSONObject fData = favRes != null ? favRes.optJSONObject("data") : null;
+                    JSONArray cdlist = fData != null ? fData.optJSONArray("cdlist") : null;
+                    if (cdlist != null && cdlist.length() > 0) {
+                        for (int i = 0; i < cdlist.length(); i++) {
+                            appendLibraryItem(buckets, cdlist.optJSONObject(i), false);
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+
+        // 3. Official PlayListDataServer.GetUserPlaylist fallback (order: 1=created, 2=collected, 3=liked)
+        int lt = loginType(currentCookies);
+        String lk = loginKey(currentCookies);
+        long numericUin = 0L;
+        try { if (!currentUin.isEmpty()) numericUin = Long.parseLong(currentUin); } catch (Exception ignored) {}
+        int[] orders = {1, 2, 3};
+        boolean[] missing = {buckets.created.length() == 0, buckets.collected.length() == 0, buckets.likedPlaylist == null};
+        for (int idx = 0; idx < orders.length; idx++) {
+            if (!missing[idx]) continue;
+            int order = orders[idx];
+            JSONObject comm = new JSONObject()
+                .put("ct", 24)
+                .put("cv", 0)
+                .put("uin", numericUin)
+                .put("qq", currentUin)
+                .put("g_tk", gtk)
+                .put("platform", "yqq")
+                .put("tmeLoginType", lt)
+                .put("format", "json");
+            if (!lk.isEmpty()) comm.put("authst", lk);
+            JSONObject payload = new JSONObject()
+                .put("comm", comm)
+                .put("req_1", new JSONObject()
+                    .put("module", "music.musichallSong.PlayListDataServer")
+                    .put("method", "GetUserPlaylist")
+                    .put("param", new JSONObject()
+                        .put("uin", numericUin)
+                        .put("sin", 0)
+                        .put("size", 200)
+                        .put("order", order)));
+            for (String ck : cookieCandidates) {
+                JSONObject res = postMusicuRaw(payload, ck, API_UA);
+                JSONArray list = extractPlaylistArray(res);
+                if (list != null && list.length() > 0) {
+                    for (int i = 0; i < list.length(); i++) {
+                        appendLibraryItem(buckets, list.optJSONObject(i), order != 2);
+                    }
+                    break;
                 }
             }
         }
 
         return new JSONObject()
             .put("profile", currentStatus)
-            .put("likedPlaylist", likedPlaylist == null ? JSONObject.NULL : likedPlaylist)
-            .put("createdPlaylists", created)
-            .put("collectedPlaylists", collected);
+            .put("likedPlaylist", buckets.likedPlaylist == null ? JSONObject.NULL : buckets.likedPlaylist)
+            .put("createdPlaylists", buckets.created)
+            .put("collectedPlaylists", buckets.collected);
     }
 
     JSONObject fetchPlaylistDetail(String dissid) throws Exception {
         String currentUin;
+        JSONObject activeCookies;
         String cookieHeader;
         synchronized (this) {
             if (!isLoggedIn()) throw new IOException("请先登录 QQ 音乐");
             currentUin = activeUin;
-            cookieHeader = cookieHeader();
+            JSONObject rec = findRecord(activeUin);
+            activeCookies = rec != null ? rec.optJSONObject("cookies") : null;
+            cookieHeader = activeCookies != null ? playlistCookieHeader(activeCookies) : "";
+            if (cookieHeader.isEmpty()) cookieHeader = cookieHeader();
         }
         String url = "https://c.y.qq.com/qzone/fcg-bin/fcg_ucc_getcdinfo_byids_cp.fcg?type=1&json=1&utf8=1&onlysong=0&new_format=1&disstid="
             + dissid + "&loginUin=" + (currentUin.isEmpty() ? "0" : currentUin)
@@ -859,6 +1375,14 @@ final class QQMusicAuth {
                 if (s == null) continue;
                 tracks.put(normalizeQQSong(s, i));
             }
+        }
+        if (tracks.length() == 0) {
+            try {
+                JSONObject fallback = fetchPlaylistDetailViaMusicu(dissid);
+                if (fallback != null && fallback.getJSONObject("playlist").getJSONArray("tracks").length() > 0) {
+                    return fallback;
+                }
+            } catch (Exception ignored) {}
         }
         long playCount = cd.optLong("visitnum", cd.optLong("listennum", cd.optLong("listen_num", 0L)));
         int dirid = cd.optInt("dirid", 0);
@@ -886,20 +1410,31 @@ final class QQMusicAuth {
     private JSONObject fetchPlaylistDetailViaMusicu(String dissid) throws Exception {
         long tid;
         try { tid = Long.parseLong(dissid.trim()); } catch (Exception e) { throw new IOException("QQ 音乐歌单加载失败"); }
-        JSONObject payload = new JSONObject()
-            .put("comm", new JSONObject().put("ct", 24).put("cv", 0))
-            .put("req_0", new JSONObject()
-                .put("module", "music.srfDissInfo.aiDissInfo")
-                .put("method", "uniform_get_Dissinfo")
-                .put("param", new JSONObject()
-                    .put("disstid", tid)
-                    .put("userinfo", 1)
-                    .put("tag", 1)
-                    .put("song_begin", 0)
-                    .put("song_num", 200)));
-        JSONObject res = postMusicu(payload);
-        JSONObject req0 = res != null ? res.optJSONObject("req_0") : null;
-        JSONObject data = req0 != null ? req0.optJSONObject("data") : null;
+        String currentUin;
+        JSONObject activeCookies;
+        synchronized (this) {
+            currentUin = activeUin;
+            JSONObject rec = findRecord(activeUin);
+            activeCookies = rec != null ? rec.optJSONObject("cookies") : null;
+        }
+        JSONObject param = new JSONObject()
+            .put("disstid", tid)
+            .put("userinfo", 1)
+            .put("tag", 1)
+            .put("song_begin", 0)
+            .put("song_num", 500);
+        JSONObject data = postAppMusicu("music.srfDissInfo.aiDissInfo", "uniform_get_Dissinfo", param, currentUin, activeCookies);
+        if (data == null) {
+            JSONObject payload = new JSONObject()
+                .put("comm", new JSONObject().put("ct", 24).put("cv", 0))
+                .put("req_0", new JSONObject()
+                    .put("module", "music.srfDissInfo.aiDissInfo")
+                    .put("method", "uniform_get_Dissinfo")
+                    .put("param", param));
+            JSONObject res = postMusicu(payload);
+            JSONObject req0 = res != null ? res.optJSONObject("req_0") : null;
+            data = req0 != null ? req0.optJSONObject("data") : null;
+        }
         if (data == null) throw new IOException("QQ 音乐歌单加载失败");
         JSONObject dirinfo = data.optJSONObject("dirinfo");
         JSONArray songs = data.optJSONArray("songlist");
@@ -915,10 +1450,13 @@ final class QQMusicAuth {
         }
         JSONObject creator = dirinfo != null ? dirinfo.optJSONObject("creator") : null;
         long playCount = dirinfo != null ? dirinfo.optLong("listennum", 0L) : 0L;
+        int dirid = dirinfo != null ? dirinfo.optInt("dirid", 0) : 0;
         JSONObject playlist = new JSONObject()
             .put("id", dissid)
+            .put("dirid", dirid)
+            .put("specialType", dirid == 201 ? 5 : 0)
             .put("name", dirinfo != null ? unescapeHtml(dirinfo.optString("title", "QQ 音乐歌单")) : "QQ 音乐歌单")
-            .put("coverImgUrl", dirinfo != null ? httpsUrl(dirinfo.optString("picurl", "")) : "")
+            .put("coverImgUrl", dirinfo != null ? resolvePlaylistCover(dissid, dirid == 201 ? "" : dirinfo.optString("picurl", "")) : "")
             .put("description", dirinfo != null ? unescapeHtml(dirinfo.optString("desc", "")) : "")
             .put("trackCount", dirinfo != null ? dirinfo.optInt("songnum", tracks.length()) : tracks.length())
             .put("playCount", playCount)
@@ -954,11 +1492,15 @@ final class QQMusicAuth {
     ResolvedAudio resolveAudio(String songmid, String mediaMid, String preferredQuality) throws Exception {
         final String uin;
         final String cookie;
+        final JSONObject cookiesObj;
         synchronized (this) {
             uin = isLoggedIn() && !activeUin.isEmpty() ? activeUin : "0";
+            JSONObject rec = findRecord(activeUin);
+            if (rec == null && savedAccounts.length() > 0) rec = savedAccounts.optJSONObject(0);
+            cookiesObj = rec != null ? rec.optJSONObject("cookies") : null;
             cookie = effectiveCookieHeader();
         }
-        return resolveAudioAs(songmid, mediaMid, preferredQuality, uin, cookie);
+        return resolveAudioAs(songmid, mediaMid, preferredQuality, uin, cookie, cookiesObj);
     }
 
     /**
@@ -970,11 +1512,11 @@ final class QQMusicAuth {
         String header = account == null ? "" : buildCookieHeader(account.credentials());
         String uin = account == null ? "" : account.credentials().optString("uin", account.id());
         if (header.isBlank() || uin.isBlank()) return resolveAudio(songmid, mediaMid, preferredQuality);
-        return resolveAudioAs(songmid, mediaMid, preferredQuality, uin, header);
+        return resolveAudioAs(songmid, mediaMid, preferredQuality, uin, header, account.credentials());
     }
 
     private ResolvedAudio resolveAudioAs(String songmid, String mediaMid, String preferredQuality,
-                                         String currentUin, String cookieHeader) throws Exception {
+                                         String currentUin, String cookieHeader, JSONObject cookiesObj) throws Exception {
         if (songmid == null || songmid.trim().isEmpty()) {
             throw new IOException("缺少 QQ 音乐歌曲标识");
         }
@@ -1038,7 +1580,7 @@ final class QQMusicAuth {
 
         for (String[] tier : tiers) {
             String filename = tier[0] + mmid + "." + tier[1];
-            String url = requestVkeyURL(smid, filename, currentUin, guid, cookieHeader);
+            String url = requestVkeyURL(smid, filename, currentUin, guid, cookieHeader, cookiesObj);
             if (url != null && !url.isEmpty()) {
                 // vkey 会对不存在的 AI00/Q000/RS01 也签出 404 链接；先做一次轻量 HEAD 确认文件真实存在，否则顺滑降级到下一档。
                 if (("AI00".equals(tier[0]) || "Q000".equals(tier[0]) || "RS01".equals(tier[0])) && !isReachableAudioUrl(url)) {
@@ -1050,7 +1592,7 @@ final class QQMusicAuth {
             }
         }
         // Fallback: try without explicit filename (let QQ return default m4a/mp3 purl)
-        String fallback = requestVkeyURL(smid, null, currentUin, guid, cookieHeader);
+        String fallback = requestVkeyURL(smid, null, currentUin, guid, cookieHeader, cookiesObj);
         if (fallback != null && !fallback.isEmpty()) {
             String type = fallback.contains(".flac") ? "flac" : fallback.contains(".mp3") ? "mp3" : "m4a";
             lastResolvedType = type;
@@ -1077,7 +1619,7 @@ final class QQMusicAuth {
         }
     }
 
-    private static String requestVkeyURL(String songmid, String filename, String uin, String guid, String cookieHeader) {
+    private static String requestVkeyURL(String songmid, String filename, String uin, String guid, String cookieHeader, JSONObject cookiesObj) {
         HttpURLConnection con = null;
         try {
             JSONObject param = new JSONObject()
@@ -1090,12 +1632,27 @@ final class QQMusicAuth {
             if (filename != null && !filename.isEmpty()) {
                 param.put("filename", new JSONArray().put(filename));
             }
+            JSONObject comm = new JSONObject()
+                .put("uin", uin)
+                .put("format", "json")
+                .put("ct", 20)
+                .put("cv", 0);
+            String requestCookie = cookieHeader;
+            if (cookiesObj != null) {
+                String key = loginKey(cookiesObj);
+                int lt = loginType(cookiesObj);
+                if (!key.isEmpty()) comm.put("authst", key);
+                if (uin != null && !uin.isEmpty() && !"0".equals(uin)) {
+                    comm.put("qq", uin);
+                    comm.put("tmeLoginType", lt);
+                }
+                if (lt == 1) {
+                    String appCk = appCookieHeader(uin, cookiesObj);
+                    if (!appCk.isEmpty()) requestCookie = appCk;
+                }
+            }
             JSONObject payload = new JSONObject()
-                .put("comm", new JSONObject()
-                    .put("uin", uin)
-                    .put("format", "json")
-                    .put("ct", 20)
-                    .put("cv", 0))
+                .put("comm", comm)
                 .put("req", new JSONObject()
                     .put("module", "CDN.SrfCdnDispatchServer")
                     .put("method", "GetCdnDispatch")
@@ -1116,7 +1673,7 @@ final class QQMusicAuth {
             con.setRequestProperty("Content-Type", "application/json");
             con.setRequestProperty("Referer", "https://y.qq.com");
             con.setRequestProperty("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:80.0) Gecko/20100101 Firefox/80.0");
-            con.setRequestProperty("Cookie", cookieHeader);
+            con.setRequestProperty("Cookie", requestCookie);
             try (OutputStream out = con.getOutputStream()) {
                 out.write(payload.toString().getBytes(StandardCharsets.UTF_8));
             }
@@ -1753,27 +2310,29 @@ final class QQMusicAuth {
     private JSONObject buildAndroidComm() throws JSONException {
         String uin = "";
         String authst = "";
+        int lt = 2;
         synchronized (this) {
             if (isLoggedIn()) {
                 uin = activeUin;
                 JSONObject rec = findRecord(activeUin);
                 JSONObject ck = rec != null ? rec.optJSONObject("cookies") : null;
                 if (ck != null) {
-                    for (String k : new String[]{"qm_keyst", "qqmusic_key", "musickey", "music_key", "p_skey", "skey"}) {
-                        String v = ck.optString(k, "").trim();
-                        if (!v.isEmpty()) { authst = v; break; }
-                    }
+                    authst = loginKey(ck);
+                    lt = loginType(ck);
                 }
             }
         }
         JSONObject comm = new JSONObject()
             .put("ct", 11)
-            .put("cv", 13020508)
+            .put("cv", 14090008)
+            .put("v", 14090008)
             .put("tmeAppID", "qqmusic")
             .put("format", "json")
             .put("inCharset", "utf-8")
             .put("outCharset", "utf-8")
-            .put("uin", uin.isEmpty() ? "0" : uin);
+            .put("uin", uin.isEmpty() ? "0" : uin)
+            .put("tmeLoginType", lt);
+        if (!uin.isEmpty() && !"0".equals(uin)) comm.put("qq", uin);
         if (!authst.isEmpty()) comm.put("authst", authst);
         return comm;
     }
@@ -2552,16 +3111,19 @@ final class QQMusicAuth {
         if (!exactId.isEmpty() && !"0".equals(exactId)) {
             out.put("str_musicid", exactId);
             out.put("uin", exactId);
+            out.put("qqmusic_uin", exactId);
         } else {
             long numId = data.optLong("musicid", 0L);
             if (numId > 0) {
                 String s = String.valueOf(numId);
                 out.put("str_musicid", s);
                 out.put("uin", s);
+                out.put("qqmusic_uin", s);
             }
         }
         int loginType = data.optInt("loginType", defaultLoginType);
         out.put("music_login_type", String.valueOf(loginType));
+        out.put("tmeLoginType", String.valueOf(loginType));
         out.put("login_type", String.valueOf(loginType));
         if (loginType == 1) {
             String uid = out.get("uin");

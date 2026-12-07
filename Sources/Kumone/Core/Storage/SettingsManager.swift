@@ -398,9 +398,7 @@ final class SettingsManager: ObservableObject {
         }
     }
 
-    var canResolveUnblockedTracks: Bool {
-        enableUnblock && !enabledAudioSourceIDs.isEmpty
-    }
+    var canResolveUnblockedTracks: Bool { false }
     #else
     var canResolveUnblockedTracks: Bool { false }
     #endif
@@ -805,6 +803,7 @@ final class SettingsManager: ObservableObject {
         if defaults.object(forKey: Keys.coverStyleGradientMigrated) == nil {
             defaults.set("gradient", forKey: "collectionCoverStyle")
             defaults.set("gradientFlow", forKey: "collectionCoverStyleLandscape")
+            #if os(iOS)
             if var all = defaults.dictionary(forKey: Self.accountSectionsKey) as? [String: [String: Any]] {
                 var changed = false
                 for (key, var snap) in all {
@@ -817,6 +816,7 @@ final class SettingsManager: ObservableObject {
                 }
                 if changed { defaults.set(all, forKey: Self.accountSectionsKey) }
             }
+            #endif
             defaults.set(true, forKey: Keys.coverStyleGradientMigrated)
         }
         // 新默认排布：推荐 · 精选 · 漫游 · 搜索 · 我的。老安装的键已经写过，
@@ -844,6 +844,7 @@ final class SettingsManager: ObservableObject {
             } else if defaults.object(forKey: "libraryOrder") == nil {
                 defaults.set(newLibraryOrder, forKey: "libraryOrder")
             }
+            #if os(iOS)
             if var all = defaults.dictionary(forKey: Self.accountSectionsKey) as? [String: [String: Any]] {
                 var changed = false
                 for (k, var snap) in all {
@@ -859,6 +860,7 @@ final class SettingsManager: ObservableObject {
                 }
                 if changed { defaults.set(all, forKey: Self.accountSectionsKey) }
             }
+            #endif
             defaults.set(true, forKey: Keys.sectionOrderV2Migrated)
         }
         // 「我的」是兜底板块：只要还有别的板块开着，它就必须是开的（老数据里可能存成非法组合）。
@@ -870,9 +872,9 @@ final class SettingsManager: ObservableObject {
         showLikedInCreated = defaults.object(forKey: Keys.showLikedInCreated) as? Bool ?? false
         appearance = defaults.string(forKey: Keys.appearance).flatMap(AppAppearance.init) ?? .auto
         #if os(macOS)
-        nowPlayingMode = defaults.string(forKey: Keys.nowPlayingMode).flatMap(NowPlayingMode.init) ?? .immersive
-        landscapeNowPlayingStyle = defaults.string(forKey: Keys.landscapeNowPlayingStyle)
-            .flatMap(LandscapeNowPlayingStyle.init) ?? .classic
+        // 与 iOS 一样固定沉浸模式；保留旧偏好，回滚时可恢复。
+        nowPlayingMode = .immersive
+        landscapeNowPlayingStyle = .immersive
         #else
         // 删除旧键本身就是一次性迁移：不存在时不写入。
         for key in [Keys.nowPlayingMode, Keys.landscapeNowPlayingStyle] where defaults.object(forKey: key) != nil {
@@ -935,7 +937,6 @@ final class SettingsManager: ObservableObject {
 }
 
 
-#if os(iOS)
 struct SavedPlaybackAccount {
     let platform: ProviderSongSource
     let id: String
@@ -1018,11 +1019,21 @@ final class PlaybackSources: ObservableObject {
     }
 
     private init() {
+        #if os(iOS)
         // 自定义音源已移除：清掉旧版本保存的音源清单与全局选择。
         UserDefaults.standard.removeObject(forKey: "playbackSourceManifests")
         UserDefaults.standard.removeObject(forKey: "playbackSourceSelection.v2")
+        #endif
     }
 
+    /// 只接受 https 直链。
+    nonisolated static func mediaURL(_ value: String) -> URL? {
+        guard let url = URL(string: value), url.scheme?.lowercased() == "https" else { return nil }
+        return url
+    }
+}
+
+enum PlaybackTrackMatch {
     nonisolated static func matches(_ original: Track, _ candidate: Track) -> Bool {
         !candidate.noCopyright && matches(original, title: candidate.name, artist: candidate.artistNames,
                                           durationMS: Double(candidate.durationMS))
@@ -1033,12 +1044,6 @@ final class PlaybackSources: ObservableObject {
         value.trimmingCharacters(in: .whitespacesAndNewlines)
             .replacingOccurrences(of: " ", with: "")
             .lowercased()
-    }
-
-    /// 只接受 https 直链。
-    nonisolated static func mediaURL(_ value: String) -> URL? {
-        guard let url = URL(string: value), url.scheme?.lowercased() == "https" else { return nil }
-        return url
     }
 
     nonisolated static func matches(_ original: Track, title: String, artist: String, durationMS: Double) -> Bool {
@@ -1072,4 +1077,3 @@ final class PlaybackSources: ObservableObject {
         return !tags.contains { longer.contains($0) && !shorter.contains($0) }
     }
 }
-#endif

@@ -299,6 +299,15 @@ extension View {
         #endif
     }
 
+    @ViewBuilder
+    func compatInlineNavigationTitle() -> some View {
+        #if os(iOS)
+        navigationBarTitleDisplayMode(.inline)
+        #else
+        self
+        #endif
+    }
+
     /// 统一滚动视图顶边的边缘效果（iOS 26+）。
     ///
     /// 横屏的推荐页是左右两个独立 `ScrollView`。交给系统自动选的时候，它只给
@@ -306,7 +315,7 @@ extension View {
     /// 这里两栏都显式指定 `soft`（就是系统导航栏下面那层模糊），左右才一致。
     @ViewBuilder
     func compatSymmetricTopEdgeEffect() -> some View {
-        if #available(iOS 26.0, *) {
+        if #available(iOS 26.0, macOS 26.0, *) {
             scrollEdgeEffectStyle(.soft, for: .top)
         } else {
             self
@@ -363,7 +372,11 @@ extension EnvironmentValues {
 /// `#page::before` 的遮罩同一种做法：顶部最实，到 `fadeStart` 开始变透明。
 /// 每页自己的底色（和窗口/inner 内容一致），顶栏渐变吃它才不会出现色差。
 private struct PageBaseColorKey: EnvironmentKey {
+    #if os(iOS)
     static let defaultValue = Color(uiColor: .systemBackground)
+    #else
+    static let defaultValue = Platform.windowBackgroundColor
+    #endif
 }
 
 extension EnvironmentValues {
@@ -379,12 +392,8 @@ private struct LandscapeTopEdgeEffect: ViewModifier {
     @Environment(\.isLandscapeWindow) private var isLandscape
 
     func body(content: Content) -> some View {
-        if #available(iOS 26.0, *) {
-            if isLandscape {
-                content.scrollEdgeEffectStyle(.soft, for: .top)
-            } else {
-                content
-            }
+        if isLandscape {
+            content.compatSymmetricTopEdgeEffect()
         } else {
             content
         }

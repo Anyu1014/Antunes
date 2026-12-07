@@ -47,19 +47,46 @@ final class MusicApi {
         String device = prefs.getString("device", "");
         if (device.isEmpty()) { byte[] b = new byte[26]; new SecureRandom().nextBytes(b); prefs.edit().putString("device", RequestCrypto.hex(b).toUpperCase(Locale.ROOT)).commit(); }
         String saved = prefs.getString("auth", "");
-        cookies = saved.isEmpty() ? new JSONObject() : new JSONObject(open(saved));
+        JSONObject loadedCookies = new JSONObject();
+        if (!saved.isEmpty()) {
+            try {
+                loadedCookies = new JSONObject(open(saved));
+            } catch (Exception e) {
+                Log.w("Antunes", "MusicApi auth decrypt failed", e);
+            }
+        }
+        cookies = loadedCookies;
         activeAccountId = loggedIn() ? prefs.getLong("active-account", 0) : 0;
     }
+    static final Object KEYSTORE_LOCK = new Object();
+    static SecretKey getOrCreateAuthKey(boolean forceRecreate) throws Exception {
+        synchronized (KEYSTORE_LOCK) {
+            KeyStore ks = KeyStore.getInstance("AndroidKeyStore"); ks.load(null);
+            if (forceRecreate && ks.containsAlias("kumone-auth")) {
+                try { ks.deleteEntry("kumone-auth"); } catch (Exception ignored) {}
+            }
+            if (!forceRecreate && ks.containsAlias("kumone-auth")) {
+                Key k = ks.getKey("kumone-auth", null);
+                if (k instanceof SecretKey) return (SecretKey) k;
+            }
+            KeyGenerator gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore");
+            gen.init(new KeyGenParameterSpec.Builder("kumone-auth", KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT).setBlockModes(KeyProperties.BLOCK_MODE_GCM).setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE).build());
+            return gen.generateKey();
+        }
+    }
     private SecretKey key() throws Exception {
-        KeyStore ks = KeyStore.getInstance("AndroidKeyStore"); ks.load(null);
-        if (ks.containsAlias("kumone-auth")) return (SecretKey) ks.getKey("kumone-auth", null);
-        KeyGenerator gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore");
-        gen.init(new KeyGenParameterSpec.Builder("kumone-auth", KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT).setBlockModes(KeyProperties.BLOCK_MODE_GCM).setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE).build());
-        return gen.generateKey();
+        return getOrCreateAuthKey(false);
     }
     private String seal(String plain) throws Exception {
-        Cipher c = Cipher.getInstance("AES/GCM/NoPadding"); c.init(Cipher.ENCRYPT_MODE, key());
-        return Base64.encodeToString(c.getIV(), Base64.NO_WRAP) + ":" + Base64.encodeToString(c.doFinal(plain.getBytes(StandardCharsets.UTF_8)), Base64.NO_WRAP);
+        byte[] bytes = plain.getBytes(StandardCharsets.UTF_8);
+        try {
+            Cipher c = Cipher.getInstance("AES/GCM/NoPadding"); c.init(Cipher.ENCRYPT_MODE, key());
+            return Base64.encodeToString(c.getIV(), Base64.NO_WRAP) + ":" + Base64.encodeToString(c.doFinal(bytes), Base64.NO_WRAP);
+        } catch (GeneralSecurityException e) {
+            SecretKey fresh = getOrCreateAuthKey(true);
+            Cipher c = Cipher.getInstance("AES/GCM/NoPadding"); c.init(Cipher.ENCRYPT_MODE, fresh);
+            return Base64.encodeToString(c.getIV(), Base64.NO_WRAP) + ":" + Base64.encodeToString(c.doFinal(bytes), Base64.NO_WRAP);
+        }
     }
     private String open(String value) throws Exception {
         String[] parts = value.split(":", 2); Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
@@ -75,7 +102,13 @@ final class MusicApi {
     }
     private JSONArray readAccounts() throws Exception {
         String encoded = prefs.getString("saved-accounts", "");
-        return encoded.isEmpty() ? new JSONArray() : new JSONArray(open(encoded));
+        if (encoded.isEmpty()) return new JSONArray();
+        try {
+            return new JSONArray(open(encoded));
+        } catch (Exception e) {
+            Log.w("Antunes", "MusicApi saved-accounts decrypt failed", e);
+            return new JSONArray();
+        }
     }
 
     static JSONArray updatingAccounts(JSONArray accounts, JSONObject profile, JSONObject authentication) throws Exception {
