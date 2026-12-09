@@ -12,12 +12,20 @@
 
 ## 本分支：3.4
 
-这是 Antunes 的 **3.4 发布分支**（仓库默认分支）。分支里放两样东西：
+Antunes 3.4 发布分支，也是仓库默认分支。分支里放两样东西：
 
-- **完整源码**：`Sources/`（iOS 与共享逻辑，Swift）、`android/`（Android 壳与同一份 `app.js` / `app.css` 界面资源）、`ios/`（Xcode 工程与配置）、`Scripts/package.sh`（一条命令出双端安装包）。照着本文件「构建」一节即可重新出包。
-- **安装包**：`dist/Antunes-3.4.ipa`（iOS，`CFBundleVersion 41`）与 `dist/Antunes-3.4.apk`（Android，`versionCode 34`），与 Release 附件一致。
+- **源码**：`Sources/`（iOS 与共享逻辑，Swift）、`android/`（Android 壳与同一份 `app.js` / `app.css` 界面）、`ios/`（Xcode 工程与配置）、`Scripts/package.sh`（一条命令出双端安装包）。按本文件「构建」一节即可重新出包。
+- **安装包**：`dist/Antunes-3.4.ipa`（iOS，构建号 41）、`dist/Antunes-3.4.apk`（Android，versionCode 34），与 Release 附件一致。
 
-3.4 的更新内容见 [Release 3.4](https://github.com/Anyu1014/Antunes/releases/tag/3.4)。上一个发布分支是 `3.1`。
+3.4 主要变化：
+
+1. 播放来源拆分：**自动（路径优先）** 按官方 → 其他已登录平台 → 自定义音源逐类找；**自动（音质优先）** 同时问所有来源，先到先播。
+2. 音质名改用平台官方叫法，播放面板同时显示所选与实际档位。
+3. 自定义音源恢复取流，失败原因直接显示。
+4. 账号登录过期在列表标注，登录数据可导出 / 导入。
+5. 歌词支持导入字体、调色与流光渐变。
+
+完整更新内容见 [Release 3.4](https://github.com/Anyu1014/Antunes/releases/tag/3.4)；上一个发布分支是 `3.1`。
 
 ## 简介
 
