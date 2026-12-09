@@ -48,6 +48,12 @@ public class PlaybackService extends Service {
     private volatile boolean ducked;
     PowerManager.WakeLock transitionWakeLock;
     volatile JSONArray queue = new JSONArray();
+    /** 上一次成功送进播放器的地址，冷启动续播时优先用它（网络差也能立刻出声）。 */
+    String lastPlayedUrl = "";
+    String lastPlayedMime = "";
+    String lastPlayedQuality = "";
+    String lastPlayedCacheKey = "";
+    long lastPlayedTrackId = 0;
     volatile int index = 0;
     volatile String mode = "list", error = "";
     volatile boolean prepared = false, loading = false, lastPlaying = false;
@@ -225,7 +231,28 @@ public class PlaybackService extends Service {
                 try { JSONArray next = new JSONArray(intent.getStringExtra("queue")); if(next.length() > 0 && next.length() <= 2000) { queue = next; index = Math.max(0,Math.min(intent.getIntExtra("index",index),queue.length()-1));persist();changed(); } } catch(Exception e) { error="播放队列无效";changed(); }
             } else if ("reload".equals(action)) {
                 long resumePos = intent.hasExtra("value") ? Math.max(0, intent.getLongExtra("value", 0)) : currentPositionMs();
-                load(resumePos, intent.getBooleanExtra("force", true));
+                String quality = intent.getStringExtra("quality");
+                load(resumePos, false, false, quality);
+            } else if ("resumeCached".equals(action)) {
+                // 直接用上次播过的地址出声，不等重新解析；解析失败/地址过期时由 JS 兜底 reload。
+                android.content.SharedPreferences p = getSharedPreferences("player",MODE_PRIVATE);
+                String cached = p.getString("lastUrl","");
+                long cachedId = p.getLong("lastUrlId",0);
+                JSONObject trackNow = queue.optJSONObject(index);
+                long wantId = trackNow == null ? 0 : trackNow.optLong("id");
+                long at = intent.hasExtra("value") ? Math.max(0, intent.getLongExtra("value",0)) : Math.max(0, p.getInt("position",0));
+                PlaybackSources.Mode sourceMode = new PlaybackSources(this).mode();
+                String owner = OfflineDownload.owner(api, qqAuth, extraAuth);
+                if (trackNow != null && (sourceMode == PlaybackSources.Mode.CUSTOM || cached.startsWith("file:") || downloaded(trackNow, owner) != null
+                        || PlaybackSources.followsActiveOfficial(trackNow, sourceMode, !owner.equals("guest")))) {
+                    load(at, false);
+                } else if (!cached.isEmpty() && wantId != 0 && cachedId == wantId) {
+                    loading = true;
+                    servedQuality = p.getString("lastUrlQuality", "");
+                    startExoPlayer(generation, cached, cached.startsWith("file://"), p.getString("lastUrlMime",""),
+                                   null, null, p.getString("lastUrlCacheKey",""), at, false);
+                    changed();
+                }
             } else if ("next".equals(action)) next(1, false);
             else if ("previous".equals(action)) next(-1, false);
             else if ("toggle".equals(action)) { if (isPlaying()) pause(); else resume(); }
@@ -253,18 +280,83 @@ public class PlaybackService extends Service {
         } catch (Exception ignored) {}
     }
 
+    private CustomAudioFiles.Lease customPlaybackFile;
+
+    private OfflineDownload.Entry downloaded(JSONObject track, String owner) {
+        if ("guest".equals(owner)) return null;
+        String platform = PlaybackSources.originalPlatform(track);
+        String id = ""+track.optLong("id");
+        return OfflineDownload.read(OfflineDownload.directory(this, owner), "netease".equals(platform) ? id : platform+"_"+id, owner);
+    }
+
+    void switchCustomSource(JSONObject expected, CustomSourceManager.ResolvedStream stream, String requested) {
+        JSONObject currentTrack = queue.optJSONObject(index);
+        if (currentTrack == null || currentTrack.optLong("id", -1) != expected.optLong("id", -2)
+                || !currentTrack.optString("platform", "").equals(expected.optString("platform", ""))) return;
+        long resumeAt = currentPositionMs();
+        if (new PlaybackSources(this).mode() == PlaybackSources.Mode.CUSTOM ||
+                downloaded(currentTrack, OfflineDownload.owner(api, qqAuth, extraAuth)) != null) {
+            load(resumeAt, false, false, requested, stream);
+            return;
+        }
+        long token = ++generation;
+        prepared = false; loading = true; error = "";
+        lastPositionMs = 0; lastDurationMs = 0; lastPlaying = false; lastSnapshotAtMs = SystemClock.elapsedRealtime();
+        acquireTransitionWakeLock();
+        releasePlayer();
+        servedQuality = stream.quality; playedLocal = false; borrowedPlatform = true;
+        servedPlatform = stream.scriptName; servedSourcePlatform = stream.sourcePlatform;
+        showNotification(); changed(); persist();
+        startExoPlayer(token, stream.url, false, stream.isFlac ? MimeTypes.AUDIO_FLAC : null, null, null, null, resumeAt, true);
+    }
+
     void load() {
         load(-1, false);
     }
 
     void load(final long initialSeekMs, final boolean forceNetwork) {
-        load(initialSeekMs, forceNetwork, false);
+        load(initialSeekMs, forceNetwork, false, null);
     }
 
-    private void load(final long initialSeekMs, final boolean forceNetwork, final boolean fallbackOnly) {
+    private void load(long initialSeekMs, boolean skipLocal, boolean fallbackOnly, String qualityOverride) {
+        load(initialSeekMs, skipLocal, fallbackOnly, qualityOverride, null);
+    }
+
+    /** 解析出的一次可播放结果：本地文件、官方直链、借源直链都先落到这里，再统一交给 startExoPlayer。 */
+    private record PreparedAudio(String url, boolean local, String mime, String referer, String cookie,
+                                 String cacheKey, String quality, String platform, String sourcePlatform,
+                                 boolean borrowed, boolean preview) {}
+
+    private static String cacheQuality(String quality) {
+        return quality == null || quality.isEmpty() ? "lossless" : quality;
+    }
+
+    /** 音质优先的档位判断：实际拿到的档位不低于目标档位才算成功（拿不到或认不出的档位按失败算）。 */
+    private static boolean meetsTier(String quality, String tier) {
+        int have = tierRank(quality), need = tierRank(tier);
+        return have >= 0 && need >= 0 && have >= need;
+    }
+
+    /// 只认已知档位名；未知字符串不再等于「无损」。
+    private static int tierRank(String quality) {
+        if (quality == null) return -1;
+        switch (quality.trim().toLowerCase(java.util.Locale.ROOT)) {
+            case "standard": return 0;
+            case "higher": return 1;
+            case "exhigh": return 2;
+            case "lossless": return 3;
+            case "hires": return 4;
+            case "jyeffect", "sky": return 5;
+            case "jymaster": return 6;
+            default: return -1;
+        }
+    }
+
+    private void load(long initialSeekMs, boolean skipLocal, boolean fallbackOnly, String qualityOverride,
+                      CustomSourceManager.ResolvedStream selectedCustom) {
         final long token=++generation, submittedSession=api.sessionEpoch();
         prepared=false; loading=true; error="";
-        servedQuality=""; servedPlatform=""; borrowedPlatform=false; playedLocal=false;
+        servedQuality=""; servedPlatform=""; servedSourcePlatform=""; borrowedPlatform=false; playedLocal=false;
         lastPositionMs=0; lastDurationMs=0; lastPlaying=false; lastSnapshotAtMs=SystemClock.elapsedRealtime();
         acquireTransitionWakeLock();
         releasePlayer();
@@ -272,86 +364,73 @@ public class PlaybackService extends Service {
         showNotification(); changed(); persist();
         worker.execute(() -> {
             try {
-                String id=""+track.getLong("id");
-                String platform=track.optString("platform","");
-                boolean isQQ="qq".equals(platform)||!track.optString("mid").isEmpty();
-                boolean isExtra="kugou".equals(platform)||"qishui".equals(platform)||"bodian".equals(platform);
-                String localName=isExtra?(platform+"_"+id):(isQQ?("qq_"+id):id);
-                File offline=new File(getFilesDir(), "audio/"+localName+".audio");
+                String origin = PlaybackSources.originalPlatform(track);
+                String originalID = ""+track.getLong("id");
+                String owner=OfflineDownload.owner(api,qqAuth,extraAuth);
+                String activePlat=activePlatform();
                 PlaybackSources sources = new PlaybackSources(this);
-                if (fallbackOnly || !sources.mode().allowsOfficial()) {
-                    if (tryAlternate(track, sources, token, submittedSession, initialSeekMs)) return;
+                PlaybackSources.Mode mode = sources.mode();
+                boolean followsActive = PlaybackSources.followsActiveOfficial(track, mode, !owner.equals("guest"));
+                boolean crossOfficial = followsActive && !activePlat.equals(origin);
+                OfflineDownload.Entry offline = skipLocal ? null : downloaded(track, owner);
+                String requestedQuality = qualityOverride == null
+                        ? getSharedPreferences("player", MODE_PRIVATE).getString("quality", "exhigh")
+                        : MusicApi.normalizeQuality(qualityOverride);
+                // 本地文件大于一切：当前所选音质本机已有就直接播——先本账号本曲，再跨账号/跨平台（按元数据认歌）。
+                if (!skipLocal) {
+                    OfflineDownload.Entry exact = offline != null
+                            && OfflineDownload.sameLevel(OfflineDownload.quality(offline), requestedQuality) ? offline : null;
+                    if (exact == null) exact = OfflineDownload.anyAccountAnyPlatform(this, track, requestedQuality, owner);
+                    if (exact != null) {
+                        playPrepared(token, submittedSession, mode, owner, track, initialSeekMs,
+                                localAudio(track, exact, origin, originalID), false);
+                        return;
+                    }
+                }
+                // 本地离线文件与解析策略无关：所有模式都先播它（档位不符也优先于网络，原有行为）。
+                if (offline != null) {
+                    playPrepared(token, submittedSession, mode, owner, track, initialSeekMs,
+                            localAudio(track, offline, origin, originalID), false);
+                    return;
+                }
+                if (mode == PlaybackSources.Mode.CUSTOM) {
+                    if (playCustomFile(track, owner, sources, token, submittedSession, initialSeekMs, requestedQuality, selectedCustom)) return;
+                    throw new IOException("当前歌曲暂无完整音源");
+                }
+                if (fallbackOnly || !mode.allowsOfficial()) {
+                    // 官方层失败后的兜底，或显式的「其他已登录平台」：只走账号层（允许时再排自定义层）。
+                    if (tryAlternate(track, mode, token, submittedSession, initialSeekMs, requestedQuality, null)) return;
                     throw new IOException("当前选择的来源暂无可用音源");
                 }
-                final String url;
-                final boolean isLocal;
-                final String mimeType;
-                final String referer;
-                final String cacheKey;
-                String activePlat = activePlatform();
-                if (!forceNetwork && offline.exists()) {
-                    evictTrackCache(this, isExtra ? (platform + "_" + id) : (isQQ ? ("qq_" + id) : ("ne_" + id)));
-                    url = Uri.fromFile(offline).toString();
-                    boolean flacLocal = isFlacFile(offline);
-                    servedQuality = readLocalDownloadQuality(localName, flacLocal);
-                    servedPlatform = track.optString("platform", "");
-                    borrowedPlatform = false;
-                    playedLocal = true;
-                    isLocal = true;
-                    mimeType = flacLocal ? MimeTypes.AUDIO_FLAC : null;
-                    referer = null;
-                    cacheKey = null;
-                } else if (isExtra) {
-                    String q = getSharedPreferences("player",MODE_PRIVATE).getString("quality","exhigh");
-                    ExtraPlatformAuth.ResolvedAudio ra = extraAuth.resolveAudio(track, q);
-                    url = ra.url;
-                    servedQuality = ra.quality;
-                    servedPlatform = platform;
-                    borrowedPlatform = !platform.equals(activePlat);
-                    playedLocal = false;
-                    isLocal = (url != null && url.startsWith("file://"));
-                    mimeType = "flac".equalsIgnoreCase(ra.format) ? MimeTypes.AUDIO_FLAC : null;
-                    referer = null;
-                    cacheKey = isLocal ? null : (platform + "_" + id + "_" + (servedQuality == null || servedQuality.isEmpty() ? "lossless" : servedQuality));
-                } else if (isQQ) {
-                    String q = getSharedPreferences("player",MODE_PRIVATE).getString("quality","exhigh");
-                    QQMusicAuth.ResolvedAudio ra = qqAuth.resolveAudio(track.optString("mid"), track.optString("mediaMid"), q);
-                    url = ra.url;
-                    servedQuality = ra.level;
-                    servedPlatform = "qq";
-                    borrowedPlatform = !"qq".equals(activePlat);
-                    playedLocal = false;
-                    isLocal = false;
-                    mimeType = "flac".equalsIgnoreCase(ra.type) ? MimeTypes.AUDIO_FLAC : null;
-                    referer = "https://y.qq.com/";
-                    cacheKey = "qq_" + id + "_" + (servedQuality == null || servedQuality.isEmpty() ? "lossless" : servedQuality);
-                    if (BuildConfig.DEBUG) android.util.Log.d("AntunesPlay", "QQ resolved type="+ra.type+" level="+servedQuality);
-                } else {
-                    url = api.audioURL(track.getLong("id"),getSharedPreferences("player",MODE_PRIVATE).getString("quality","exhigh"),submittedSession);
-                    if (sources.mode()==PlaybackSources.Mode.AUTOMATIC && api.lastResolvedWasPreview() &&
-                        tryAlternate(track,sources,token,submittedSession,initialSeekMs)) return;
-                    servedQuality = api.lastResolvedLevel();
-                    servedPlatform = "netease";
-                    borrowedPlatform = !"netease".equals(activePlat);
-                    playedLocal = false;
-                    isLocal = false;
-                    mimeType = "flac".equalsIgnoreCase(api.lastResolvedType()) ? MimeTypes.AUDIO_FLAC : null;
-                    referer = null;
-                    cacheKey = "ne_" + id + "_" + (servedQuality == null || servedQuality.isEmpty() ? "lossless" : servedQuality);
-                    if (BuildConfig.DEBUG) android.util.Log.d("AntunesPlay", "resolved type="+api.lastResolvedType()+" level="+servedQuality);
+                // 跨官方平台匹配只做一次；音质优先模式下各档位复用同一首候选。
+                JSONObject officialTrack = crossOfficial
+                        ? PlaybackSources.matchActiveOfficial(track, activePlat, submittedSession, api, qqAuth, extraAuth) : track;
+                if (mode == PlaybackSources.Mode.QUALITY) {
+                    qualityFirst(track, mode, sources, token, submittedSession, initialSeekMs, requestedQuality,
+                            owner, origin, activePlat, followsActive, crossOfficial, officialTrack);
+                    return;
                 }
-                handler.post(() -> {
-                    if (token != generation) return;
-                    // 这一代要播的必须是队列里这一格，别把上一格的声音接上来。
-                    JSONObject expect = queue.optJSONObject(index);
-                    if (expect == null || expect.optLong("id") != track.optLong("id")) { loading=false; releaseTransitionWakeLock(); changed(); return; }
-                    changed();
-                    startExoPlayer(token, url, isLocal, mimeType, referer, null, cacheKey, initialSeekMs, false);
-                });
+                // PATH / OFFICIAL：官方层整层（含跨官方匹配、从高到低降档）→ 账号层 → 自定义层。
+                PreparedAudio official = null;
+                IOException officialError = null;
+                if (officialTrack == null) officialError = new IOException("当前登录平台暂无匹配歌曲");
+                else try {
+                    official = resolveOfficial(track, sources, mode, submittedSession, officialTrack, origin,
+                            requestedQuality, null, activePlat, crossOfficial, followsActive, owner);
+                } catch (Exception failure) { officialError = failure instanceof IOException io ? io : new IOException(String.valueOf(failure.getMessage())); }
+                // 试听片段不算成功：先去账号/自定义层找完整音源，都没有才退回试听。
+                if (official != null && !official.preview()) {
+                    playPrepared(token, submittedSession, mode, owner, track, initialSeekMs, official, false);
+                    return;
+                }
+                if (tryAlternate(track, mode, token, submittedSession, initialSeekMs, requestedQuality, null)) return;
+                if (official != null) {
+                    playPrepared(token, submittedSession, mode, owner, track, initialSeekMs, official, false);
+                    return;
+                }
+                throw officialError != null ? officialError : new IOException("当前歌曲暂无完整音源");
             } catch(Exception e) {
-                if (BuildConfig.DEBUG) android.util.Log.d("AntunesMatch","official failed: "+e);
-                if (!fallbackOnly && tryAlternate(track, new PlaybackSources(this), token,
-                    submittedSession, initialSeekMs)) return;
+                if (BuildConfig.DEBUG) android.util.Log.d("AntunesMatch","load failed: "+e);
                 handler.post(() -> {
                     if (token != generation) return;
                     loading=false;
@@ -363,35 +442,109 @@ public class PlaybackService extends Service {
         });
     }
 
-    private java.util.List<PlaybackSources.Account> savedAccounts(String original) {
-        java.util.List<PlaybackSources.Account> result=new java.util.ArrayList<>();
-        try { result.addAll(api.savedPlaybackAccounts()); } catch (Exception ignored) {}
-        try { result.addAll(qqAuth.savedPlaybackAccounts()); } catch (Exception ignored) {}
-        try { result.addAll(extraAuth.savedPlaybackAccounts()); } catch (Exception ignored) {}
-        result.removeIf(account->account.platform().equals(original));
-        return result;
+    /** 本地离线文件：读取已确认的实际档位，交给统一起播出口。 */
+    private PreparedAudio localAudio(JSONObject track, OfflineDownload.Entry offline, String origin, String originalID) {
+        evictTrackCache(this, ("netease".equals(origin) ? "ne" : origin) + "_" + originalID);
+        boolean flac = isFlacFile(offline.audio());
+        return new PreparedAudio(Uri.fromFile(offline.audio()).toString(), true,
+                flac ? MimeTypes.AUDIO_FLAC : null, null, null, null,
+                OfflineDownload.quality(offline), track.optString("platform", ""), "", false, false);
     }
 
-    private java.util.List<PlaybackSources.Account> rankedAccounts(String original) {
-        var accounts=savedAccounts(original);
-        for(int i=0;i<accounts.size();i++){
-            var account=accounts.get(i);
-            if(!account.platform().equals("netease")||account.member()!=null)continue;
-            try{
-                JSONObject profile=api.savedPlaybackRequest(account,"/nuser/account/get",new JSONObject()).optJSONObject("profile");
-                if(profile!=null&&account.id().equals(profile.optString("userId")))
-                    accounts.set(i,new PlaybackSources.Account(account.platform(),account.id(),
-                            profile.optInt("vipType")>0,account.credentials()));
-            }catch(Exception ignored){}
+    /**
+     * 官方层：把一首（可能已经跨平台匹配到当前官方平台的）曲目解析成可播放结果。
+     * exactLevel 非空时该次只取这一档（音质优先用，接口内部降档不会被当成这一档的成功）；
+     * 为空时从 requestedQuality 起逐档下降（路径优先用）。
+     */
+    private PreparedAudio resolveOfficial(JSONObject track, PlaybackSources sources, PlaybackSources.Mode mode,
+            long submittedSession, JSONObject officialTrack, String origin, String requestedQuality, String exactLevel,
+            String activePlat, boolean crossOfficial, boolean followsActive, String owner) throws Exception {
+        if (followsActive && (submittedSession != api.sessionEpoch()
+                || !owner.equals(OfflineDownload.owner(api,qqAuth,extraAuth))
+                || sources.mode() != mode)) throw new IOException("播放来源已切换");
+        String platform = crossOfficial ? activePlat : origin;
+        String id = ""+officialTrack.getLong("id");
+        String quality = exactLevel == null ? requestedQuality : exactLevel;
+        if (!"qq".equals(platform) && !"netease".equals(platform)) {
+            ExtraPlatformAuth.ResolvedAudio ra = extraAuth.resolveAudioDescending(officialTrack, quality, crossOfficial);
+            if (ra.url == null || ra.url.isEmpty()) throw new IOException("当前歌曲暂无完整音源");
+            boolean isLocal = ra.url.startsWith("file://");
+            return new PreparedAudio(ra.url, isLocal, "flac".equalsIgnoreCase(ra.format) ? MimeTypes.AUDIO_FLAC : null,
+                    null, null, isLocal ? null : platform + "_" + id + "_" + cacheQuality(ra.quality),
+                    ra.quality, platform, "", !platform.equals(activePlat), false);
         }
-        // 会员优先：VIP=true 最前，未知（null，尚未刷新徽章）居中，明确非会员最后。
-        accounts.sort((x, y) -> Integer.compare(memberRank(y), memberRank(x)));
-        return accounts;
+        if ("qq".equals(platform)) {
+            QQMusicAuth.ResolvedAudio ra = qqAuth.resolveAudio(officialTrack.optString("mid"), officialTrack.optString("mediaMid"), quality);
+            String url = ra.url;
+            if (url == null || url.isEmpty()) throw new IOException("当前歌曲暂无完整音源");
+            if (crossOfficial && (Uri.parse(url).getPath() == null ||
+                    Uri.parse(url).getPath().toLowerCase(java.util.Locale.ROOT).contains("trial")))
+                throw new IOException("当前登录平台暂无完整音源");
+            if (BuildConfig.DEBUG) android.util.Log.d("AntunesPlay", "QQ resolved type="+ra.type+" level="+ra.level);
+            return new PreparedAudio(url, false, "flac".equalsIgnoreCase(ra.type) ? MimeTypes.AUDIO_FLAC : null,
+                    "https://y.qq.com/", null, "qq_" + id + "_" + cacheQuality(ra.level),
+                    ra.level, "qq", "", !"qq".equals(activePlat), false);
+        }
+        String url = exactLevel != null
+                ? api.audioURLAtLevel(officialTrack.getLong("id"), exactLevel, submittedSession)
+                : crossOfficial ? api.downloadAudioURL(officialTrack.getLong("id"), requestedQuality, submittedSession)
+                : api.audioURL(officialTrack.getLong("id"), requestedQuality, submittedSession);
+        String level = api.lastResolvedLevel();
+        if (BuildConfig.DEBUG) android.util.Log.d("AntunesPlay", "resolved type="+api.lastResolvedType()+" level="+level);
+        return new PreparedAudio(url, false, "flac".equalsIgnoreCase(api.lastResolvedType()) ? MimeTypes.AUDIO_FLAC : null,
+                null, null, "ne_" + id + "_" + cacheQuality(level),
+                level, "netease", "", !"netease".equals(activePlat), api.lastResolvedWasPreview());
     }
 
-    private static int memberRank(PlaybackSources.Account account) {
-        Boolean member = account.member();
-        return member == null ? 1 : (member ? 2 : 0);
+    /**
+     * 音质优先（QUALITY）：外层按档位从用户所选降到 standard；每档内 官方(T) → 账号(T) → 自定义(T)，
+     * 只接受实际档位 >= T 的结果，三路都失败才降一档。
+     */
+    private void qualityFirst(JSONObject track, PlaybackSources.Mode mode, PlaybackSources sources, long token,
+            long submittedSession, long seek, String requestedQuality, String owner, String origin,
+            String activePlat, boolean followsActive, boolean crossOfficial, JSONObject officialTrack) throws Exception {
+        IOException lastError = null;
+        for (String tier : MusicApi.qualityFallbacks(requestedQuality)) {
+            if (token != generation) return;
+            if (submittedSession != api.sessionEpoch()) throw new IOException("账号已切换");
+            if (officialTrack != null) {
+                try {
+                    PreparedAudio prepared = resolveOfficial(track, sources, mode, submittedSession, officialTrack,
+                            origin, requestedQuality, tier, activePlat, crossOfficial, followsActive, owner);
+                    if (!prepared.preview() && meetsTier(prepared.quality(), tier)) {
+                        playPrepared(token, submittedSession, mode, owner, track, seek, prepared, false);
+                        return;
+                    }
+                } catch (Exception failure) {
+                    if (lastError == null) lastError = failure instanceof IOException io ? io : new IOException(String.valueOf(failure.getMessage()));
+                }
+            }
+            if (tryAlternate(track, mode, token, submittedSession, seek, tier, tier)) return;
+        }
+        throw lastError != null ? lastError : new IOException("当前歌曲暂无完整音源");
+    }
+
+    /** 统一起播出口：校验代次/账号/模式/队列格后写入 served* 状态并交给 startExoPlayer。 */
+    private void playPrepared(long token, long submittedSession, PlaybackSources.Mode mode, String owner,
+            JSONObject track, long seek, PreparedAudio prepared, boolean alternate) {
+        final long trackId = track.optLong("id");
+        handler.post(() -> {
+            if (token != generation || submittedSession != api.sessionEpoch()) return;
+            if (new PlaybackSources(this).mode() != mode || !owner.equals(OfflineDownload.owner(api,qqAuth,extraAuth))) {
+                loading=false; releaseTransitionWakeLock(); changed(); return;
+            }
+            // 这一代要播的必须是队列里这一格，别把上一格的声音接上来。
+            JSONObject expect = queue.optJSONObject(index);
+            if (expect == null || expect.optLong("id") != trackId) { loading=false; releaseTransitionWakeLock(); changed(); return; }
+            servedQuality = prepared.quality();
+            servedPlatform = prepared.platform();
+            servedSourcePlatform = prepared.sourcePlatform();
+            borrowedPlatform = prepared.borrowed();
+            playedLocal = prepared.local();
+            changed();
+            startExoPlayer(token, prepared.url(), prepared.local(), prepared.mime(), prepared.referer(),
+                    prepared.cookie(), prepared.cacheKey(), seek, alternate);
+        });
     }
 
     private String activePlatform() {
@@ -399,145 +552,104 @@ public class PlaybackService extends Service {
         return qqAuth.isLoggedIn() ? "qq" : "netease";
     }
 
-    /**
-     * 跨平台借源候选账号列表：
-     * 「其他已登录平台」模式下，搜索切到别的平台只是拉取列表，本体仍在当前主平台里：
-     * 应当排除当前主平台（active）而非搜索来源平台（original），并优先尝试 original 平台。
-     */
-    private java.util.List<PlaybackSources.Account> prioritizedAccounts(PlaybackSources.Mode mode, String original, String active) {
-        String excluded = mode.allowsOfficial() ? original : active;
-        java.util.List<PlaybackSources.Account> candidates = rankedAccounts(excluded);
-        if (!mode.allowsOfficial() && !original.equals(active)) {
-            candidates.sort((a, b) -> Boolean.compare(b.platform().equals(original), a.platform().equals(original)));
-        }
-        return candidates;
+    private boolean playCustomFile(JSONObject track, String owner, PlaybackSources sources, long token, long session,
+                                   long seek, String quality, CustomSourceManager.ResolvedStream selection) throws Exception {
+        if (customSources == null) return false;
+        var file = customSources.acquireAudio(track, quality, owner, selection, api, qqAuth, extraAuth);
+        boolean enqueued = handler.post(() -> {
+            if (token != generation || session != api.sessionEpoch() || sources.mode() != PlaybackSources.Mode.CUSTOM ||
+                    !owner.equals(OfflineDownload.owner(api, qqAuth, extraAuth))) {
+                file.close();
+                if (token == generation) { loading = false; releaseTransitionWakeLock(); changed(); }
+                return;
+            }
+            var audio = file.audio();
+            servedQuality = audio.quality();
+            servedPlatform = audio.script();
+            servedSourcePlatform = audio.platform();
+            borrowedPlatform = true;
+            playedLocal = false;
+            changed();
+            startExoPlayer(token, Uri.fromFile(audio.file()).toString(), true,
+                    audio.flac() ? MimeTypes.AUDIO_FLAC : null, null, null, null, seek, false);
+            if (player != null) customPlaybackFile = file;
+            else file.close();
+        });
+        if (!enqueued) file.close();
+        return enqueued;
     }
 
-    private boolean tryAlternate(JSONObject track, PlaybackSources sources, long token,
-                                 long submittedSession, long seek) {
+    /**
+     * 账号层 → 自定义音源层（顺序固定：账号在前，自定义在后；只在对应层被允许时尝试）。
+     * minTier 非空表示音质优先：实际档位低于它的结果视为该档失败，不拿低档顶替。
+     */
+    private boolean tryAlternate(JSONObject track, PlaybackSources.Mode mode, long token,
+                                 long submittedSession, long seek, String quality, String minTier) {
         try {
             if (BuildConfig.DEBUG) android.util.Log.d("AntunesMatch","enter name="+track.optString("name")+" platform="+track.optString("platform"));
             // 「pc」是网易云云盘曲目字段，不走跨平台借源；kugouCloudAudioId 只是酷狗云盘标记，不影响跨平台认歌。
             if (track.has("pc")) return false;
-            PlaybackSources.Mode mode=sources.mode();
-            String original=track.optString("platform","netease");
-            if (original.isBlank()) original=track.optString("mid").isBlank()?"netease":"qq";
+            PlaybackSources sources=new PlaybackSources(this);
             String active=activePlatform();
+            String original=PlaybackSources.followsActiveOfficial(track, mode, !OfflineDownload.owner(api,qqAuth,extraAuth).equals("guest"))
+                    ? active : PlaybackSources.originalPlatform(track);
             String url=null, referer=null, cookie=null, level="", mime=null;
             String borrowedBy=null;
-            // 若启用了自定义音源脚本，在「自动」或「自定义音源」模式下优先尝试自定义音源（与 iOS / Coda 一致）。
-            if (mode.allowsCustom() && customSources != null && customSources.hasEnabledSources()) {
-                String wanted=getSharedPreferences("player",MODE_PRIVATE).getString("quality","exhigh");
-                if (wanted==null||wanted.isBlank()||"higher".equals(wanted)) wanted="exhigh";
-                CustomSourceManager.ResolvedStream cs = customSources.resolve(track, wanted, api, qqAuth, extraAuth);
-                if (cs != null && submittedSession == api.sessionEpoch() && sources.mode() == mode) {
+            String customSourcePlat="";
+            // 账号层：会员优先，从高到低；minTier 非空时只请求该档，返回后再校验实际档位。
+            if (mode.allowsAccounts()) {
+                var result = PlaybackSources.resolveAccountAudio(track, mode, active, original, quality,
+                        submittedSession, api, qqAuth, extraAuth, minTier != null);
+                if (result != null && (minTier == null || meetsTier(result.quality(), minTier))) {
+                    url = result.url();
+                    level = result.quality();
+                    mime = "flac".equalsIgnoreCase(result.format()) ? MimeTypes.AUDIO_FLAC : null;
+                    referer = result.headers() == null ? null : result.headers().get("Referer");
+                    cookie = result.playbackCookie();
+                    borrowedBy = result.platform();
+                }
+            }
+            // 自定义音源层：按档位从高到低（bestAvailable 以 ceiling 封顶），返回后同样校验实际档位。
+            if (url == null && mode.allowsCustom() && customSources != null && customSources.hasEnabledSources()) {
+                CustomSourceManager.ResolvedStream cs = customSources.bestAvailable(track, quality, api, qqAuth, extraAuth);
+                if (cs != null && (minTier == null || meetsTier(cs.quality, minTier))) {
                     url = cs.url;
                     level = cs.quality;
                     borrowedBy = cs.scriptName;
+                    customSourcePlat = cs.sourcePlatform != null ? cs.sourcePlatform : "";
                     mime = cs.isFlac ? MimeTypes.AUDIO_FLAC : null;
-                }
-            }
-            if (url == null && mode.allowsAccounts()) {
-                String artist=PlaybackSources.artist(track);
-                // 只用「歌名 + 首位歌手」检索：把整串歌手拼进去会让各平台搜索退化成 0 结果。
-                java.util.List<String> artistList=PlaybackSources.artistNames(track);
-                String query=track.optString("name")+(artistList.isEmpty()?"":" "+artistList.get(0));
-                // 跨平台取音源时跟随用户当前所选档位（各平台自行换算成对应档位：
-                // 网易云 极高 ↔ QQ HQ(M800) ↔ 酷狗 320；无损 ↔ QQ SQ(F000) ↔ 酷狗 flac…）
-                String wanted=getSharedPreferences("player",MODE_PRIVATE).getString("quality","exhigh");
-                if (wanted==null||wanted.isBlank()||"higher".equals(wanted)) wanted="exhigh";
-                // 账号级去重只在本轮内有效：tried 里放的是「已尝试过的直链」，若拿它当账号去重，
-                // 上一轮失败过的账号会被永久跳过，重试时报「暂无可用音源」却一次搜索都不发。
-                java.util.Set<String> triedAccounts=new java.util.HashSet<>();
-                for (PlaybackSources.Account account:prioritizedAccounts(mode, original, active)) {
-                    if (submittedSession!=api.sessionEpoch()||sources.mode()!=mode) return false;
-                    if (!triedAccounts.add(account.key()) || artist.isBlank()) continue;
-                    try {
-                        JSONObject response=switch(account.platform()) {
-                            case "netease" -> api.savedPlaybackRequest(account,"/cloudsearch/pc",new JSONObject().put("s",query)
-                                    .put("type",1).put("limit",10).put("offset",0).put("total",true)).optJSONObject("result");
-                            case "qq" -> qqAuth.search(query,1,10,account).optJSONObject("result");
-                            default -> extraAuth.search(query,1,10,account);
-                        };
-                        JSONArray songs=response==null?null:response.optJSONArray("songs");
-                        if (BuildConfig.DEBUG) android.util.Log.d("AntunesMatch","search "+account.platform()+" q="+query+" n="+(songs==null?0:songs.length()));
-                        for (int i=0;songs!=null&&i<songs.length();i++) {
-                            JSONObject candidate=songs.optJSONObject(i);
-                            if (candidate==null) continue;
-                            boolean ok=PlaybackSources.matches(track,candidate);
-                            if (BuildConfig.DEBUG) android.util.Log.d("AntunesMatch","cand "+account.platform()
-                                +" name="+candidate.optString("name")
-                                +" artists="+candidate.optString("artists",candidate.optString("artist"))
-                                +" dur="+candidate.optLong("duration")+" ok="+ok);
-                            if(!ok) continue;
-                            if (account.platform().equals("netease")) {
-                                JSONArray results=api.savedPlaybackRequest(account,"/song/enhance/player/url/v1",
-                                    new JSONObject().put("ids","["+candidate.getLong("id")+"]")
-                                        .put("level",wanted).put("encodeType","flac")).optJSONArray("data");
-                                JSONObject audio=results==null?null:results.optJSONObject(0);
-                                if (BuildConfig.DEBUG) android.util.Log.d("AntunesMatch","netease audio code="+(audio==null?"null":audio.optInt("code"))
-                                    +" trial="+(audio==null?"-":String.valueOf(audio.opt("freeTrialInfo")))+" url="+(audio!=null&&!audio.optString("url").isEmpty()));
-                                if (audio!=null&&audio.optInt("code")==200&&audio.isNull("freeTrialInfo")) {
-                                    url=PlaybackSources.mediaURL(audio.optString("url"));
-                                    level=MusicApi.servedLevel(audio.optInt("br",0), audio.optString("type",""),
-                                            audio.optString("level",""), wanted);
-                                    mime="flac".equalsIgnoreCase(audio.optString("type"))?MimeTypes.AUDIO_FLAC:null;
-                                }
-                            } else if(account.platform().equals("qq")) {
-                                if (BuildConfig.DEBUG) android.util.Log.d("AntunesMatch","qq cand mid="+candidate.optString("mid")
-                                    +" mediaMid="+candidate.optString("mediaMid")+" songmid="+candidate.optString("songmid")
-                                    +" id="+candidate.optString("id"));
-                                QQMusicAuth.ResolvedAudio audio=qqAuth.resolveAudio(candidate.optString("mid"),
-                                    candidate.optString("mediaMid"),wanted,account);
-                                if (BuildConfig.DEBUG) android.util.Log.d("AntunesMatch","qq resolved url="+(audio.url==null?"null":audio.url.substring(0,Math.min(40,audio.url.length()))));
-                                url=PlaybackSources.mediaURL(audio.url);level=audio.level;referer="https://y.qq.com/";
-                                cookie=QQMusicAuth.cookieHeaderFor(account);
-                            } else {
-                                ExtraPlatformAuth.ResolvedAudio audio;
-                                try {
-                                    audio=extraAuth.resolveAudio(candidate,wanted,account);
-                                } catch (java.io.IOException first) {
-                                    // 非会员账号请求高档位会被判「未授权完整播放」，退回标准档再试一次。
-                                    audio=extraAuth.resolveAudio(candidate,"standard",account);
-                                }
-                                url=PlaybackSources.mediaURL(audio.url);level=audio.quality;referer=null;
-                                mime="flac".equalsIgnoreCase(audio.format)?MimeTypes.AUDIO_FLAC:null;
-                            }
-                            break;
-                        }
-                    } catch (Exception resolveError) {
-                        // 单个平台解析失败（例如无播放授权）只跳过它，继续试下一个账号。
-                        if (BuildConfig.DEBUG) android.util.Log.d("AntunesMatch","skip "+account.platform()+": "+resolveError);
-                    }
-                    // 账号来自 rankedAccounts()，本身就是「已登录且不是原平台」的账号，无需再回查
-                    // savedAccounts(original) —— 那个列表只含原平台的账号，跨平台校验必然不命中，
-                    // 会把刚解析出的直链又丢弃（这是「明明能解析却总报暂无音源」的最后一环）。
-                    if(url!=null) { borrowedBy=account.platform(); break; }
-                    url=null;referer=null;cookie=null;level="";mime=null;
                 }
             }
             if (url==null||submittedSession!=api.sessionEpoch()||sources.mode()!=mode) return false;
             final String selected=url, selectedReferer=referer, selectedCookie=cookie, selectedLevel=level, selectedMime=mime;
             final String borrowedPlatformName=borrowedBy;
+            final String selectedCustomSourcePlat=customSourcePlat;
             handler.post(()->{
-                if(token!=generation||submittedSession!=api.sessionEpoch())return;
-                if(sources.mode()!=mode){ loading=false;releaseTransitionWakeLock();changed();return; }
+                if(token!=generation||submittedSession!=api.sessionEpoch()
+                        || new PlaybackSources(this).mode()!=mode||selectedLevel.isEmpty()) return;
+                JSONObject expect=queue.optJSONObject(index);
+                if(expect==null||expect.optLong("id")!=track.optLong("id")) return;
                 servedQuality=selectedLevel;
-                playedLocal=false;
-                borrowedPlatform=borrowedPlatformName!=null;
-                servedPlatform=borrowedPlatform?borrowedPlatformName:"";
+                servedPlatform=borrowedPlatformName;
+                servedSourcePlatform=selectedCustomSourcePlat;
+                borrowedPlatform=true; playedLocal=false;
                 changed();
-                // 与 iOS 对齐：借源解析出直链就直接播，不再用「接口时长 vs 文件时长」做校验
-                // （校验会在时长不一致时无限重载，表现为一直停在 0:00）。
-                startExoPlayer(token,selected,false,selectedMime,selectedReferer,selectedCookie,null,seek,true);
+                startExoPlayer(token, selected, false, selectedMime, selectedReferer, selectedCookie, null, seek, true);
             });
             return true;
-        } catch(Exception ignored) {return false;}
+        } catch(Exception ignored) { return false; }
     }
 
     private void startExoPlayer(long token, String url, boolean isLocal, String mimeType, String referer, String cookie, String cacheKey,
                                 long initialSeekMs, boolean alternate) {
         try {
+            // 记住这次真正播出去的地址：冷启动时网络差、解析不出来，可以直接用它先出声。
+            lastPlayedUrl = url;
+            lastPlayedMime = mimeType;
+            lastPlayedQuality = servedQuality;
+            lastPlayedCacheKey = cacheKey;
+            JSONObject playingTrack = queue.optJSONObject(index);
+            lastPlayedTrackId = playingTrack == null ? 0 : playingTrack.optLong("id");
             releasePlayer();
             DataSource.Factory dsFactory;
             if (isLocal) {
@@ -604,8 +716,12 @@ public class PlaybackService extends Service {
                 @Override public void onPlayerError(PlaybackException err) {
                     if (exo != player || token != generation) return;
                     PlaybackSources sources = new PlaybackSources(PlaybackService.this);
-                    if (alternate || sources.mode()==PlaybackSources.Mode.AUTOMATIC) {
-                        load(Math.max(initialSeekMs,currentPositionMs()),true,true);
+                    if (playedLocal) {
+                        load(Math.max(initialSeekMs,currentPositionMs()),true,false,null);
+                        return;
+                    }
+                    if (customPlaybackFile == null && (alternate || sources.mode().isAuto())) {
+                        load(Math.max(initialSeekMs,currentPositionMs()),true,true,null);
                         return;
                     }
                     prepared = false;
@@ -685,6 +801,7 @@ public class PlaybackService extends Service {
         error = "";
         servedQuality = "";
         servedPlatform = "";
+        servedSourcePlatform = "";
         borrowedPlatform = false;
         playedLocal = false;
         persist();
@@ -696,6 +813,9 @@ public class PlaybackService extends Service {
     void pause() {
         if (player != null) player.setPlayWhenReady(false);
         updateSnapshot();
+        // 用户主动暂停要立刻落盘：定时落盘只在播放中跑，否则强停后读到的还是「正在播」，
+        // 冷启动就会误续播。这里一并把暂停时刻的进度写进去。
+        persist();
         showNotification();
         changed();
     }
@@ -764,32 +884,28 @@ public class PlaybackService extends Service {
     volatile String servedQuality = "";
     /** 实际提供音源的平台；borrowed=true 表示这一路是「借」了别的平台或跨平台搜索源。 */
     volatile String servedPlatform = "";
+    /** 自定义音源命中的底层平台代号（wy / tx / kg / kw）。 */
+    volatile String servedSourcePlatform = "";
     volatile boolean borrowedPlatform = false;
     /** 当前是否正在播放本地离线下载文件。 */
     volatile boolean playedLocal = false;
     private String lastMetadataKey = "";
 
-    private String readLocalDownloadQuality(String localName, boolean isFlac) {
-        File meta = new File(getFilesDir(), "audio/" + localName + ".json");
-        if (meta.exists()) {
-            try (InputStream in = new FileInputStream(meta)) {
-                JSONObject obj = new JSONObject(new String(in.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8));
-                String q = obj.optString("quality", "").trim();
-                if (!q.isEmpty() && !"local".equalsIgnoreCase(q)) return q;
-            } catch (Exception ignored) {}
-        }
-        return isFlac ? "lossless" : "exhigh";
-    }
-
     JSONObject state() {
         JSONObject s=new JSONObject();
-        try { s.put("queue",queue).put("index",index).put("playing",isPlaying()).put("loading",loading).put("error",error).put("mode",mode).put("sleepAt",sleepAt).put("position",currentPositionMs()).put("duration",currentDurationMs()).put("quality",servedQuality).put("platform",servedPlatform).put("borrowed",borrowedPlatform).put("local",playedLocal); } catch(Exception ignored){}
+        try { s.put("queue",queue).put("index",index).put("playing",isPlaying()).put("loading",loading).put("error",error).put("mode",mode).put("sleepAt",sleepAt).put("position",currentPositionMs()).put("duration",currentDurationMs()).put("quality",servedQuality).put("platform",servedPlatform).put("sourcePlatform",servedSourcePlatform).put("borrowed",borrowedPlatform).put("local",playedLocal); } catch(Exception ignored){}
         return s;
     }
 
     void persist() {
         int pos = (int) currentPositionMs();
-        getSharedPreferences("player",MODE_PRIVATE).edit().putString("queue",queue.toString()).putInt("index",index).putString("mode",mode).putInt("position",pos).apply();
+        // 「playing」是冷启动自动续播的唯一依据：暂停会立刻落盘一次（false），
+        // 被系统杀掉/强停则停在最后一次 3 秒定时落盘上（true）。
+        getSharedPreferences("player",MODE_PRIVATE).edit().putString("queue",queue.toString()).putInt("index",index).putString("mode",mode).putInt("position",pos).putBoolean("playing",isPlaying())
+            .putString("lastUrl",lastPlayedUrl == null ? "" : lastPlayedUrl).putString("lastUrlMime",lastPlayedMime == null ? "" : lastPlayedMime)
+            .putString("lastUrlCacheKey",lastPlayedCacheKey == null ? "" : lastPlayedCacheKey)
+            .putString("lastUrlQuality",lastPlayedQuality == null ? "" : lastPlayedQuality)
+            .putLong("lastUrlId",lastPlayedTrackId).apply();
     }
 
     void changed() { sendBroadcast(new Intent(EVENT).setPackage(getPackageName())); }
@@ -856,11 +972,13 @@ public class PlaybackService extends Service {
     void releasePlayer(){
         if(equalizer!=null){equalizer.release();equalizer=null;}
         if(player!=null){player.release();player=null;}
+        if(customPlaybackFile!=null){customPlaybackFile.close();customPlaybackFile=null;}
         prepared=false;
         lastPlaying=false;
     }
 
     @Override public void onDestroy(){
+        persist();
         generation++;
         handler.removeCallbacksAndMessages(null);
         releaseTransitionWakeLock();

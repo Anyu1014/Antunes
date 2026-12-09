@@ -42,7 +42,7 @@ final class HomeViewModel: ObservableObject {
     private var loadGeneration = 0
     private var didFinishLoad = false
 
-    func load(accountID: Int?, scope: String? = nil, force: Bool = false) async {
+    func load(accountID: Int?, scope: String? = nil, force: Bool = false, neteaseOnly: Bool = false) async {
         let scope = scope ?? AccountStore.shared.offlineScope
         guard !Task.isCancelled, accountID == AccountStore.shared.authenticatedAccountID,
               scope == AccountStore.shared.offlineScope else { return }
@@ -68,14 +68,22 @@ final class HomeViewModel: ObservableObject {
                 && scope == AccountStore.shared.offlineScope && !Task.isCancelled
         }
 
-        let extraPlatform = ExtraPlatformAuthStore.shared.activePlatform
+        // neteaseOnly：多平台推荐页里的网易云板块。那时激活的是别的平台，
+        // ExtraPlatformRouter 会把请求导到那边去，这一块必须强行按网易云取数。
+        let forcedPlatform: MusicPlatform? = neteaseOnly ? .netease : nil
+        let extraPlatform = forcedPlatform ?? ExtraPlatformAuthStore.shared.activePlatform
+        let provider = forcedPlatform
         if let extraPlatform {
-            async let playlistsTask = try? MusicAPI.personalizedPlaylists(limit: 20)
-            async let toplistsTask = try? MusicAPI.toplists()
-            async let songsTask: [Track]? = extraPlatform == .qishui ? nil : (try? await MusicAPI.hotChartSongs(limit: 12))
-            async let albumsTask: [AlbumSummary]? = extraPlatform == .kugou ? (try? await MusicAPI.newAlbums(limit: 20)) : nil
-            async let artistsTask: [ArtistSummary]? = extraPlatform == .kugou ? (try? await MusicAPI.topArtists()) : nil
-            async let dailyTask: String? = extraPlatform == .qishui ? nil : (try? await MusicAPI.dailyRecommendSongs())?.first?.album.picUrl
+            let wantsCovers = extraPlatform == .kugou || provider == .netease
+            // 网易云板块：激活的是别的平台时网易云会话已被清空，不带 cookie 就拿不到个性化内容。
+            let neteaseClient = provider == .netease ? SavedNeteaseSession.shared.client() : nil
+            async let playlistsTask = try? MusicAPI.personalizedPlaylists(limit: 20, provider: provider,
+                                                                          using: neteaseClient)
+            async let toplistsTask = try? MusicAPI.toplists(provider: provider)
+            async let songsTask: [Track]? = extraPlatform == .qishui ? nil : (try? await MusicAPI.hotChartSongs(limit: 12, provider: provider))
+            async let albumsTask: [AlbumSummary]? = wantsCovers ? (try? MusicAPI.newAlbums(limit: 20, provider: provider)) : nil
+            async let artistsTask: [ArtistSummary]? = wantsCovers ? (try? MusicAPI.topArtists(provider: provider)) : nil
+            async let dailyTask: String? = extraPlatform == .qishui ? nil : (try? await MusicAPI.dailyRecommendSongs(provider: provider, using: neteaseClient))?.first?.album.picUrl
 
             let (playlistsOpt, listsOpt, songsOpt, albumsOpt, artistsOpt) =
                 await (playlistsTask, toplistsTask, songsTask, albumsTask, artistsTask)
@@ -251,11 +259,32 @@ struct HomeView: View {
     @EnvironmentObject private var player: PlayerService
     @ObservedObject private var qqAuth = QQMusicAuth.shared
     @ObservedObject private var extraAuth = ExtraPlatformAuthStore.shared
-    @ObservedObject private var model = HomeViewModel.shared
+    /// 网易云板块单独一份模型：多平台推荐页里它是「别的平台的首页」，
+    /// 与当前平台共用 `HomeViewModel.shared` 会互相清空对方的已加载状态。
+    @StateObject private var isolatedModel = HomeViewModel()
+    @ObservedObject private var sharedModel = HomeViewModel.shared
+    private var model: HomeViewModel { neteaseOnly ? isolatedModel : sharedModel }
     @AppStorage(HomeFeed.hiddenSectionsKey) private var hiddenHomeSections = ""
+    /// 当前平台（网易云）自己的推荐页也用同一个可折叠标题。
+    @AppStorage(HomeFeedBlock.blocksKey) private var homeFeedBlocks = ""
+    /// 内嵌形态：作为「多平台推荐」里的网易云板块出现时，不套 ScrollView、不显示导航标题。
+    private var embedded = false
+    /// 以「网易云」身份内嵌：即使当前激活的是别的平台，也按网易云取数。
+    private var neteaseOnly = false
+
+    init(embedded: Bool = false, neteaseOnly: Bool = false) {
+        self.embedded = embedded
+        self.neteaseOnly = neteaseOnly
+    }
 
     var body: some View {
-        if qqAuth.isLoggedIn && !account.hasAuthCookie {
+        if embedded {
+            embeddedBody
+        } else if showsMultiPlatformFeed {
+            // 多平台形态：推荐页就是按设置顺序排的块列表，当前平台也是其中一块。
+            ScrollView { HomeFeedBlocksShelf() }
+                .navigationTitle("推荐")
+        } else if qqAuth.isLoggedIn && !account.hasAuthCookie {
             QQHomeView()
         } else if extraAuth.activePlatform == .qishui && !account.hasAuthCookie {
             QishuiHomeView()
@@ -284,8 +313,19 @@ struct HomeView: View {
         }
         .navigationTitle("推荐")
         .task(id: "\(account.authenticatedAccountID ?? -1)|\(account.offlineScope ?? "")") {
-            await model.load(accountID: account.authenticatedAccountID, scope: account.offlineScope)
+            await model.load(accountID: account.authenticatedAccountID, scope: account.offlineScope, neteaseOnly: neteaseOnly)
         }
+        }
+    }
+
+    private var embeddedBody: some View {
+        let size = CGSize(width: 393, height: 852)
+        return VStack(alignment: .leading, spacing: 0) {
+            stateBody(size)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .task(id: "\(account.authenticatedAccountID ?? -1)|\(account.offlineScope ?? "")") {
+            await model.load(accountID: account.authenticatedAccountID, scope: account.offlineScope, neteaseOnly: neteaseOnly)
         }
     }
 
@@ -317,7 +357,12 @@ struct HomeView: View {
         #endif
     }
 
-    #if os(iOS)
+    /// 开着别的平台时，推荐页改为「按设置顺序的块列表」，当前平台也作为其中一块。
+    private var showsMultiPlatformFeed: Bool {
+        !embedded && account.isLoggedIn && HomeFeedBlock.enabled(homeFeedBlocks).count > 1
+    }
+
+#if os(iOS)
     /// 横屏单栏：自己的滚动视图 + 半宽布局。卡片宽度按半宽重算，字号保持设计值，
     /// 所以文字不会再跟着卡片一起缩到一半。
     private func landscapeColumn(side: HomeColumn, width: CGFloat) -> some View {
@@ -381,6 +426,9 @@ struct HomeView: View {
         #endif
         let visibleSections = model.sections.filter { showsHomeSection($0.slot.rawValue) }
         let activeShortcuts: [HomeSupplement] = {
+            // 网易云板块内嵌在别的平台下面时，只有「每日推荐」是按保存的网易云账号取数的；
+            // 私人漫游/心动模式会落到激活平台上，所以这里不显示它们。
+            if neteaseOnly { return [.daily] }
             switch account.activePlatform {
             case .qishui: return [.privateFM]
             case .kugou, .bodian: return [.daily, .privateFM]
@@ -393,10 +441,11 @@ struct HomeView: View {
         return LazyVStack(alignment: .leading, spacing: Theme.Layout.sectionSpacing) {
             // Anonymous users go straight to recommended playlists;
             // the login entry lives in the sidebar / 我的 tab only.
-            if account.isLoggedIn, columns != .right, showsFeatureCards {
+            if showsFeatureCards, columns != .right, account.isLoggedIn || ExtraPlatformAuthStore.shared.isLoggedIn {
                 featureCards(width: featureCardWidth, gap: featureGap)
                     .padding(.top, 8)
             }
+
 
             if !model.sections.isEmpty {
                 // 板块顺序、标题都以服务端下发的为准（参考实现的九个板块，
@@ -473,10 +522,12 @@ struct HomeView: View {
             }
 
             // 横屏分栏时只给右栏加底部让位，避免整块内容被悬浮播放条压住。
-            if columns != .left { PlayerClearanceSpacer() }
+            // 内嵌进「多平台推荐」的块不加：底部让位归外层滚动容器，
+            // 否则每块末尾多出一整条播放条高度，块与块之间出现大段空白。
+            if columns != .left, !embedded { PlayerClearanceSpacer() }
         }
         .padding(.top, Theme.Layout.pageTopPadding)
-        .padding(.bottom, Theme.Layout.contentInset - 8)
+        .padding(.bottom, embedded ? 0 : Theme.Layout.contentInset - 8)
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 

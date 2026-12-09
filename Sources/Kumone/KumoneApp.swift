@@ -14,7 +14,10 @@ public struct KumoneApp: App {
     @ObservedObject private var shortcuts = ShortcutManager.shared
     @Environment(\.openWindow) private var openWindow
 
-    public init() {}
+    public init() {
+        // 上次选过的歌词字体要在任何歌词视图出现前注册好。
+        LyricFont.registerSelection()
+    }
 
     public var body: some Scene {
         Window("Antunes", id: "main") {

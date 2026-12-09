@@ -138,11 +138,19 @@ enum SidebarItem: Hashable {
     case collections
     case cloud
     case playlist(Int)
+    #if os(iOS)
+    case createdPlaylist(Int)
+    #endif
 }
 
 enum Destination: Hashable {
     case downloaded, downloadTasks
     case playlist(Int)
+    #if os(iOS)
+    case createdPlaylist(Int)
+    case createdQQPlaylist(QQMusicAuth.PlaylistSummary)
+    case createdQQSavedPlaylist(OtherAccountPlaylistsModel.QqRow)
+    #endif
     case chartPlaylist(Int)
     case radarPlaylist(Int)
     case album(Int)
@@ -159,6 +167,16 @@ enum Destination: Hashable {
 }
 
 extension Array where Element == Destination {
+    #if os(iOS)
+    func prefersCurrentOfficial(onHome: Bool) -> Bool {
+        if onHome && !contains(where: { if case .search = $0 { true } else { false } }) { return true }
+        switch last {
+        case .createdPlaylist, .createdQQPlaylist, .createdQQSavedPlaylist: return true
+        default: return false
+        }
+    }
+    #endif
+
     mutating func appendIfNotCurrent(_ destination: Destination) {
         guard last != destination else { return }
         append(destination)
@@ -177,6 +195,17 @@ struct DestinationsModifier: ViewModifier {
                     DownloadTasksView()
                 case .playlist(let id):
                     PlaylistDetailView(playlistID: id)
+                #if os(iOS)
+                case .createdPlaylist(let id):
+                    PlaylistDetailView(playlistID: id)
+                case .createdQQPlaylist(let playlist):
+                    QQPlaylistDetailView(playlist: playlist)
+                case .createdQQSavedPlaylist(let row):
+                    QQSavedPlaylistView(dissid: row.playlist.id, title: row.playlist.name,
+                                        accountUin: row.accountID,
+                                        credentials: QQMusicAuth.shared.savedPlaybackAccounts().first { $0.id == row.accountID }?.credentials ?? [:],
+                                        coverURL: row.playlist.coverURL, accountName: row.accountName)
+                #endif
                 case .chartPlaylist(let id):
                     PlaylistDetailView(playlistID: id, openedFromChart: true)
                 case .radarPlaylist(let id):

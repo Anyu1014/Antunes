@@ -1,7 +1,7 @@
 import SwiftUI
 
 /// 音质档位。
-enum AudioQuality: String, CaseIterable, Identifiable {
+enum AudioQuality: String, CaseIterable, Identifiable, Codable {
     case standard
     /// 历史值：旧版本存下的「较高」，现在归到极高。
     case higher
@@ -21,8 +21,10 @@ enum AudioQuality: String, CaseIterable, Identifiable {
     /// - 酷狗音乐：4 档（标准 / 极高 / 无损 / Hi-Res）
     /// - 汽水音乐：4 档（标准 / 极高 / 无损 / Hi-Res）
     /// - 波点音乐：3 档（标准 128k / 极高 320k / 无损 FLAC）
-    static var selectable: [AudioQuality] {
-        switch Theme.activePlatform {
+    static var selectable: [AudioQuality] { choices(for: Theme.activePlatform) }
+
+    static func choices(for platform: MusicPlatform) -> [AudioQuality] {
+        switch platform {
         case .netease:
             return [.standard, .exhigh, .lossless, .hires, .jyeffect, .sky, .jymaster]
         case .qq:
@@ -32,6 +34,26 @@ enum AudioQuality: String, CaseIterable, Identifiable {
         case .bodian:
             return [.standard, .exhigh, .lossless]
         }
+    }
+
+    /// 等级身份：各平台对同一级的叫法不同（无损 = SQ，高解析 = Hi-Res），
+    /// 本地文件按等级匹配，不按平台名字匹配。`higher` 是旧版本存下的「较高」。
+    var matchingLevel: AudioQuality { self == .higher ? .exhigh : self }
+
+    var qualityRank: Int {
+        Self.allCases.firstIndex(of: self == .higher ? .exhigh : self) ?? 0
+    }
+
+    func atMost(in choices: [AudioQuality]) -> AudioQuality {
+        choices.last(where: { $0.qualityRank <= qualityRank }) ?? .standard
+    }
+
+    /// 音质优先模式的档位阶梯：用户所选 → 逐档降到标准（不含历史值 `higher`）。
+    static func descendingTiers(from quality: AudioQuality) -> [AudioQuality] {
+        let chain: [AudioQuality] = [.standard, .exhigh, .lossless, .hires, .jyeffect, .sky, .jymaster]
+        let wanted = quality.matchingLevel
+        let index = chain.firstIndex(of: wanted) ?? 0
+        return Array(chain[...index].reversed())
     }
 
     /// 旧值与跨平台档位收敛到当前平台实际支持的档位。
@@ -55,6 +77,18 @@ enum AudioQuality: String, CaseIterable, Identifiable {
     /// 只有沉浸环绕声需要额外的 `immerseType`。
     var requiresImmersiveType: Bool { normalized == .sky }
 
+    /// 标签档位：实测只能分辨到 Hi-Res。
+    /// 臻品母带 / 全景声 / 臻品音质的物理文件本来就是 24bit/96kHz 的 FLAC，
+    /// 和 Hi-Res 同分辨率，实测永远判不出「母带」；这时标签沿用声明档位，
+    /// 否则下载列表和播放标签会把臻品母带 2.0 写成 Hi-Res。
+    static func confirmedTier(measured: String?, declared: String) -> String {
+        guard let declaredTier = AudioQuality(rawValue: declared) else { return measured ?? declared }
+        guard let measured, let measuredTier = AudioQuality(rawValue: measured) else { return declared }
+        if declaredTier.qualityRank > AudioQuality.hires.qualityRank,
+           measuredTier.qualityRank >= AudioQuality.hires.qualityRank { return declared }
+        return measured
+    }
+
     /// 音质高低序（用于判断实际返回档位是否发生降档，以及收敛服务端码率推断上限）。
     var tierRank: Int {
         switch normalized {
@@ -63,32 +97,77 @@ enum AudioQuality: String, CaseIterable, Identifiable {
         case .exhigh: return 2
         case .lossless: return 3
         case .hires: return 4
-        case .jyeffect, .sky: return 5
-        case .jymaster: return 6
+        case .jyeffect: return 5
+        case .sky: return 6
+        case .jymaster: return 7
         }
     }
 
-    var displayName: String {
-        if Theme.isQQActive {
+    /// 各平台官方对同一档位的叫法。`nil` = 通用叫法（自定义音源没暴露平台时）。
+    func title(for platform: MusicPlatform?) -> String {
+        switch platform {
+        case .qq:
             switch self {
-            case .standard: return String(localized: "标准")
-            case .higher, .exhigh: return String(localized: "HQ 高品质")
-            case .lossless: return String(localized: "SQ 无损")
+            case .standard: return "标准"
+            case .higher, .exhigh: return "HQ 高品质"
+            case .lossless: return "SQ 无损"
             case .hires: return "Hi-Res"
-            case .jyeffect, .sky: return String(localized: "臻品全景声")
-            case .jymaster: return String(localized: "臻品母带 2.0")
+            case .jyeffect: return "臻品音质"
+            case .sky: return "臻品全景声"
+            case .jymaster: return "臻品母带 2.0"
+            }
+        case .kugou:
+            switch self {
+            case .standard: return "标准"
+            case .higher, .exhigh: return "高品"
+            case .lossless: return "无损"
+            case .hires: return "Hi-Res"
+            case .jyeffect: return "蝰蛇超清"
+            case .sky: return "蝰蛇全景声"
+            case .jymaster: return "蝰蛇母带"
+            }
+        case .qishui, .bodian:
+            switch self {
+            case .standard: return "标准"
+            case .higher, .exhigh: return "极高"
+            case .lossless, .jyeffect, .sky, .jymaster: return "无损"
+            case .hires: return "Hi-Res"
+            }
+        case .netease, nil:
+            switch self {
+            case .standard: return "标准"
+            case .higher, .exhigh: return "极高"
+            case .lossless: return "无损"
+            case .hires: return "Hi-Res"
+            case .jyeffect: return "高清环绕声"
+            case .sky: return "沉浸环绕声"
+            case .jymaster: return "超清母带"
             }
         }
-        switch self {
-        case .standard: return String(localized: "标准")
-        case .higher, .exhigh: return String(localized: "极高")
-        case .lossless: return String(localized: "无损")
-        case .hires: return "Hi-Res"
-        case .jyeffect: return String(localized: "高清环绕声")
-        case .sky: return String(localized: "沉浸环绕声")
-        case .jymaster: return String(localized: "超清母带")
-        }
     }
+
+    /// 一个档位在多个候选平台下的叫法，去重后用「 / 」连起来：
+    /// 自动模式可能落网易云也可能落 QQ，列表里就写成「超清母带 / 臻品母带 2.0」。
+    static func label(for quality: AudioQuality, platforms: [MusicPlatform?]) -> String {
+        let list = platforms.isEmpty ? [MusicPlatform?.none] : platforms
+        var names: [String] = []
+        for platform in list {
+            let name = quality.title(for: platform)
+            if !name.isEmpty, !names.contains(name) { names.append(name) }
+        }
+        return names.joined(separator: " / ")
+    }
+
+    /// 多个候选平台的档位并集，按标准 → 母带的固定顺序排列。
+    static func choices(for platforms: [MusicPlatform?]) -> [AudioQuality] {
+        var tiers = Set<AudioQuality>()
+        for platform in platforms {
+            if let platform { tiers.formUnion(choices(for: platform)) } else { tiers.formUnion(allCases) }
+        }
+        return allCases.filter { tiers.contains($0) && $0 != .higher }
+    }
+
+    var displayName: String { title(for: Theme.activePlatform) }
 
     var badge: String {
         if Theme.isQQActive {
@@ -226,12 +305,21 @@ final class SettingsManager: ObservableObject {
         static let showRomaji = "settings.showLyricsRomaji"  // migrated to `annotation`
         static let annotation = "settings.lyricsAnnotation"
         static let verbatimLyrics = "settings.verbatimLyrics"
+        static let lyricsScale = "settings.lyricsScale"
+        static let lyricsFontName = "settings.lyricsFontName"
+        static let lyricsFontDisplayName = "settings.lyricsFontDisplayName"
+        static let lyricsColor = "settings.lyricsColor"
+        static let lyricsFlow = "settings.lyricsFlow"
+        static let lyricsFlowFrom = "settings.lyricsFlowFrom"
+        static let lyricsFlowTo = "settings.lyricsFlowTo"
+        // 旧版本按外观存了两个颜色，读的时候还要认，避免升级后丢设置。
+        static let lyricsColorLight = "settings.lyricsColorLight"
+        static let lyricsColorDark = "settings.lyricsColorDark"
+        static let lyricsFontFile = "settings.lyricsFontFile"
         static let volume = "settings.volume"
         static let fmMode = "settings.fmMode"
         static let desktopLyrics = "settings.showDesktopLyrics"
         #if os(macOS)
-        static let unblock = "settings.enableUnblock"
-        static let unblockSources = "settings.enabledUnblockSources"
         static let menuBarPlayer = "settings.showMenuBarPlayer"
         static let automix = "settings.automixEnabled"
         static let automixTransitions = "settings.automixTransitions"
@@ -242,9 +330,15 @@ final class SettingsManager: ObservableObject {
         static let outputDevice = "settings.outputDeviceUID"
         #endif
         static let desktopLyricsCentered = "settings.desktopLyricsCentered"
+        static let autoResumeOnLaunch = "settings.autoResumeOnLaunch"
+        static let autoResumeSkipsUserPause = "settings.autoResumeSkipsUserPause"
+        /// 上一次退出时播放器是否正在播放：用来区分「用户主动暂停」与「被系统终止」。
+        /// 只由播放器在落盘时写，不出现在设置界面。
+        static let lastSessionWasPlaying = "player.lastSessionWasPlaying"
         static let mainWindowAmbientBackground = "settings.showMainWindowAmbientBackground"
         static let mainWindowAmbientBackgroundOffMigrated = "settings.mainWindowAmbientBackgroundOffMigrated"
         static let coverStyleGradientMigrated = "settings.coverStyleGradientMigrated"
+        static let coverStyleCoverFlowMigrated = "settings.coverStyleCoverFlowMigrated"
         static let mainWindowAmbientBackgroundIntensity = "settings.mainWindowAmbientBackgroundIntensity"
         static let enableAudioCache = "settings.enableAudioCache"
         static let audioCacheSizeMB = "settings.audioCacheSizeMB"
@@ -382,30 +476,88 @@ final class SettingsManager: ObservableObject {
         didSet { UserDefaults.standard.set(verbatimLyrics, forKey: Keys.verbatimLyrics) }
     }
 
-    #if os(macOS)
-    /// Resolve gray tracks from third-party sources (unblock-style).
-    @Published var enableUnblock: Bool {
-        didSet { UserDefaults.standard.set(enableUnblock, forKey: Keys.unblock) }
-    }
-
-    /// Built-in third-party sources eligible for gray-track resolution.
-    @Published var enabledAudioSourceIDs: Set<AudioSourceID> {
+    /// 歌词字体：用户导入的 PostScript 名，空串表示系统字体。
+    /// 真正的注册与取字体在 `LyricFont`，这里只存选择。
+    @Published var lyricsFontName: String {
         didSet {
-            UserDefaults.standard.set(
-                enabledAudioSourceIDs.map(\.rawValue).sorted(),
-                forKey: Keys.unblockSources
-            )
+            UserDefaults.standard.set(lyricsFontName, forKey: Keys.lyricsFontName)
         }
     }
 
-    var canResolveUnblockedTracks: Bool { false }
-    #else
-    var canResolveUnblockedTracks: Bool { false }
-    #endif
+    /// 自定义歌词颜色：十六进制 `#RRGGBB` 或 `#RRGGBBAA`，空串表示跟随系统（主色）。
+    /// 只有一套色，亮色/深色不再分开——同一句歌词在两套外观下用同一个颜色。
+    @Published var lyricsColor: String {
+        didSet { UserDefaults.standard.set(lyricsColor, forKey: Keys.lyricsColor) }
+    }
+
+    /// 生效的歌词颜色；没自定义过就是 nil，交给调用方用自己的默认色。
+    /// 旧版本按外观分别存过，这里把两份里任意一份迁过来，升级不丢设置。
+    var lyricInk: Color? { LyricColor.color(hex: lyricsColor) }
+
+    /// 流光字体：按「播放器上看得见的第一句 → 最后一句」把起始色渐变到末尾色。
+    /// 开启后优先级高于上面的单色歌词。
+    @Published var lyricsFlowEnabled: Bool {
+        didSet { UserDefaults.standard.set(lyricsFlowEnabled, forKey: Keys.lyricsFlow) }
+    }
+    @Published var lyricsFlowFrom: String {
+        didSet { UserDefaults.standard.set(lyricsFlowFrom, forKey: Keys.lyricsFlowFrom) }
+    }
+    @Published var lyricsFlowTo: String {
+        didSet { UserDefaults.standard.set(lyricsFlowTo, forKey: Keys.lyricsFlowTo) }
+    }
+
+    static let defaultFlowFrom = "#FF8A5B"
+    static let defaultFlowTo = "#7B61FF"
+
+    var flowFromColor: Color {
+        LyricColor.color(hex: lyricsFlowFrom) ?? LyricColor.color(hex: Self.defaultFlowFrom) ?? .orange
+    }
+    var flowToColor: Color {
+        LyricColor.color(hex: lyricsFlowTo) ?? LyricColor.color(hex: Self.defaultFlowTo) ?? .purple
+    }
+    /// 起止色按 e（0…1）插值的 RGB；透明通道跟着端点走。
+    func flowColor(at t: Double) -> Color {
+        let a = LyricColor.rgba(hex: lyricsFlowFrom) ?? LyricColor.rgba(hex: Self.defaultFlowFrom) ?? (1, 0.54, 0.36, 1)
+        let b = LyricColor.rgba(hex: lyricsFlowTo) ?? LyricColor.rgba(hex: Self.defaultFlowTo) ?? (0.48, 0.38, 1, 1)
+        // smoothstep：两端更“停”在起止色上，中段才真正混在一起。
+        let raw = min(1, max(0, t))
+        let e = raw * raw * (3 - 2 * raw)
+        return Color(.sRGB,
+                     red: a.0 + (b.0 - a.0) * e,
+                     green: a.1 + (b.1 - a.1) * e,
+                     blue: a.2 + (b.2 - a.2) * e,
+                     opacity: a.3 + (b.3 - a.3) * e)
+    }
+
+    /// 歌词字号倍率。1 是设计基准，拖动条在 `lyricsScaleRange` 内无级调整。
+    static let lyricsScaleRange: ClosedRange<Double> = 0.7...1.6
+    @Published var lyricsScale: Double {
+        didSet {
+            let clamped = min(max(lyricsScale, Self.lyricsScaleRange.lowerBound), Self.lyricsScaleRange.upperBound)
+            if clamped != lyricsScale { lyricsScale = clamped; return }
+            UserDefaults.standard.set(lyricsScale, forKey: Keys.lyricsScale)
+        }
+    }
 
     /// Floating desktop lyrics window (LyricsX-style).
     @Published var showDesktopLyrics: Bool {
         didSet { UserDefaults.standard.set(showDesktopLyrics, forKey: Keys.desktopLyrics) }
+    }
+
+    /// 冷启动后自动接着播上一次被终止时的曲目与进度。默认关闭：
+    /// 一打开 App 就出声是会影响别人的行为，得用户自己在设置里打开。
+    @Published var autoResumeOnLaunch: Bool {
+        didSet { UserDefaults.standard.set(autoResumeOnLaunch, forKey: Keys.autoResumeOnLaunch) }
+    }
+
+    /// 上一次是用户自己按了暂停（而不是被系统/崩溃终止）时，冷启动不续播。
+    @Published var autoResumeSkipsUserPause: Bool {
+        didSet { UserDefaults.standard.set(autoResumeSkipsUserPause, forKey: Keys.autoResumeSkipsUserPause) }
+    }
+
+    /// 上一次落盘时播放器是否在放。仅播放器读写。
+    @Published var lastSessionWasPlaying: Bool {
+        didSet { UserDefaults.standard.set(lastSessionWasPlaying, forKey: Keys.lastSessionWasPlaying) }
     }
     #if os(macOS)
 
@@ -628,13 +780,23 @@ final class SettingsManager: ObservableObject {
         if let v = snap["showSearch"] as? Bool { showSearch = v }
         if let v = snap["showLibrary"] as? Bool { showLibrary = v }
         if let v = snap["showLikedInCreated"] as? Bool { showLikedInCreated = v }
-        if let raw = snap["audioQuality"] as? String, let v = AudioQuality(rawValue: raw) { audioQuality = v.normalized }
-        if let raw = snap["downloadQuality"] as? String, let v = AudioQuality(rawValue: raw) { downloadQuality = v.normalized }
+        if let raw = snap["audioQuality"] as? String, let v = AudioQuality(rawValue: raw) { audioQuality = v }
+        if let raw = snap["downloadQuality"] as? String, let v = AudioQuality(rawValue: raw) { downloadQuality = v }
         if let raw = snap["appearance"] as? String, let v = AppAppearance(rawValue: raw) { appearance = v }
+        #if os(iOS)
+        // 固定开启的三项不跟随快照（快照可能来自还带开关的旧版本）。
+        openAlbumOnArtworkClick = true
+        showLyricsTranslation = true
+        #else
         if let v = snap["openAlbumOnArtworkClick"] as? Bool { openAlbumOnArtworkClick = v }
         if let v = snap["showLyricsTranslation"] as? Bool { showLyricsTranslation = v }
+        #endif
         if let raw = snap["lyricsAnnotation"] as? String, let v = LyricsAnnotation(rawValue: raw) { lyricsAnnotation = v }
+        #if os(iOS)
+        verbatimLyrics = true
+        #else
         if let v = snap["verbatimLyrics"] as? Bool { verbatimLyrics = v }
+        #endif
         if let v = snap["showMainWindowAmbientBackground"] as? Bool { showMainWindowAmbientBackground = v }
         if let v = snap["mainWindowAmbientBackgroundIntensity"] as? Double { mainWindowAmbientBackgroundIntensity = v }
         if let raw = snap["soundEffectPreset"] as? String, let v = SoundEffectPreset(rawValue: raw) { soundEffectPreset = v }
@@ -768,8 +930,8 @@ final class SettingsManager: ObservableObject {
     private init() {
         let defaults = UserDefaults.standard
         // 音质可选（七档）；旧键里存的 higher 归到极高。
-        audioQuality = AudioQuality(rawValue: defaults.string(forKey: Keys.quality) ?? "")?.normalized ?? .exhigh
-        downloadQuality = AudioQuality(rawValue: defaults.string(forKey: Keys.downloadQuality) ?? "")?.normalized ?? .exhigh
+        audioQuality = AudioQuality(rawValue: defaults.string(forKey: Keys.quality) ?? "") ?? .exhigh
+        downloadQuality = AudioQuality(rawValue: defaults.string(forKey: Keys.downloadQuality) ?? "") ?? .exhigh
         enableAudioCache = defaults.object(forKey: Keys.enableAudioCache) as? Bool ?? true
         // A size somebody chose stays chosen; the untouched default becomes automatic.
         audioCacheAutomatic = defaults.object(forKey: Keys.audioCacheAutomatic) as? Bool
@@ -796,20 +958,20 @@ final class SettingsManager: ObservableObject {
         }
         let vSearch = defaults.object(forKey: Keys.showSearch) as? Bool ?? false
         showSearch = vSearch
-        // 新默认：竖屏「渐变封面柔和」、横屏「渐变封面流光」。
+        // 新默认：竖屏「渐变封面柔和」、横屏「Cover Flow」。
         // 老安装这两个键已有值（多为 classic），只改默认值不会生效，这里一次性摆正；
         // 各账号的板块快照里也存着这两项，一并改写，否则切账号会被旧快照覆盖回去。
         // 回滚：删掉 settings.coverStyleGradientMigrated 再在设置里手动选回经典封面。
         if defaults.object(forKey: Keys.coverStyleGradientMigrated) == nil {
             defaults.set("gradient", forKey: "collectionCoverStyle")
-            defaults.set("gradientFlow", forKey: "collectionCoverStyleLandscape")
+            defaults.set("coverFlow", forKey: "collectionCoverStyleLandscape")
             #if os(iOS)
             if var all = defaults.dictionary(forKey: Self.accountSectionsKey) as? [String: [String: Any]] {
                 var changed = false
                 for (key, var snap) in all {
                     if snap["collectionCoverStyle"] != nil || snap["collectionCoverStyleLandscape"] != nil {
                         snap["collectionCoverStyle"] = "gradient"
-                        snap["collectionCoverStyleLandscape"] = "gradientFlow"
+                        snap["collectionCoverStyleLandscape"] = "coverFlow"
                         all[key] = snap
                         changed = true
                     }
@@ -818,6 +980,28 @@ final class SettingsManager: ObservableObject {
             }
             #endif
             defaults.set(true, forKey: Keys.coverStyleGradientMigrated)
+        }
+        // 横屏默认改成 Cover Flow。只把仍是上一次强制的 "gradientFlow" 的安装搬过来，
+        // 手动选过流光的保持不动。回滚：删掉 settings.coverStyleCoverFlowMigrated，
+        // 再到设置里手动选回「渐变封面」。
+        if defaults.object(forKey: Keys.coverStyleCoverFlowMigrated) == nil {
+            if (defaults.string(forKey: "collectionCoverStyleLandscape") ?? "") == "gradientFlow" {
+                defaults.set("coverFlow", forKey: "collectionCoverStyleLandscape")
+            }
+            #if os(iOS)
+            if var all = defaults.dictionary(forKey: Self.accountSectionsKey) as? [String: [String: Any]] {
+                var changed = false
+                for (key, var snap) in all {
+                    if (snap["collectionCoverStyleLandscape"] as? String) == "gradientFlow" {
+                        snap["collectionCoverStyleLandscape"] = "coverFlow"
+                        all[key] = snap
+                        changed = true
+                    }
+                }
+                if changed { defaults.set(all, forKey: Self.accountSectionsKey) }
+            }
+            #endif
+            defaults.set(true, forKey: Keys.coverStyleCoverFlowMigrated)
         }
         // 新默认排布：推荐 · 精选 · 漫游 · 搜索 · 我的。老安装的键已经写过，
         // 只改默认值不会生效，所以这里一次性把顺序和「精选」摆正。
@@ -881,21 +1065,51 @@ final class SettingsManager: ObservableObject {
             defaults.removeObject(forKey: key)
         }
         #endif
+        #if os(iOS)
+        // iOS 端这三项已从设置里移除，行为固定开启；旧版本存过的 false 一并纠正成 true。
+        // 键名保留，旧快照/同步数据仍能读写，不影响回滚。
+        openAlbumOnArtworkClick = true
+        defaults.set(true, forKey: Keys.openAlbumOnArtworkClick)
+        showLyricsTranslation = true
+        defaults.set(true, forKey: Keys.showTranslation)
+        #else
         openAlbumOnArtworkClick = defaults.object(forKey: Keys.openAlbumOnArtworkClick) as? Bool ?? true
         showLyricsTranslation = defaults.object(forKey: Keys.showTranslation) as? Bool ?? true
+        #endif
         // Carry over the old on/off romaji toggle for anyone who had it on.
         lyricsAnnotation = defaults.string(forKey: Keys.annotation).flatMap(LyricsAnnotation.init)
             ?? (defaults.bool(forKey: Keys.showRomaji) ? .romaji : .off)
+        #if os(iOS)
+        verbatimLyrics = true
+        defaults.set(true, forKey: Keys.verbatimLyrics)
+        #else
         verbatimLyrics = defaults.object(forKey: Keys.verbatimLyrics) as? Bool ?? true
-        #if os(macOS)
-        enableUnblock = defaults.object(forKey: Keys.unblock) as? Bool ?? true
-        if let rawSourceIDs = defaults.stringArray(forKey: Keys.unblockSources) {
-            enabledAudioSourceIDs = Set(rawSourceIDs.compactMap(AudioSourceID.init))
-        } else {
-            enabledAudioSourceIDs = Set(AudioSourceID.allCases)
-        }
         #endif
+        lyricsScale = min(
+            max(defaults.object(forKey: Keys.lyricsScale) as? Double ?? 1, Self.lyricsScaleRange.lowerBound),
+            Self.lyricsScaleRange.upperBound
+        )
+        lyricsFontName = defaults.string(forKey: Keys.lyricsFontName) ?? ""
+        // 单一颜色；旧版本按外观存了两份，启动时把任意一份非空的迁过来。
+        var storedColor = defaults.string(forKey: Keys.lyricsColor) ?? ""
+        if storedColor.isEmpty {
+            let legacyLight = defaults.string(forKey: Keys.lyricsColorLight) ?? ""
+            let legacyDark = defaults.string(forKey: Keys.lyricsColorDark) ?? ""
+            storedColor = legacyLight.isEmpty ? legacyDark : legacyLight
+            if !storedColor.isEmpty { defaults.set(storedColor, forKey: Keys.lyricsColor) }
+        }
+        lyricsColor = storedColor
+        lyricsFlowEnabled = defaults.bool(forKey: Keys.lyricsFlow)
+        lyricsFlowFrom = defaults.string(forKey: Keys.lyricsFlowFrom) ?? Self.defaultFlowFrom
+        lyricsFlowTo = defaults.string(forKey: Keys.lyricsFlowTo) ?? Self.defaultFlowTo
         showDesktopLyrics = defaults.object(forKey: Keys.desktopLyrics) as? Bool ?? false
+        // 自动续播默认关；「主动暂停就不续」默认开——这条是新功能的默认语义，
+        // 用户打开自动续播时不必再想一遍「我上次是暂停还是被杀掉」。
+        autoResumeOnLaunch = defaults.object(forKey: Keys.autoResumeOnLaunch) as? Bool ?? false
+        autoResumeSkipsUserPause =
+            defaults.object(forKey: Keys.autoResumeSkipsUserPause) as? Bool ?? true
+        lastSessionWasPlaying =
+            defaults.object(forKey: Keys.lastSessionWasPlaying) as? Bool ?? false
         #if os(macOS)
         automixEnabled = defaults.object(forKey: Keys.automix) as? Bool ?? false
         automixTransitionsEnabled =
@@ -953,19 +1167,36 @@ struct SavedPlaybackAccount {
 @MainActor
 final class PlaybackSources: ObservableObject {
     enum Mode: String, CaseIterable {
-        case automatic, official, accounts, custom
+        /// 路径优先：官方（含跨官方匹配）→ 其他已登录平台 → 自定义音源，每层各自从高到低取档。
+        case pathPriority = "path"
+        /// 音质优先：外层按档位从高到低，每档依次 官方 → 其他已登录平台 → 自定义音源。
+        case qualityPriority = "quality"
+        case official, accounts, custom
+
+        /// 旧版本存的是 "automatic"/"auto"/空串：统一迁移到路径优先。
+        init(stored value: String?) {
+            let raw = (value ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            switch raw {
+            case "", "automatic", "auto": self = .pathPriority
+            default: self = Mode(rawValue: raw) ?? .pathPriority
+            }
+        }
 
         var title: String {
             switch self {
-            case .automatic: "自动"
+            case .pathPriority: "自动（路径优先）"
+            case .qualityPriority: "自动（音质优先）"
             case .official: "官方"
             case .accounts: "其他已登录平台"
             case .custom: "自定义音源"
             }
         }
-        var allowsOfficial: Bool { self == .automatic || self == .official }
-        var allowsAccounts: Bool { self == .automatic || self == .accounts }
-        var allowsCustom: Bool { self == .automatic || self == .custom }
+
+        /// 两个自动模式都是三层全试。
+        var isAutomatic: Bool { self == .pathPriority || self == .qualityPriority }
+        var allowsOfficial: Bool { isAutomatic || self == .official }
+        var allowsAccounts: Bool { isAutomatic || self == .accounts }
+        var allowsCustom: Bool { isAutomatic || self == .custom }
     }
     static let shared = PlaybackSources()
     static let modeKey = "playbackSourceSelection.v3"
@@ -983,7 +1214,7 @@ final class PlaybackSources: ObservableObject {
     }
 
     var mode: Mode {
-        Mode(rawValue: selection[scopeKey] ?? "") ?? .automatic
+        Mode(stored: selection[scopeKey])
     }
 
     func setMode(_ value: Mode) {
@@ -993,10 +1224,14 @@ final class PlaybackSources: ObservableObject {
         UserDefaults.standard.set(map, forKey: Self.modeKey)
     }
 
+    /// 全部已保存账号（不按平台过滤，调用方自己按账号排除）。
+    func savedAccounts() -> [SavedPlaybackAccount] {
+        AccountStore.shared.savedPlaybackAccounts() + QQMusicAuth.shared.savedPlaybackAccounts() +
+            ExtraPlatformAuthStore.shared.savedPlaybackAccounts()
+    }
+
     func savedAccounts(excluding platform: ProviderSongSource) -> [SavedPlaybackAccount] {
-        (AccountStore.shared.savedPlaybackAccounts() + QQMusicAuth.shared.savedPlaybackAccounts() +
-            ExtraPlatformAuthStore.shared.savedPlaybackAccounts())
-            .filter { $0.platform != platform }
+        savedAccounts().filter { $0.platform != platform }
     }
 
     func rankedAccounts(excluding platform: ProviderSongSource) async -> [SavedPlaybackAccount] {

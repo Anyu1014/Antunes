@@ -49,6 +49,42 @@ enum MusicPlatform: String, Codable, CaseIterable, Identifiable, Sendable {
         }
     }
 
+    /// LX 自定义音源用的平台代号（wy/tx/kg/kw/mg）。kw、mg 没有对应的官方账号，
+    /// 因此返回 nil，音质名退回通用叫法。
+    init?(lxKey: String) {
+        switch lxKey.lowercased() {
+        case "wy": self = .netease
+        case "tx": self = .qq
+        case "kg": self = .kugou
+        default: return nil
+        }
+    }
+
+    /// 账号 scope 前缀（`ne:` / `qq:` / `kg:` / `qs:` / `bd:`）。
+    init?(scope: String) {
+        let prefix = scope.split(separator: ":", maxSplits: 1).first.map(String.init) ?? scope
+        switch prefix {
+        case "ne": self = .netease
+        case "qq": self = .qq
+        case "kg": self = .kugou
+        case "qs": self = .qishui
+        case "bd": self = .bodian
+        default: return nil
+        }
+    }
+
+    /// 借源播放时 native 给的短名（「网易云」「QQ音乐」…）反查平台。
+    init?(displayTag: String) {
+        switch displayTag {
+        case "网易云", "网易云音乐": self = .netease
+        case "QQ音乐", "QQ 音乐": self = .qq
+        case "酷狗", "酷狗音乐": self = .kugou
+        case "汽水", "汽水音乐": self = .qishui
+        case "波点", "波点音乐": self = .bodian
+        default: return nil
+        }
+    }
+
     /// 与 `ProviderSongSource` 互转：两套枚举取值一致，用来兼容旧的 provider 接口。
     var source: ProviderSongSource { ProviderSongSource(rawValue: rawValue) ?? .netease }
 }

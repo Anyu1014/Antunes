@@ -64,9 +64,14 @@ final class QishuiPassportWeb {
     private final String deviceId;
     private final String installId;
     private final String portraitId;
-    private volatile long nextPollAtMs = 0L;
-    private volatile int transientFailures = 0;
-    private volatile boolean observedScan = false;
+    /** 每个 token 一份轮询状态，对应 iOS QishuiMusicAPI.QRFlow。 */
+    private static final class QrFlow {
+        long expiresAtMs;
+        boolean scanned;
+        int transientFailures;
+        long nextPollAtMs;
+    }
+    private final Map<String, QrFlow> flows = new ConcurrentHashMap<>();
 
     QishuiPassportWeb(Activity activity, ViewGroup container) {
         this.activity = activity;
@@ -109,9 +114,7 @@ final class QishuiPassportWeb {
         cancelPending();
         synchronized (flowLock) {
             if (gen != flowGen) throw new IOException("汽水二维码请求已取消");
-            nextPollAtMs = 0L;
-            transientFailures = 0;
-            observedScan = false;
+            flows.clear();
             closeSync();
             clearQishuiPassportCookies();
             ensureReady();
@@ -128,6 +131,9 @@ final class QishuiPassportWeb {
                 throw new IOException("汽水二维码获取失败，请稍后重试");
             }
             String scanUrl = rewriteScanLoginUrl(indexUrl);
+            QrFlow flow = new QrFlow();
+            flow.expiresAtMs = qrExpiration(data.opt("expire_time"));
+            flows.put(token, flow);
             JSONObject out = new JSONObject();
             out.put("key", token);
             out.put("url", scanUrl);
@@ -178,13 +184,16 @@ final class QishuiPassportWeb {
     JSONObject pollQR(String token, ExtraPlatformAuth extraAuth, int otherPlatformCount) throws Exception {
         synchronized (flowLock) {
             long gen = flowGen;
-            ensureReady();
+            QrFlow flow = flows.get(token);
+            if (flow == null) return state("expired");
             long nowMs = System.currentTimeMillis();
-            if (nowMs < nextPollAtMs) {
-                JSONObject out = new JSONObject();
-                out.put("state", observedScan ? "processing" : "waiting");
-                return out;
+            if (nowMs >= flow.expiresAtMs) {
+                flows.remove(token);
+                return state("expired");
             }
+            // iOS 在退避窗口内统一返回 processing，由页面继续轮询同一 token。
+            if (nowMs < flow.nextPollAtMs) return state("processing");
+            ensureReady();
             String baseUrl = "https://api.qishui.com/passport/web/check_qrconnect/"
                 + "?aid=386088&passport_jssdk_version=2.4.13&passport_jssdk_type=normal"
                 + "&is_from_ttaccountsdk=1";
@@ -200,6 +209,7 @@ final class QishuiPassportWeb {
             android.util.Log.i("QishuiQR", "poll err=" + err + " status=" + data.optString("status", resp.optString("status", ""))
                 + " desc=" + data.optString("description", resp.optString("description", "")));
             if (err == 2046) {
+                flow.expiresAtMs = System.currentTimeMillis() + 600_000L;
                 JSONObject decision = new JSONObject();
                 copyAll(resp, decision);
                 copyAll(data, decision);
@@ -233,6 +243,7 @@ final class QishuiPassportWeb {
                 Map<String, String> bizParams = parseBizParams(decision.opt("biz_params"));
                 boolean verified = runInteractiveVerification(decision, general);
                 if (!verified) {
+                    flows.remove(token);
                     JSONObject out = new JSONObject();
                     out.put("state", "expired");
                     out.put("message", "安全验证未完成，请刷新二维码后重试");
@@ -253,22 +264,34 @@ final class QishuiPassportWeb {
             }
 
             String status = data.optString("status", data.optString("qr_status", resp.optString("status", ""))).toLowerCase(Locale.ROOT);
-            JSONObject out = new JSONObject();
-            if ("expired".equals(status) || "cancelled".equals(status) || "canceled".equals(status) || "timeout".equals(status) || "-1".equals(status) || err == 2 || err == 10001) {
-                out.put("state", "expired");
+            if ("expired".equals(status) || "cancelled".equals(status) || "canceled".equals(status) || "timeout".equals(status)
+                || "-1".equals(status) || err == 2 || err == 10001) {
+                flows.remove(token);
+                return state("expired");
+            }
+            // 已扫码/已确认都算「扫码已发生」，1049 的可重试窗口只对这条流程开放。
+            boolean observedScan = "1".equals(status) || "scanned".equals(status) || "scaned".equals(status)
+                || "confirmed".equals(status) || "3".equals(status) || "success".equals(status) || "confirm".equals(status);
+            flow.scanned = flow.scanned || observedScan;
+            if (err != 0) {
+                if (err == 7 || (err == 1049 && flow.scanned)) {
+                    flow.transientFailures++;
+                    if (flow.transientFailures <= 3) {
+                        flow.nextPollAtMs = System.currentTimeMillis() + 5000L;
+                        return state("processing");
+                    }
+                }
+                flows.remove(token);
+                String desc = data.optString("description", resp.optString("description", ""));
+                JSONObject out = state("error");
+                out.put("message", desc.isEmpty() ? ("汽水登录异常 (" + err + ")") : desc);
                 return out;
             }
-            if ("1".equals(status) || "scanned".equals(status) || "scaned".equals(status)) {
-                observedScan = true;
-                transientFailures = 0;
-                nextPollAtMs = 0L;
-                out.put("state", "scanned");
-                return out;
-            }
+            flow.transientFailures = 0;
+            flow.nextPollAtMs = 0L;
+            if ("new".equals(status) || "unscanned".equals(status)) return state("waiting");
+            if ("1".equals(status) || "scanned".equals(status) || "scaned".equals(status)) return state("scanned");
             if ("confirmed".equals(status) || "3".equals(status) || "success".equals(status) || "confirm".equals(status)) {
-                observedScan = true;
-                transientFailures = 0;
-                nextPollAtMs = 0L;
                 String redirectUrl = data.optString("redirect_url", "");
                 String cookieHeader = collectQishuiCookies(data);
                 if (!hasQishuiSessionCookie(cookieHeader)) {
@@ -283,42 +306,58 @@ final class QishuiPassportWeb {
                     } catch (Exception ignored) {}
                 }
                 android.util.Log.i("QishuiQR", "confirmed hasSession=" + hasQishuiSessionCookie(cookieHeader));
-                if (!hasQishuiSessionCookie(cookieHeader)) {
-                    out.put("state", "processing");
-                    return out;
-                }
+                // 确认可能早于 sessionid 下发：继续轮询同一 token，绝不保存未验证账号。
+                if (!hasQishuiSessionCookie(cookieHeader)) return state("processing");
                 JSONObject st = extraAuth.cookieLogin("qishui", cookieHeader, otherPlatformCount);
+                flows.remove(token);
                 close();
-                out.put("state", "success");
+                JSONObject out = state("success");
                 out.put("status", st);
                 return out;
             }
-            if (err != 0) {
-                if (err == 7 || (err == 1049 && observedScan)) {
-                    transientFailures++;
-                    if (transientFailures <= 4) {
-                        nextPollAtMs = System.currentTimeMillis() + 6000L;
-                        out.put("state", observedScan ? "processing" : "waiting");
-                        return out;
-                    }
-                }
-                String desc = data.optString("description", resp.optString("description", ""));
-                out.put("state", "error");
-                out.put("message", desc.isEmpty() ? ("汽水登录异常 (" + err + ")") : desc);
-                return out;
-            }
-            transientFailures = 0;
-            nextPollAtMs = 0L;
-            out.put("state", "waiting");
+            flows.remove(token);
+            JSONObject out = state("error");
+            out.put("message", "汽水返回了无法识别的扫码状态，请刷新二维码后重试");
             return out;
         }
     }
 
+    private static JSONObject state(String name) throws Exception {
+        return new JSONObject().put("state", name);
+    }
+
+    /** 与 iOS QishuiMusicAPI.qrExpiration 一致：>1e9 视为绝对秒，否则按剩余秒数（上限 600）。 */
+    private static long qrExpiration(Object value) {
+        double seconds = 0;
+        if (value instanceof Number) seconds = ((Number) value).doubleValue();
+        else if (value != null) {
+            try { seconds = Double.parseDouble(String.valueOf(value).trim()); } catch (Exception ignored) {}
+        }
+        long now = System.currentTimeMillis();
+        if (seconds > 1_000_000_000d) return (long) (seconds * 1000d);
+        if (seconds > 0) return now + (long) (Math.min(seconds, 600d) * 1000d);
+        return now + 180_000L;
+    }
+
     private static boolean hasQishuiSessionCookie(String cookieHeader) {
         if (cookieHeader == null || cookieHeader.isEmpty()) return false;
-        return cookieHeader.contains("sessionid=")
-            || cookieHeader.contains("sessionid_ss=")
-            || cookieHeader.contains("sid_tt=");
+        for (String pair : cookieHeader.split(";")) {
+            int eq = pair.indexOf('=');
+            if (eq <= 0) continue;
+            String name = pair.substring(0, eq).trim();
+            if (!"sessionid".equals(name) && !"sessionid_ss".equals(name) && !"sid_tt".equals(name)) continue;
+            if (validSessionID(pair.substring(eq + 1).trim())) return true;
+        }
+        return false;
+    }
+
+    private static boolean validSessionID(String value) {
+        if (value == null || value.isEmpty() || value.length() > 4096) return false;
+        for (int i = 0; i < value.length(); i++) {
+            char ch = value.charAt(i);
+            if (ch <= 0x20 || ch == 0x7f || ch == ';') return false;
+        }
+        return true;
     }
 
     private String collectQishuiCookies(JSONObject data) {
@@ -447,6 +486,7 @@ final class QishuiPassportWeb {
 
         try {
             String res = fut.get(310, TimeUnit.SECONDS);
+            android.util.Log.i("QishuiQR", "verify result=" + res);
             return "ok".equals(res);
         } finally {
             dismissVerificationDialog();
@@ -455,7 +495,13 @@ final class QishuiPassportWeb {
 
     private void showVerificationDialog(String pendingId) {
         if (webView == null || activity.isFinishing()) return;
-        dismissVerificationDialog();
+        // 只能同步清掉上一个对话框：dismissVerificationDialog() 是 post 到 ui 队列的，
+        // 在 ui 线程里调用要等本方法返回后才执行，会反手把刚显示的对话框连同 webView 一起拆掉。
+        Dialog previous = verifyDialog;
+        verifyDialog = null;
+        if (previous != null && previous.isShowing()) {
+            try { previous.dismiss(); } catch (Exception ignored) {}
+        }
         ViewGroup parent = (ViewGroup) webView.getParent();
         if (parent != null) parent.removeView(webView);
 
@@ -511,6 +557,7 @@ final class QishuiPassportWeb {
         });
         verifyDialog = dlg;
         dlg.show();
+        android.util.Log.i("QishuiQR", "verify dialog shown=" + dlg.isShowing());
     }
 
     private void dismissVerificationDialog() {

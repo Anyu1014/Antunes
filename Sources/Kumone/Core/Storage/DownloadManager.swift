@@ -139,11 +139,14 @@ final class DownloadManager: ObservableObject {
     }
     let progress = DownloadProgress()
     private(set) var accountScope: String?
+    /// Scope whose guest downloads were already adopted, so the scan runs once
+    /// per launch instead of on every scope activation.
+    private var adoptedGuestWork: String?
     private let store: OfflineStore
     private let metadata: OfflineMetadataStore
     private let persistence: DownloadCatalogStore
     private let transport: any DownloadTransport
-    private let resolver: Resolver
+    private let resolver: Resolver?
     private let metadataFetcher: MetadataFetcher
     private let metadataReader: (Int, String) async -> Track?
     private let cachedTracks: () async -> Set<Int>
@@ -172,7 +175,7 @@ final class DownloadManager: ObservableObject {
 
     init(store: OfflineStore, metadata: OfflineMetadataStore, persistence: DownloadCatalogStore,
          transport: any DownloadTransport, accountScope: String?,
-         resolver: @escaping Resolver = { try await MusicAPI.songDownloadResource(track: $0, level: $1, accountScope: $2) },
+         resolver: Resolver? = nil,
          metadataFetcher: MetadataFetcher? = nil,
          metadataReader: ((Int, String) async -> Track?)? = nil,
          cachedTracks: @escaping () async -> Set<Int> = { await DownloadManager.platformCachedTrackIDs() },
@@ -307,6 +310,26 @@ final class DownloadManager: ObservableObject {
         Task {
             defer { batchOperations -= 1; schedule() }
             guard accountScope == scope else { return }
+            // Audio downloaded before anyone signed in belongs to whoever just
+            // did; move it into this account instead of leaving it orphaned.
+            if let scope, scope != AccountStore.guestScope, adoptedGuestWork != scope {
+                do {
+                    let guest = AccountStore.guestScope
+                    let records = try await store.availableRecords(accountScope: guest)
+                    for trackID in Set(records.map { $0.descriptor.identity.trackID }) {
+                        guard accountScope == scope else { return }
+                        if let track = await metadata.track(id: trackID, scope: guest),
+                           await metadata.track(id: trackID, scope: scope) == nil {
+                            try await metadata.save(track: track, scope: scope)
+                        }
+                    }
+                    guard accountScope == scope else { return }
+                    _ = try await store.adopt(recordsFrom: guest, into: scope)
+                    adoptedGuestWork = scope
+                } catch {
+                    // Keep the original records and retry on a later activation.
+                }
+            }
             await reconcileCompletedAssets()
             guard accountScope == scope else { return }
             publish()
@@ -323,9 +346,11 @@ final class DownloadManager: ObservableObject {
     @discardableResult
     func enqueue(tracks: [Track], owner: String, name: String?, quality: String, allowsMetered: Bool) async -> Bool {
         let requestedScope = accountScope
+        let sourceMode = PlaybackSources.shared.mode.rawValue
         await start()
         guard isReady else { return false }
-        guard let scope = accountScope, scope == requestedScope else {
+        guard let scope = accountScope, scope == requestedScope,
+              scope != AccountStore.guestScope else {
             if accountScope == requestedScope { errorMessage = String(localized: "登录后即可下载歌曲") }
             return false
         }
@@ -338,7 +363,7 @@ final class DownloadManager: ObservableObject {
         var seen: Set<Int> = []
         var resumableIDs: Set<UUID> = []
         for track in tracks where seen.insert(track.id).inserted {
-            if let i = catalog.jobs.firstIndex(where: { $0.accountScope == scope && $0.track.id == track.id && $0.quality == quality }) {
+            if let i = catalog.jobs.firstIndex(where: { $0.accountScope == scope && $0.track.id == track.id && $0.quality == quality && $0.sourceMode == sourceMode }) {
                 catalog.jobs[i].owners.insert(owner)
                 let job = catalog.jobs[i]
                 // A new explicit request resumes a paused/waiting shared job.
@@ -352,7 +377,11 @@ final class DownloadManager: ObservableObject {
                     if job.status == .downloading { catalog.jobs[i].allowsMetered = true }
                     else { resumableIDs.insert(job.id) }
                 }
-            } else { catalog.jobs.append(DownloadJob(scope: scope, track: track, quality: quality, owner: owner, allowsMetered: allowsMetered)) }
+            } else {
+                var job = DownloadJob(scope: scope, track: track, quality: quality, owner: owner, allowsMetered: allowsMetered)
+                job.sourceMode = sourceMode
+                catalog.jobs.append(job)
+            }
         }
         if name != nil {
             let obsolete = catalog.jobs.filter { $0.accountScope == scope && $0.owners.contains(owner) && !seen.contains($0.track.id) }.map(\.id)
@@ -657,14 +686,23 @@ final class DownloadManager: ObservableObject {
         do {
             try await persist()
             try await metadata.save(track: job.track, scope: job.accountScope)
-            if let local = try await store.reusableDescriptor(accountScope: job.accountScope, trackID: job.track.id, quality: job.quality,
-                                                              retainingFor: job.retentionOwner) {
-                guard current(job) else {
-                    try? await store.removeRetention(id: local.identity.id, owner: job.retentionOwner)
-                    return
-                }
-                await complete(job: job, descriptor: local)
+            guard current(job), let i = index(job.id) else { return }
+            guard network.permits(catalog.jobs[i]) else {
+                catalog.jobs[i].status = .waitingNetwork
+                catalog.jobs[i].attempt = nil
+                publish()
+                try await persist()
                 return
+            }
+            let level = job.fallbackQuality ?? job.quality
+            let resource: OfflineAudioResource
+            if let resolver {
+                resource = try await resolver(job.track, level, job.accountScope)
+            } else {
+                // 旧任务里存的 "automatic" 也走统一解析入口（迁移到路径优先）。
+                let mode = job.sourceMode.map(PlaybackSources.Mode.init(stored:))
+                resource = try await MusicAPI.songDownloadResource(track: job.track, level: level, accountScope: job.accountScope,
+                                                                    mode: mode, allowsMetered: job.liveTransferAllowsMetered)
             }
             guard current(job), let i = index(job.id) else { return }
             guard network.permits(catalog.jobs[i]) else {
@@ -674,38 +712,12 @@ final class DownloadManager: ObservableObject {
                 try await persist()
                 return
             }
-            let resource = try await resolver(job.track, job.quality, job.accountScope)
-            guard current(job), let i = index(job.id) else { return }
-            guard network.permits(catalog.jobs[i]) else {
-                catalog.jobs[i].status = .waitingNetwork
-                catalog.jobs[i].attempt = nil
-                publish()
-                try await persist()
+            // 汽水这类平台解析出来的直链本身就是「已在本地解密的音轨」（file://），
+            // 后台下载会话不接受 file URL（NSURLErrorUnsupportedURL -1002），直接迁入离线库。
+            if resource.url.isFileURL {
+                if await importLocalResource(resource, job: job) { return }
+                await retryAtLowerTier(job: job, resource: resource.descriptor, error: OfflineAudioError.incomplete)
                 return
-            }
-            if let local = try await store.reusableDescriptor(accountScope: job.accountScope, trackID: job.track.id,
-                                                               quality: job.quality, retainingFor: job.retentionOwner) {
-                guard current(job) else {
-                    try? await store.removeRetention(id: local.identity.id, owner: job.retentionOwner)
-                    return
-                }
-                await complete(job: job, descriptor: local)
-                return
-            }
-            // 若该曲已在在线播放缓存（Caches/FLAC）中落盘且字节数吻合，直接迁入离线库转正，免重复下载且不留双份空间。
-            if resource.descriptor.identity.format == .flac {
-                for cachedFLAC in FLACFileStore.cachedFiles(forTrackID: job.track.id) {
-                    let size = (try? cachedFLAC.resourceValues(forKeys: [.fileSizeKey]))?.fileSize.map(Int64.init) ?? 0
-                    guard size == resource.descriptor.byteCount else { continue }
-                    if (try? await store.importDownload(at: cachedFLAC, descriptor: resource.descriptor)) != nil {
-                        if current(job) {
-                            await complete(job: job, descriptor: resource.descriptor)
-                        } else {
-                            try? await store.remove(id: resource.descriptor.identity.id)
-                        }
-                        return
-                    }
-                }
             }
             guard current(job) else { return }
             var resumeData = await persistence.resumeData(jobID: job.id)
@@ -772,6 +784,10 @@ final class DownloadManager: ObservableObject {
             guard [200, 206].contains(receipt.statusCode), descriptor.identity.format.accepts(mimeType: receipt.mimeType) else {
                 transport.acknowledge(receipt)
                 if [401, 403, 404, 416].contains(receipt.statusCode), job.retries < 1 {
+                    // 复用播放直链时，签名过期就会 4xx：丢掉快照，重试回到平台下载接口。
+                    if descriptor.identity.source == MusicAPI.playbackSourceTag {
+                        PlayerService.shared.forgetPlaybackStream(trackID: descriptor.identity.trackID)
+                    }
                     try? await persistence.saveResumeData(nil, jobID: job.id)
                     guard current(job), let i = index(job.id) else { return }
                     catalog.jobs[i].retries += 1
@@ -779,7 +795,7 @@ final class DownloadManager: ObservableObject {
                     catalog.jobs[i].status = .queued
                     await store.releaseDownloadReservation(token: receipt.token)
                     publish(); try? await persist(); schedule()
-                } else { await fail(job: job, error: OfflineAudioError.invalidResponse) }
+                } else { await retryAtLowerTier(job: job, resource: descriptor, error: OfflineAudioError.invalidResponse) }
                 return
             }
             catalog.jobs[i].status = .verifying
@@ -793,7 +809,11 @@ final class DownloadManager: ObservableObject {
                 try await store.importDownload(at: transport.inbox.appendingPathComponent(receipt.fileName), descriptor: descriptor)
                 if current(job) { await complete(job: job, descriptor: descriptor) }
                 else { try? await store.remove(id: descriptor.identity.id) }
-            } catch { await fail(job: job, error: error) }
+            } catch {
+                transport.acknowledge(receipt)
+                await retryAtLowerTier(job: job, resource: descriptor, error: error)
+                return
+            }
             transport.acknowledge(receipt)
             await store.releaseDownloadReservation(token: receipt.token)
         case let .failed(token, domain, code, resumeData):
@@ -809,6 +829,9 @@ final class DownloadManager: ObservableObject {
             } else {
                 let hadResumeData = await persistence.resumeData(jobID: job.id) != nil
                 guard current(job) else { return }
+                if let source = job.descriptor?.identity.source, source == MusicAPI.playbackSourceTag {
+                    PlayerService.shared.forgetPlaybackStream(trackID: job.track.id)
+                }
                 if hadResumeData, job.retries < 1 {
                     try? await persistence.saveResumeData(nil, jobID: job.id)
                     guard current(job), let i = index(job.id) else { return }
@@ -829,19 +852,78 @@ final class DownloadManager: ObservableObject {
         }
     }
 
+    private func retryAtLowerTier(job: DownloadJob, resource: OfflineAudioDescriptor, error: Error) async {
+        guard current(job), let offline = error as? OfflineAudioError,
+              [.incomplete, .invalidAudio, .invalidResponse, .checksumMismatch].contains(offline) else {
+            await fail(job: job, error: error)
+            return
+        }
+        let wanted = MusicAPI.downloadFallbackLevels(from: job.fallbackQuality ?? job.quality)
+        // A custom rendition can be labelled by its measured codec, not the token
+        // that was tried. On transfer failure don't skip the remaining source tiers.
+        let used = job.sourceMode == PlaybackSources.Mode.custom.rawValue ? 0 : (wanted.firstIndex(of: resource.identity.quality) ?? 0)
+        guard let next = wanted.dropFirst(used + 1).first else { await fail(job: job, error: error); return }
+        if let token = job.token { await store.releaseDownloadReservation(token: token) }
+        try? await persistence.saveResumeData(nil, jobID: job.id)
+        guard current(job), let i = index(job.id) else { return }
+        catalog.jobs[i].fallbackQuality = next
+        catalog.jobs[i].receivedBytes = 0
+        catalog.jobs[i].expectedBytes = 0
+        catalog.jobs[i].descriptor = nil
+        catalog.jobs[i].retries = 0
+        catalog.jobs[i].attempt = nil
+        catalog.jobs[i].status = .queued
+        if workers[job.id]?.attempt == job.attempt { workers[job.id] = nil }
+        progress.values[job.id] = nil
+        publish()
+        try? await persist()
+        schedule()
+    }
+
+    /// 下载完成后在「文件」App 里放一份镜像：Antunes/<平台>-<用户名>/<歌手 - 歌名>.<ext>。
+    /// 只影响可见性，失败也不影响离线播放，所以整段吞掉错误。
+    private func mirrorToDocuments(job: DownloadJob, recordID: String, format: String) async {
+        guard let source = try? await store.fileURL(forID: recordID) else { return }
+        let scope = job.accountScope
+        let label = await MainActor.run { Self.mirrorFolder(scope: scope) }
+        OfflineMirror.expose(source, recordID: recordID, platform: label.0, user: label.1,
+                             title: job.track.name, artist: job.track.artistNames,
+                             ext: format)
+    }
+
+    /// scope（`netease:123` / `qq:456` / `extra:...`）→（平台名, 用户名）。
+    @MainActor
+    private static func mirrorFolder(scope: String) -> (String, String) {
+        if scope.hasPrefix("qq:") {
+            return ("QQ音乐", QQMusicAuth.shared.nickname)
+        }
+        if scope.hasPrefix("netease:") {
+            return ("网易云", AccountStore.shared.profile?.nickname ?? "")
+        }
+        let platform = ExtraPlatformAuthStore.shared.activePlatform?.displayName ?? "自定义音源"
+        return (platform, ExtraPlatformAuthStore.shared.nickname)
+    }
+
     private func complete(job: DownloadJob, descriptor: OfflineAudioDescriptor) async {
         guard current(job) else { return }
         do {
             try await store.retain(id: descriptor.identity.id, owner: job.retentionOwner)
+            guard current(job) else {
+                try? await store.removeRetention(id: descriptor.identity.id, owner: job.retentionOwner)
+                return
+            }
+            let saved = try await store.availableRecords(accountScope: job.accountScope, trackID: job.track.id)
+                .first { $0.id == descriptor.identity.id }?.descriptor ?? descriptor
             guard current(job), let i = index(job.id) else {
                 try? await store.removeRetention(id: descriptor.identity.id, owner: job.retentionOwner)
                 return
             }
-            catalog.jobs[i].assetID = descriptor.identity.id
-            catalog.jobs[i].descriptor = descriptor
-            catalog.jobs[i].receivedBytes = descriptor.byteCount
-            catalog.jobs[i].expectedBytes = descriptor.byteCount
+            catalog.jobs[i].assetID = saved.identity.id
+            catalog.jobs[i].descriptor = saved
+            catalog.jobs[i].receivedBytes = saved.byteCount
+            catalog.jobs[i].expectedBytes = saved.byteCount
             catalog.jobs[i].status = .complete
+            await mirrorToDocuments(job: job, recordID: saved.identity.id, format: saved.identity.format.rawValue)
             cancelNetworkRetry(job.id)
             catalog.jobs[i].errorMessage = nil
             await mergeLibraryEntry(trackID: job.track.id, scope: job.accountScope, fallbackTrack: job.track)
@@ -883,7 +965,8 @@ final class DownloadManager: ObservableObject {
         let retries = networkRetries[job.id, default: 0]
         let waitsForNetwork = ConnectivityFailure.matches(error)
             && (!network.permits(catalog.jobs[i]) || retries < delays.count)
-        catalog.jobs[i].status = waitsForNetwork ? .waitingNetwork : ((error as? OfflineAudioError) == .unavailable ? .unavailable : .failed)
+        catalog.jobs[i].status = waitsForNetwork ? .waitingNetwork
+            : (Self.isPermanentFailure(error) ? .unavailable : .failed)
         catalog.jobs[i].errorMessage = waitsForNetwork ? nil : Self.message(for: error)
         catalog.jobs[i].attempt = nil
         if workers[job.id]?.attempt == job.attempt { workers[job.id] = nil }
@@ -913,12 +996,27 @@ final class DownloadManager: ObservableObject {
         networkRetries[id] = nil
     }
 
+    /// 这类错误重试也不会成功：直接标成「不可下载」，让它和网络失败区分开。
+    static func isPermanentFailure(_ error: Error) -> Bool {
+        guard let offline = error as? OfflineAudioError else { return false }
+        switch offline {
+        case .unavailable, .needsMembership, .previewOnly, .cloudUnsupported: return true
+        default: return false
+        }
+    }
+
     static func message(for error: Error) -> String {
         if let offline = error as? OfflineAudioError {
             switch offline {
             case .unavailable: return String(localized: "此歌曲或所选音质暂不可下载")
+            case .needsMembership: return String(localized: "需要会员：该音质只提供试听片段，降低下载音质或开通会员后重试")
+            case .previewOnly: return String(localized: "该平台只提供试听片段，无法下载整曲")
+            case .cloudUnsupported: return String(localized: "云盘曲目不支持离线下载")
             case .insufficientSpace: return String(localized: "存储空间不足，请释放空间后重试")
-            case .checksumMismatch, .invalidAudio, .incomplete, .invalidResponse, .changedResource:
+            case .invalidAudio:
+                // 服务端只给了试听片段（会员到期、该曲无高音源）——换个音质就能下。
+                return String(localized: "该音质只提供试听片段，请降低下载音质后重试")
+            case .checksumMismatch, .incomplete, .invalidResponse, .changedResource:
                 return String(localized: "音频校验失败，请重试")
             case .busy: return String(localized: "歌曲正在使用中，请稍后重试")
             default: return String(localized: "无法保存音频，请重试")
@@ -1039,7 +1137,7 @@ final class DownloadManager: ObservableObject {
         return await EngineAudioCache.shared.cachedTrackIDs()
         #else
         guard SettingsManager.shared.enableAudioCache else { return [] }
-        return (try? await AudioCache.shared.cachedTrackIDs(allowsUnblock: SettingsManager.shared.canResolveUnblockedTracks)) ?? []
+        return (try? await AudioCache.shared.cachedTrackIDs()) ?? []
         #endif
     }
 
@@ -1108,6 +1206,25 @@ final class DownloadManager: ObservableObject {
     private func current(_ job: DownloadJob) -> Bool {
         guard !Task.isCancelled, let i = index(job.id) else { return false }
         return catalog.jobs[i].attempt == job.attempt && catalog.jobs[i].accountScope == accountScope && !catalog.jobs[i].owners.isEmpty
+    }
+
+    /// 平台侧已解密的本地音轨复制一份再导入，既让导入通道照常校验/转正，
+    /// 也不搬走在线播放还在用的缓存文件。失败则落回常规下载。
+    private func importLocalResource(_ resource: OfflineAudioResource, job: DownloadJob) async -> Bool {
+        let ext = resource.descriptor.identity.format.rawValue
+        let temporary = FileManager.default.temporaryDirectory.appendingPathComponent("download-\(UUID().uuidString).\(ext)")
+        let copied = withExtendedLifetime(resource.sharedCustomFile) {
+            (try? FileManager.default.copyItem(at: resource.url, to: temporary)) != nil
+        }
+        guard copied else { return false }
+        defer { try? FileManager.default.removeItem(at: temporary) }
+        guard (try? await store.importDownload(at: temporary, descriptor: resource.descriptor)) != nil else { return false }
+        guard current(job) else {
+            try? await store.remove(id: resource.descriptor.identity.id)
+            return true
+        }
+        await complete(job: job, descriptor: resource.descriptor)
+        return true
     }
     private func index(_ id: UUID) -> Int? { catalog.jobs.firstIndex { $0.id == id } }
     private func index(token: String) -> Int? { catalog.jobs.firstIndex { $0.token == token } }

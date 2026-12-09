@@ -6,6 +6,7 @@ private let audioCacheStoreLog = Logger(subsystem: "sb.moe.kumone", category: "a
 enum AudioCacheSource: Codable, Equatable, Sendable {
     /// The service's own file.
     case origin
+    /// 只有历史缓存还可能是这个来源（第三方灰歌），现在只用于读取旧条目并跳过它们。
     case unblock(String)
 
     var requiresUnblockEnabled: Bool {
@@ -136,30 +137,26 @@ actor AudioCache {
         partialDirectory = self.cacheDirectory.appendingPathComponent("partial", isDirectory: true)
     }
 
-    func entry(
-        for trackID: Int,
-        requestedQuality: String,
-        allowsUnblock: Bool
-    ) throws -> AudioCacheEntry? {
+    func entry(for trackID: Int, requestedQuality: String) throws -> AudioCacheEntry? {
         guard let entry = try loadEntry(trackID: trackID) else { return nil }
         guard entry.metadata.requestedQuality == requestedQuality else { return nil }
-        guard allowsUnblock || !entry.metadata.source.requiresUnblockEnabled else { return nil }
+        guard !entry.metadata.source.requiresUnblockEnabled else { return nil }
         try touch(entry.fileURL)
         return entry
     }
 
-    func fallbackEntry(for trackID: Int, allowsUnblock: Bool) throws -> AudioCacheEntry? {
+    func fallbackEntry(for trackID: Int) throws -> AudioCacheEntry? {
         guard let entry = try loadEntry(trackID: trackID) else { return nil }
-        guard allowsUnblock || !entry.metadata.source.requiresUnblockEnabled else { return nil }
+        guard !entry.metadata.source.requiresUnblockEnabled else { return nil }
         try touch(entry.fileURL)
         return entry
     }
 
     /// Tracks with a complete cached copy this player may use, for offline
     /// availability; the same rule as `fallbackEntry`.
-    func cachedTrackIDs(allowsUnblock: Bool) throws -> Set<Int> {
+    func cachedTrackIDs() throws -> Set<Int> {
         Set(try completedEntries()
-            .filter { allowsUnblock || !$0.metadata.source.requiresUnblockEnabled }
+            .filter { !$0.metadata.source.requiresUnblockEnabled }
             .map(\.metadata.trackID))
     }
 
@@ -386,14 +383,6 @@ actor AudioCache {
         guard try fileSize(of: fileURL) == metadata.byteCount else {
             try removeEntry(entry)
             audioCacheStoreLog.warning("Audio cache removed an incomplete file for track \(trackID).")
-            return nil
-        }
-        // The source is stored by its display name, which follows the app
-        // language, so the clip is known by its size alone.
-        if metadata.source.requiresUnblockEnabled,
-           metadata.byteCount == KuwoAudioSourceProvider.placeholderByteCount {
-            try removeEntry(entry)
-            audioCacheStoreLog.warning("Audio cache removed Kuwo's placeholder clip for track \(trackID).")
             return nil
         }
         return entry

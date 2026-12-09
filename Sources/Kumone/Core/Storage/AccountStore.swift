@@ -38,6 +38,10 @@ final class AccountStore: ObservableObject {
         return profile?.userId
     }
     var vipType: Int { profile?.vipType ?? 0 }
+    /// Scope used while nothing is signed in. Downloads never belong here:
+    /// they are either blocked or migrated to the account that logs in.
+    nonisolated static let guestScope = "guest"
+
     var offlineScope: String? {
         if !hasAuthCookie {
             if QQMusicAuth.shared.isLoggedIn, !QQMusicAuth.shared.uin.isEmpty {
@@ -46,7 +50,7 @@ final class AccountStore: ObservableObject {
             if let extraScope = ExtraPlatformAuthStore.shared.activeOfflineScope {
                 return extraScope
             }
-            return "guest"
+            return Self.guestScope
         }
         guard profileBinding == MusicClient.shared.authenticationFingerprint else { return nil }
         return profile.map { Upstream.accountScope(userID: $0.userId) }
@@ -121,9 +125,17 @@ final class AccountStore: ObservableObject {
             applyProfile(fetched, binding: binding)
             if let fetched {
                 try? saveActiveAccount(fetched)
+                AccountSessionHealth.clearExpired(platform: .netease, id: String(fetched.userId))
             }
             saveSnapshot()
         } catch {
+            // 上游判成未登录：这份当前账号的登录已经过期，账号列表里要提示重新登录。
+            if case MusicAPIError.needLogin = error, let uid = profile?.userId ?? authenticatedAccountID {
+                let existing = ((try? SavedMusicAccounts.load()) ?? []).first { $0.id == uid }
+                if existing != nil {
+                    AccountSessionHealth.markExpired(platform: .netease, id: String(uid))
+                }
+            }
             return
         }
         await refreshLibrary()
@@ -307,9 +319,17 @@ final class AccountStore: ObservableObject {
     func switchSavedAccount(_ id: Int) async throws {
         guard !(hasAuthCookie && id == authenticatedAccountID) else { return }
         guard let record = try SavedMusicAccounts.load().first(where: { $0.id == id }) else {
+            AccountSessionHealth.markExpired(platform: .netease, id: String(id))
             throw MusicAPIError.needLogin
         }
-        try await importLogin(accountID: id, cookies: record.cookies) { true }
+        do {
+            try await importLogin(accountID: id, cookies: record.cookies) { true }
+        } catch {
+            // 这份保存的登录已经不被上游认了：记下来，列表上提示重新登录。
+            AccountSessionHealth.markExpired(platform: .netease, id: String(id))
+            throw error
+        }
+        AccountSessionHealth.clearExpired(platform: .netease, id: String(id))
         await refreshLibrary()
     }
 
@@ -318,6 +338,41 @@ final class AccountStore: ObservableObject {
         let records = try SavedMusicAccounts.load().filter { $0.id != id }
         try SavedMusicAccounts.save(records)
         publishSavedAccounts(records)
+    }
+
+    /// 登录数据导出：本机保存的全部网易云账号（含凭证）。
+    func loginTransferRecords() -> [LoginTransferAccount] {
+        ((try? SavedMusicAccounts.load()) ?? []).map { record in
+            LoginTransferAccount(platform: .netease, userID: String(record.id),
+                                 nickname: record.nickname, avatarURL: record.avatarUrl,
+                                 vipBadge: record.vipType.map { $0 > 0 ? "会员" : "" },
+                                 credentials: record.cookies)
+        }
+    }
+
+    /// 登录数据导入：只补新账号，不动当前会话；返回新增数量。
+    @discardableResult
+    func importLoginTransfer(_ incoming: [LoginTransferAccount]) throws -> Int {
+        guard !incoming.isEmpty else { return 0 }
+        var records = try SavedMusicAccounts.load()
+        let existing = Set(records.map(\.id))
+        var added = 0
+        for item in incoming where item.platform == .netease {
+            guard let uid = Int(item.userID), uid > 0,
+                  item.credentials["MUSIC_U"]?.isEmpty == false,
+                  !existing.contains(uid) else { continue }
+            let otherCount = records.count + QQMusicAuth.shared.savedAccounts.count + ExtraPlatformAuthStore.shared.savedAccounts.count
+            guard otherCount < AccountSlotPolicy.maxAccounts else { throw LoginTransferService.Failure.limit }
+            records.append(SavedMusicAccounts.Record(id: uid, nickname: item.nickname,
+                                                     avatarUrl: item.avatarURL, vipType: nil,
+                                                     cookies: item.credentials))
+            added += 1
+        }
+        if added > 0 {
+            try SavedMusicAccounts.save(records)
+            publishSavedAccounts(records)
+        }
+        return added
     }
 
     private func publishSavedAccounts(_ records: [SavedMusicAccounts.Record]) {
@@ -447,7 +502,39 @@ final class AccountStore: ObservableObject {
     }
 }
 
-private enum SavedMusicAccounts {
+/// 哪些已保存账号的登录已经过期（被平台判成未登录、凭证被清掉或切换时鉴权失败）。
+/// 账号列表在用户名后面显示「（登录过期，请重新登录）」，重新登录或切换成功后清掉。
+@MainActor
+enum AccountSessionHealth {
+    private static let defaultsKey = "antunes.account.sessionExpired.v1"
+
+    static func isExpired(platform: MusicPlatform, id: String) -> Bool {
+        !id.isEmpty && expiredTokens.contains(token(platform: platform, id: id))
+    }
+
+    static func markExpired(platform: MusicPlatform, id: String) {
+        guard !id.isEmpty else { return }
+        var tokens = expiredTokens
+        guard tokens.insert(token(platform: platform, id: id)).inserted else { return }
+        UserDefaults.standard.set(Array(tokens), forKey: defaultsKey)
+    }
+
+    static func clearExpired(platform: MusicPlatform, id: String) {
+        var tokens = expiredTokens
+        guard tokens.remove(token(platform: platform, id: id)) != nil else { return }
+        UserDefaults.standard.set(Array(tokens), forKey: defaultsKey)
+    }
+
+    private static func token(platform: MusicPlatform, id: String) -> String {
+        "\(platform.rawValue):\(id)"
+    }
+
+    private static var expiredTokens: Set<String> {
+        Set(UserDefaults.standard.stringArray(forKey: defaultsKey) ?? [])
+    }
+}
+
+enum SavedMusicAccounts {
     struct Record: Codable, Equatable {
         let id: Int
         let nickname: String

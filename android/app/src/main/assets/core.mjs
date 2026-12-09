@@ -56,6 +56,7 @@ export function track(raw) {
     fee: Number(t.fee || 0),
   };
   if (t.platform) out.platform = t.platform;
+  if (t.preferActiveOfficial === true) out.preferActiveOfficial = true;
   if (t.mid) out.mid = t.mid;
   if (t.mediaMid) out.mediaMid = t.mediaMid;
   if (t.kugouHash) out.kugouHash = t.kugouHash;

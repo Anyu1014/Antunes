@@ -43,6 +43,7 @@ struct Track: Codable, Hashable, Identifiable {
     let platformSong: ProviderSong?
     let artists: [ArtistRef]
     private(set) var album: AlbumRef
+    private(set) var preferActiveOfficial = false
     let durationMS: Int
     let alias: [String]
     let transNames: [String]
@@ -60,6 +61,12 @@ struct Track: Codable, Hashable, Identifiable {
     var duration: TimeInterval { TimeInterval(durationMS) / 1000 }
     var subtitle: String? { transNames.first ?? alias.first }
 
+    func preferringActiveOfficial(_ value: Bool) -> Track {
+        var copy = self
+        copy.preferActiveOfficial = value
+        return copy
+    }
+
     func preservingCover(from previous: Track) -> Track {
         guard id == previous.id, album.picUrl?.isEmpty != false,
               previous.album.id > 0, album.id == 0 || album.id == previous.album.id,
@@ -70,7 +77,7 @@ struct Track: Codable, Hashable, Identifiable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, name, platformSong
+        case id, name, platformSong, preferActiveOfficial
         case ar, artists
         case al, album
         case dt, duration
@@ -101,6 +108,7 @@ struct Track: Codable, Hashable, Identifiable {
         id = try c.decode(Int.self, forKey: .id)
         name = (try? c.decode(String.self, forKey: .name)) ?? ""
         platformSong = try? c.decode(ProviderSong.self, forKey: .platformSong)
+        preferActiveOfficial = (try? c.decode(Bool.self, forKey: .preferActiveOfficial)) == true
         artists = (try? c.decode([ArtistRef].self, forKey: .ar))
             ?? (try? c.decode([ArtistRef].self, forKey: .artists)) ?? []
         album = (try? c.decode(AlbumRef.self, forKey: .al))
@@ -126,6 +134,7 @@ struct Track: Codable, Hashable, Identifiable {
         try c.encode(id, forKey: .id)
         try c.encode(name, forKey: .name)
         try c.encodeIfPresent(platformSong, forKey: .platformSong)
+        if preferActiveOfficial { try c.encode(true, forKey: .preferActiveOfficial) }
         try c.encode(artists, forKey: .ar)
         try c.encode(album, forKey: .al)
         try c.encode(durationMS, forKey: .dt)

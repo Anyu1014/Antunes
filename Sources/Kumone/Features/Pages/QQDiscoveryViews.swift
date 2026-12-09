@@ -11,9 +11,15 @@ struct QQHomeView: View {
     @State private var newAlbums: [QQMusicAuth.AlbumSummary]
     @State private var topArtists: [QQMusicAuth.ArtistSummary]
     @State private var isLoading: Bool
+    /// 当前平台自己的推荐页也用同一个可折叠标题。
+    @AppStorage(HomeFeedBlock.blocksKey) private var homeFeedBlocks = ""
+
+    /// 内嵌模式：作为「多平台推荐」板块显示时，不自己套 ScrollView 与导航标题。
+    private let embedded: Bool
 
     @MainActor
-    init() {
+    init(embedded: Bool = false) {
+        self.embedded = embedded
         let cached = QQMusicAuth.shared.cachedHomeData()
         _playlists = State(initialValue: cached?.playlists ?? [])
         _charts = State(initialValue: cached?.charts ?? [])
@@ -30,6 +36,25 @@ struct QQHomeView: View {
     private enum QQHomeColumn { case all, left, right }
 
     var body: some View {
+        if embedded {
+            embeddedBody
+        } else if showsMultiPlatformFeed {
+            // 多平台形态：推荐页就是按设置顺序排的块列表，当前平台也是其中一块。
+            ScrollView { HomeFeedBlocksShelf() }
+                .navigationTitle("推荐")
+        } else {
+            scrollingBody
+        }
+    }
+
+    private var showsMultiPlatformFeed: Bool { HomeFeedBlock.enabled(homeFeedBlocks).count > 1 }
+
+    private var embeddedBody: some View {
+        homeBody(featureCardWidth: FeatureCard.designWidth, featureGap: 16, columns: .all)
+            .task(id: qqAuth.uin) { await loadHomeIfNeeded() }
+    }
+
+    private var scrollingBody: some View {
         GeometryReader { geometry in
             #if os(iOS)
             if HomeView.splitsLandscape(geometry.size) {
@@ -61,28 +86,30 @@ struct QQHomeView: View {
             }
             #endif
         }
-        .navigationTitle("推荐")
-        .task(id: qqAuth.uin) {
-            if let cached = qqAuth.cachedHomeData(), playlists.isEmpty && charts.isEmpty {
-                playlists = cached.playlists
-                charts = cached.charts
-                newSongs = cached.newSongs
-                newAlbums = cached.newAlbums
-                topArtists = cached.topArtists
-                isLoading = false
-            } else if playlists.isEmpty && charts.isEmpty {
-                isLoading = true
-            }
-            let data = await qqAuth.fetchHomeData()
-            if !data.playlists.isEmpty || !data.charts.isEmpty || !data.newSongs.isEmpty {
-                playlists = data.playlists
-                charts = data.charts
-                newSongs = data.newSongs
-                newAlbums = data.newAlbums
-                topArtists = data.topArtists
-            }
+        .navigationTitle(embedded ? "" : "推荐")
+        .task(id: qqAuth.uin) { await loadHomeIfNeeded() }
+    }
+
+    private func loadHomeIfNeeded() async {
+        if let cached = qqAuth.cachedHomeData(), playlists.isEmpty && charts.isEmpty {
+            playlists = cached.playlists
+            charts = cached.charts
+            newSongs = cached.newSongs
+            newAlbums = cached.newAlbums
+            topArtists = cached.topArtists
             isLoading = false
+        } else if playlists.isEmpty && charts.isEmpty {
+            isLoading = true
         }
+        let data = await qqAuth.fetchHomeData()
+        if !data.playlists.isEmpty || !data.charts.isEmpty || !data.newSongs.isEmpty {
+            playlists = data.playlists
+            charts = data.charts
+            newSongs = data.newSongs
+            newAlbums = data.newAlbums
+            topArtists = data.topArtists
+        }
+        isLoading = false
     }
 
     private func homeBody(featureCardWidth: CGFloat, featureGap: CGFloat, columns: QQHomeColumn) -> some View {

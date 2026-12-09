@@ -10,9 +10,18 @@ ASSETS="$HERE/../../android/app/src/main/assets"
 FILES="${*:-app.js app.css core.mjs index.html}"
 "$ADB" shell run-as "$PKG" mkdir -p files/hot
 for f in $FILES; do
-  "$ADB" push "$ASSETS/$f" "/data/local/tmp/hot_upload" >/dev/null
-  "$ADB" shell run-as "$PKG" cp /data/local/tmp/hot_upload "files/hot/$f"
-  echo "pushed $f"
+  # 每个文件用独立的临时名，并逐字节校验：共用同一个 tmp 名时，
+  # 上一次的残留会被 cp 进去（曾经把 app.css 当成 app.js 推上去，整页白屏）。
+  tmp="hot_upload_$$_$f"
+  "$ADB" push "$ASSETS/$f" "/data/local/tmp/$tmp" >/dev/null
+  "$ADB" shell run-as "$PKG" cp "/data/local/tmp/$tmp" "files/hot/$f"
+  "$ADB" shell rm -f "/data/local/tmp/$tmp"
+  want=$(wc -c <"$ASSETS/$f" | tr -d ' ')
+  got=$("$ADB" shell run-as "$PKG" wc -c "files/hot/$f" | tr -d '\r' | awk '{print $1}')
+  if [ "$want" != "$got" ]; then
+    echo "push failed: $f ($got/$want bytes)" >&2
+    exit 1
+  fi
+  echo "pushed $f ($got bytes)"
 done
-"$ADB" shell rm -f /data/local/tmp/hot_upload
 cd "$HERE" && node reload.mjs

@@ -1,10 +1,15 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- Android 12+ 会强制显示系统开屏图标；这里把图标设为透明，只留一块背景色，等于取消开屏 -->
-    <style name="LaunchTheme" parent="@android:style/Theme.Material.Light.NoActionBar">
+    <!-- Android 12+ 会强制显示系统开屏图标；这里把图标设为透明，只留一块背景色，等于取消开屏。
+         DayNight 主题：WebView 的 prefers-color-scheme 跟随应用主题，纯 Light 主题会让
+         「跟随系统」永远读到浅色，所以这里必须是 DayNight 而不是 Theme.Material.Light。
+         框架只有 Theme.DeviceDefault.DayNight，没有 NoActionBar 变体，所以手动关掉标题栏。 -->
+    <style name="LaunchTheme" parent="@android:style/Theme.DeviceDefault.DayNight">
+        <item name="android:windowActionBar">false</item>
+        <item name="android:windowNoTitle">true</item>
         <item name="android:windowBackground">@color/icon_bg</item>
         <item name="android:windowSplashScreenAnimatedIcon">@android:color/transparent</item>
-        <item name="android:windowLightStatusBar">true</item>
-        <item name="android:statusBarColor">#FFFFFF</item>
+        <item name="android:windowLightStatusBar">@bool/light_system_bars</item>
+        <item name="android:statusBarColor">@color/icon_bg</item>
     </style>
 </resources>

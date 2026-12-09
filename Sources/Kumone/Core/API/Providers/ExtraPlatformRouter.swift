@@ -23,7 +23,8 @@ final class ExtraPlatformRouter {
     private var saveTask: Task<Void, Never>?
 
     var activePlatform: MusicPlatform? {
-        ExtraPlatformAuthStore.shared.activePlatform
+        // 内嵌「多平台推荐」时按 TaskLocal 覆盖，见 ProviderPlatformOverride。
+        ProviderPlatformOverride.effectiveActive
     }
 
     private init() {
@@ -243,6 +244,13 @@ final class ExtraPlatformRouter {
         ]
     }
 
+    /// Registers a provider playlist so it can be opened with `Destination.playlist(id)`.
+    /// Used by the cross-account playlist list, which reads another saved account's playlists.
+    @discardableResult
+    func registerProviderPlaylist(_ item: ProviderPlaylist, owned: Bool = true) throws -> PlaylistSummary {
+        try registerPlaylist(item, owned: owned)
+    }
+
     private func registerArtist(_ item: ProviderArtist) throws -> ArtistSummary {
         try PlatformMusicAPI.decode(ArtistSummary.self, artistJSON(item))
     }
@@ -261,7 +269,10 @@ final class ExtraPlatformRouter {
             let uid = KugouMusicAuth.shared.userId
             for item in lists {
                 let isLiked = item.name == "我喜欢" || item.specialType == 5
-                let isOwned = isLiked || item.isOwned == true || (item.ownerID != nil && item.ownerID == uid) || item.isSubscribed != true
+                // 「默认收藏」是酷狗登录后自带的收藏夹，不是用户自建，归到「收藏的歌单」。
+                let isDefaultCollection = item.name.trimmingCharacters(in: .whitespacesAndNewlines) == "默认收藏"
+                let isOwned = !isDefaultCollection
+                    && (isLiked || item.isOwned == true || (item.ownerID != nil && item.ownerID == uid) || item.isSubscribed != true)
                 result.append(try registerPlaylist(item, owned: isOwned, liked: isLiked))
             }
         case .qishui:
@@ -274,7 +285,9 @@ final class ExtraPlatformRouter {
             for item in lists {
                 if let pid = item.qishui?.playlistID { seenQishui.insert(pid) }
                 let isLiked = item.qishui?.type == 1 || item.name == "我喜欢的音乐"
-                let isOwned = isLiked || item.isSubscribed != true
+                // provider 已经按名字标好 isOwned=false（抖音同步过来的收藏歌单），要沿用；
+                // 只有 provider 没给时才退回 isSubscribed 推断。
+                let isOwned = isLiked || (item.isOwned ?? (item.isSubscribed != true))
                 result.append(try registerPlaylist(item, owned: isOwned, liked: isLiked))
             }
             for raw in collectedRaw {
@@ -402,6 +415,11 @@ final class ExtraPlatformRouter {
 
     func recommendedPlaylists(limit: Int = 30) async throws -> [PlaylistSummary] {
         guard let provider = activePlatform else { throw MusicProviderError.unsupported }
+        return try await recommendedPlaylists(for: provider, limit: limit)
+    }
+
+    /// 推荐页的「多平台推荐」板块要按平台取数据，可能不是当前主平台。
+    func recommendedPlaylists(for provider: MusicPlatform, limit: Int = 30) async throws -> [PlaylistSummary] {
         let ticket = MusicProviderContext.shared.ticket
         let lists: [ProviderPlaylist]
         switch provider {
@@ -755,7 +773,7 @@ final class ExtraPlatformRouter {
 
     // MARK: - Playback & Lyrics & Comments
 
-    func songURLs(ids: [Int], level: String) async throws -> [SongURLData] {
+    func songURLs(ids: [Int], level: String, forDownload: Bool = false) async throws -> [SongURLData] {
         let ticket = MusicProviderContext.shared.ticket
         let requestedQuality = AudioQuality(rawValue: level)
         let providerQuality: ProviderAudioQuality = {
@@ -776,7 +794,8 @@ final class ExtraPlatformRouter {
             switch provider {
             case .qishui:
                 guard let trackID = item.qishui?.trackID else { throw MusicProviderError.missingTrack }
-                let resource = try? await QishuiMusicAPI.shared.playback(trackID: trackID, quality: requestedQuality)
+                let resource: QishuiMusicAPI.PlaybackResource? = if forDownload { try await QishuiMusicAPI.shared.playback(trackID: trackID, quality: requestedQuality) }
+                               else { try? await QishuiMusicAPI.shared.playback(trackID: trackID, quality: requestedQuality) }
                 try MusicProviderContext.shared.check(ticket)
                 var obj: [String: Any] = [
                     "id": id,
@@ -791,7 +810,8 @@ final class ExtraPlatformRouter {
                 result.append(try PlatformMusicAPI.decode(SongURLData.self, obj))
             case .bodian:
                 guard let ref = item.bodian else { throw MusicProviderError.missingTrack }
-                let resource = try? await BodianMusicAPI.shared.playback(ref, quality: requestedQuality)
+                let resource: BodianMusicAPI.PlaybackResource? = if forDownload { try await BodianMusicAPI.shared.playback(ref, quality: requestedQuality) }
+                               else { try? await BodianMusicAPI.shared.playback(ref, quality: requestedQuality) }
                 try MusicProviderContext.shared.check(ticket)
                 var obj: [String: Any] = [
                     "id": id,
@@ -806,13 +826,15 @@ final class ExtraPlatformRouter {
             case .kugou:
                 let url: String?
                 var actualLevel: String?
+                var isPreview = false
                 var refusal: Error?
                 if item.kugouCloud != nil {
                     url = try await KugouMusicAPI.shared.userCloudURL(song: item)
                 } else {
-                    let resolved = try await KugouMusicAPI.shared.playback(song: item, quality: providerQuality)
+                    let resolved = try await KugouMusicAPI.shared.playback(song: item, quality: providerQuality, allowPreview: !forDownload)
                     url = resolved.result?.url
                     actualLevel = resolved.result?.quality?.rawValue
+                    isPreview = resolved.result?.isPreview == true
                     refusal = resolved.refusal
                 }
                 try MusicProviderContext.shared.check(ticket)
@@ -832,6 +854,7 @@ final class ExtraPlatformRouter {
                 obj["url"] = url
                 obj["type"] = inferredExt
                 obj["level"] = actualLevel
+                if isPreview { obj["freeTrialInfo"] = [String: Int]() }
                 result.append(try PlatformMusicAPI.decode(SongURLData.self, obj))
             case .netease, .qq:
                 throw MusicProviderError.unsupported
@@ -1024,14 +1047,36 @@ final class ExtraPlatformRouter {
         return try PlatformMusicAPI.decode(MusicAPI.CloudResponse.self, payload)
     }
 
+    /// 把各平台自己的错误收敛成下载错误：试听片段 → `.previewOnly`，其余原样上抛。
+    static func offlineFailure(from error: Error) -> Error {
+        if let qishui = error as? QishuiError, case .previewOnly = qishui { return OfflineAudioError.previewOnly }
+        if let bodian = error as? BodianError, case .previewOnly = bodian { return OfflineAudioError.previewOnly }
+        return error
+    }
+
     func downloadResource(track: Track, level: String, accountScope: String) async throws -> OfflineAudioResource {
         restore(track)
         if track.platformSong?.kugouCloud != nil {
-            throw OfflineAudioError.unavailable
+            throw OfflineAudioError.cloudUnsupported
         }
         let provider = track.platformSong?.source ?? activePlatform?.source ?? .netease
+        // 平台侧的「只给试听」要翻译成下载列表里能读懂的失败原因。
+        var response: SongURLData?
+        var lastError: Error = OfflineAudioError.unavailable
+        for candidate in MusicAPI.downloadFallbackLevels(from: level) {
+            try Task.checkCancellation()
+            do {
+                if let result = try await songURLs(ids: [track.id], level: candidate, forDownload: true).first,
+                   result.url != nil, result.freeTrialInfo == nil {
+                    response = result
+                    break
+                }
+            } catch is CancellationError { throw CancellationError() }
+            catch { lastError = Self.offlineFailure(from: error) }
+        }
+        if response == nil { throw lastError }
         guard provider.isExtraPlatform,
-              let resolved = try await songURLs(ids: [track.id], level: level).first,
+              let resolved = response,
               let rawURL = resolved.url,
               let url = URL(string: rawURL) else {
             throw OfflineAudioError.unavailable
@@ -1044,12 +1089,26 @@ final class ExtraPlatformRouter {
             accountScope: accountScope,
             trackID: track.id,
             source: Upstream.tag,
-            quality: level,
+            quality: resolved.level ?? resolved.servedQualityLevel(forRequested: level),
             format: format,
             contentMD5: md5
         )
-        let byteCount = Int64(max(resolved.size, 1))
-        let descriptor = OfflineAudioDescriptor(identity: identity, byteCount: byteCount, duration: duration)
+        let byteCount: Int64
+        if url.isFileURL {
+            byteCount = Int64(try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0)
+        } else if resolved.size > 0 {
+            byteCount = Int64(resolved.size)
+        } else {
+            var request = URLRequest(url: url, timeoutInterval: 6)
+            request.httpMethod = "HEAD"
+            request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+            if let (_, response) = try? await URLSession.shared.data(for: request),
+               let http = response as? HTTPURLResponse, http.statusCode == 200, http.expectedContentLength > 0 {
+                byteCount = http.expectedContentLength
+            } else { byteCount = 1 }
+        }
+        let descriptor = OfflineAudioDescriptor(identity: identity, byteCount: byteCount, duration: duration,
+                                                checksumMD5: resolved.md5?.isEmpty == false ? resolved.md5 : nil)
         return OfflineAudioResource(descriptor: descriptor, url: url)
     }
 
@@ -1257,12 +1316,16 @@ final class ExtraPlatformRouter {
     }
 
     func qishuiSceneTracks(_ scene: QishuiListeningScene) async throws -> [Track] {
-        guard activePlatform == .qishui else { throw MusicProviderError.unsupported }
-        let ticket = MusicProviderContext.shared.ticket
-        let state = QishuiMusicAPI.shared.feedState(.scene(scene))
-        let page = try await QishuiMusicAPI.shared.feedPage(state)
-        try MusicProviderContext.shared.check(ticket)
-        return tracks(page.songs)
+        // 推荐页的多平台板块会以激活账号（可能是网易云/QQ/酷狗）的身份去点汽水磁贴，
+        // 这里不能要求 activePlatform == .qishui，否则跨平台点击直接 unsupported。
+        // 用 ProviderPlatformOverride 借用汽水身份取流，取完再交回播放器。
+        try await ProviderPlatformOverride.run(as: .qishui) {
+            let ticket = MusicProviderContext.shared.ticket
+            let state = QishuiMusicAPI.shared.feedState(.scene(scene))
+            let page = try await QishuiMusicAPI.shared.feedPage(state)
+            try MusicProviderContext.shared.check(ticket)
+            return tracks(page.songs)
+        }
     }
 
     func qishuiDiscoveryRadios() async throws -> [PlaylistSummary] {

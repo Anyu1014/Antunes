@@ -112,22 +112,27 @@ actor OfflineStore {
         guard actualSize >= 4096 else {
             throw OfflineAudioError.incomplete
         }
-        if descriptor.byteCount > 1024 {
-            let minimumExpected = Int64(Double(descriptor.byteCount) * 0.98)
-            guard actualSize >= minimumExpected else { throw OfflineAudioError.incomplete }
-        }
+        try OfflineAudioValidator.verifySize(actual: actualSize, expected: descriptor.byteCount)
         let resolvedDescriptor = OfflineAudioDescriptor(
             identity: descriptor.identity,
             byteCount: actualSize,
-            duration: descriptor.duration
+            duration: descriptor.duration,
+            checksumMD5: descriptor.checksumMD5
         )
         if let existing = try db.record(id: id) {
             guard existing.descriptor.identity == descriptor.identity else { throw OfflineAudioError.changedResource }
             // Removed while it plays: the file goes when playback lets go of it,
             // and this copy has to wait for that.
             guard existing.state != .deleting else { throw OfflineAudioError.busy }
-            if existing.state == .complete { return }
-            record = OfflineAudioRecord(descriptor: resolvedDescriptor, state: existing.state,
+            let saved = audioURL(existing)
+            if existing.state == .complete, FileManager.default.fileExists(atPath: saved.path) {
+                guard existing.descriptor.byteCount == actualSize,
+                      FileManager.default.contentsEqual(atPath: saved.path, andPath: url.path) else {
+                    throw OfflineAudioError.changedResource
+                }
+                return
+            }
+            record = OfflineAudioRecord(descriptor: resolvedDescriptor, state: .missing,
                                         retainedBy: existing.retainedBy, lastPlayed: existing.lastPlayed,
                                         verifiedModificationDate: existing.verifiedModificationDate)
         } else {
@@ -154,6 +159,7 @@ actor OfflineStore {
             // Removal while verifying wins: the file is deleted, not published.
             guard let current = try db.record(id: id), current.state == .verifying else { throw CancellationError() }
             record = current
+            record.measuredQuality = OfflineAudioValidator.measuredQuality(url: staging, bytes: record.descriptor.byteCount) ?? ""
             try FileManager.default.moveItem(at: staging, to: audioURL(record))
             try protect(audioURL(record))
             record.state = .complete
@@ -174,12 +180,25 @@ actor OfflineStore {
         }
     }
 
+    /// A local file always plays before a stream. The download list stays per
+    /// account, but playback may borrow a file another account downloaded;
+    /// `sameLevelOnly` keeps the copy on the level the player would otherwise
+    /// request, so 无损 = SQ and 高解析 = Hi-Res share one level.
     func acquire(accountScope: String, trackID: Int, preferredQuality: String,
-                 allowLowerQuality: Bool = true) throws -> OfflinePlaybackLease? {
+                 allowLowerQuality: Bool = true, sameLevelOnly: Bool = false,
+                 includingOtherAccounts: Bool = false, matchingDuration: TimeInterval? = nil) throws -> OfflinePlaybackLease? {
         let db = try preparedDatabase()
-        let records = try playbackRecords(accountScope: accountScope, trackID: trackID, preferredQuality: preferredQuality)
+        let records = try playbackRecords(accountScope: accountScope, trackID: trackID,
+                                          preferredQuality: preferredQuality,
+                                          includingOtherAccounts: includingOtherAccounts)
         let qualities = AudioQuality.allCases.map(\.rawValue)
+        let requestedLevel = AudioQuality(rawValue: preferredQuality)?.matchingLevel
         for candidate in records {
+            // 跨账号借用时同一首歌的编号在别的平台可能撞上，时长差得多就不是这一首。
+            if let matchingDuration, matchingDuration > 0, candidate.descriptor.identity.accountScope != accountScope,
+               abs(candidate.descriptor.duration - matchingDuration) > 2 { continue }
+            if sameLevelOnly, let requestedLevel,
+               AudioQuality(rawValue: candidate.descriptor.identity.quality)?.matchingLevel != requestedLevel { continue }
             if !allowLowerQuality {
                 guard let requested = qualities.firstIndex(of: preferredQuality),
                       let stored = qualities.firstIndex(of: candidate.descriptor.identity.quality), stored >= requested else { continue }
@@ -189,7 +208,7 @@ actor OfflineStore {
             try db.save(record)
             let token = UUID()
             leases[token] = record.id
-            return OfflinePlaybackLease(token: token, descriptor: record.descriptor, url: audioURL(record))
+            return OfflinePlaybackLease(token: token, descriptor: record.descriptor, url: audioURL(record), measuredQuality: record.measuredQuality)
         }
         return nil
     }
@@ -202,14 +221,20 @@ actor OfflineStore {
         return nil
     }
 
-    private func playbackRecords(accountScope: String, trackID: Int, preferredQuality: String) throws -> [OfflineAudioRecord] {
-        try preparedDatabase().records(scope: accountScope, trackID: trackID)
+    private func playbackRecords(accountScope: String, trackID: Int, preferredQuality: String,
+                                 includingOtherAccounts: Bool = false) throws -> [OfflineAudioRecord] {
+        let candidates = includingOtherAccounts
+            ? try preparedDatabase().allRecords().filter { $0.descriptor.identity.trackID == trackID }
+            : try preparedDatabase().records(scope: accountScope, trackID: trackID)
+        return candidates
             .filter { $0.state == .complete && $0.descriptor.identity.source == Upstream.tag }
             .sorted {
                 let qualities = AudioQuality.allCases.map(\.rawValue)
-                let lhs = $0.descriptor.identity.quality, rhs = $1.descriptor.identity.quality
-                if (lhs == preferredQuality) != (rhs == preferredQuality) { return lhs == preferredQuality }
-                return (qualities.firstIndex(of: lhs) ?? -1) > (qualities.firstIndex(of: rhs) ?? -1)
+                let lhs = $0.descriptor.identity, rhs = $1.descriptor.identity
+                // 本账号优先，其次同档位，最后按档位从高到低。
+                if (lhs.accountScope == accountScope) != (rhs.accountScope == accountScope) { return lhs.accountScope == accountScope }
+                if (lhs.quality == preferredQuality) != (rhs.quality == preferredQuality) { return lhs.quality == preferredQuality }
+                return (qualities.firstIndex(of: lhs.quality) ?? -1) > (qualities.firstIndex(of: rhs.quality) ?? -1)
             }
     }
 
@@ -223,7 +248,11 @@ actor OfflineStore {
             guard values?.fileSize.map(Int64.init) == record.descriptor.byteCount else { throw OfflineAudioError.incomplete }
             if record.verifiedModificationDate == nil || values?.contentModificationDate != record.verifiedModificationDate {
                 try OfflineAudioValidator.validate(url: url, descriptor: record.descriptor)
+                record.measuredQuality = OfflineAudioValidator.measuredQuality(url: url, bytes: record.descriptor.byteCount) ?? ""
                 record.verifiedModificationDate = values?.contentModificationDate
+                try db.save(record)
+            } else if record.measuredQuality == nil {
+                record.measuredQuality = OfflineAudioValidator.measuredQuality(url: url, bytes: record.descriptor.byteCount) ?? ""
                 try db.save(record)
             }
             return record
@@ -252,6 +281,48 @@ actor OfflineStore {
 
     /// Dropping the last owner deletes the file: nothing keeps audio that no
     /// download refers to any more.
+    /// Moves every completed file of `sourceScope` under `targetScope` and
+    /// rewrites its index row, so audio downloaded before login follows the
+    /// account that logs in instead of being stranded in the guest scope.
+    /// Commit the account copy before deleting a guest copy. Existing retention is merged.
+    @discardableResult
+    func adopt(recordsFrom sourceScope: String, into targetScope: String) throws -> Int {
+        guard sourceScope != targetScope else { return 0 }
+        let db = try preparedDatabase()
+        var adopted = 0
+        for record in try db.allRecords() where record.descriptor.identity.accountScope == sourceScope {
+            guard record.state == .complete, !leases.values.contains(record.id) else { continue }
+            let original = record.descriptor
+            let descriptor = OfflineAudioDescriptor(
+                identity: OfflineAudioIdentity(accountScope: targetScope, trackID: original.identity.trackID,
+                                               source: original.identity.source, quality: original.identity.quality,
+                                               format: original.identity.format, contentMD5: original.identity.contentMD5),
+                byteCount: original.byteCount, duration: original.duration, checksumMD5: original.checksumMD5)
+            var moved = try db.record(id: descriptor.identity.id) ?? OfflineAudioRecord(descriptor: descriptor,
+                state: .complete, lastPlayed: record.lastPlayed, measuredQuality: record.measuredQuality)
+            guard moved.state == .complete else { continue }
+            let source = audioURL(record)
+            let destination = audioURL(moved)
+            guard FileManager.default.fileExists(atPath: source.path) else { continue }
+            try makeDirectory(destination.deletingLastPathComponent())
+            if !FileManager.default.fileExists(atPath: destination.path) {
+                try FileManager.default.copyItem(at: source, to: destination)
+                try protect(destination)
+            } else if !FileManager.default.contentsEqual(atPath: source.path, andPath: destination.path) {
+                continue
+            }
+            try OfflineAudioValidator.verifySize(actual: Int64(try destination.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0),
+                                                 expected: descriptor.byteCount)
+            moved.retainedBy.formUnion(record.retainedBy)
+            moved.verifiedModificationDate = try destination.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+            try db.save(moved)
+            try FileManager.default.removeItem(at: source)
+            try db.remove(id: record.id)
+            adopted += 1
+        }
+        return adopted
+    }
+
     func removeRetention(id: String, owner: String) throws {
         let db = try preparedDatabase()
         guard var record = try db.record(id: id) else { return }
@@ -291,7 +362,11 @@ actor OfflineStore {
         var failure: Error?
         for record in records {
             guard !leases.values.contains(record.id), !validating.contains(record.id), !importing.contains(record.id) else { continue }
-            do { try removeFiles(record); removed.append(record.id) }
+            do {
+                try removeFiles(record)
+                removed.append(record.id)
+                OfflineMirror.remove(recordID: record.id)
+            }
             catch { failure = error }
         }
         try db.transaction { for id in removed { try db.remove(id: id) } }
@@ -364,6 +439,13 @@ actor OfflineStore {
             guard id.count == 64, id.allSatisfy({ $0.isASCII && $0.isHexDigit }), try database.record(id: id) == nil else { continue }
             try FileManager.default.removeItem(at: url)
         }
+    }
+
+    /// 已落盘音频的可读路径（镜像到「文件」App 用）。
+    func fileURL(forID id: String) throws -> URL? {
+        guard let record = try preparedDatabase().record(id: id) else { return nil }
+        let url = audioURL(record)
+        return FileManager.default.fileExists(atPath: url.path) ? url : nil
     }
 
     private func audioURL(_ record: OfflineAudioRecord) -> URL {

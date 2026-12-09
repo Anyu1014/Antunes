@@ -46,9 +46,13 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorCompletionService;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Future;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 
 /**
  * Android 端 LX Music 2.0 自定义音源管理器与沙箱运行时（与 iOS / Coda 格式 100% 互通）。
@@ -76,18 +80,23 @@ final class CustomSourceManager {
         final String url;
         final String quality;
         final String scriptName;
+        final String sourcePlatform;
         final boolean isFlac;
-        ResolvedStream(String url, String quality, String scriptName, boolean isFlac) {
+        ResolvedStream(String url, String quality, String scriptName, String sourcePlatform, boolean isFlac) {
             this.url = url;
             this.quality = quality;
             this.scriptName = scriptName;
+            this.sourcePlatform = sourcePlatform;
             this.isFlac = isFlac;
         }
     }
 
+    private final CustomAudioFiles audioFiles = new CustomAudioFiles();
+    private final File audioDirectory;
     private final Context appContext;
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final ExecutorService httpPool = Executors.newCachedThreadPool();
+    private final ExecutorService platformProbes = Executors.newFixedThreadPool(3);
     private final File storeFile;
     private final List<JSONObject> sources = new ArrayList<>();
     private final Map<String, ScriptRuntime> runtimes = new ConcurrentHashMap<>();
@@ -100,6 +109,9 @@ final class CustomSourceManager {
 
     private CustomSourceManager(Context appContext) {
         this.appContext = appContext;
+        audioDirectory = new File(appContext.getCacheDir(), "custom-audio-shared-v1");
+        File[] old = audioDirectory.listFiles();
+        if (old != null) for (File file : old) file.delete();
         File dir = new File(appContext.getFilesDir(), "custom_sources");
         if (!dir.exists()) dir.mkdirs();
         this.storeFile = new File(dir, "sources.json");
@@ -445,7 +457,7 @@ final class CustomSourceManager {
 
         String origin = track.optString("platform", "");
         if (origin.isEmpty()) origin = track.optString("mid", "").isEmpty() ? "netease" : "qq";
-        long durationMs = track.optLong("duration", track.optLong("dt", 0L));
+        long durationMs = sourceDurationMs(track);
 
         for (JSONObject src : enabled) {
             String id = src.optString("id");
@@ -475,13 +487,330 @@ final class CustomSourceManager {
                             boolean isFlac = probe.isFlac || (!probe.isMp4 && (
                                 "lossless".equals(served) || "hires".equals(served)
                                 || "jyeffect".equals(served) || "sky".equals(served) || "jymaster".equals(served)));
-                            return new ResolvedStream(url, served, scriptName, isFlac);
+                            return new ResolvedStream(url, served, scriptName, p, isFlac);
                         } catch (Exception ignored) {}
                     }
                 }
             } catch (Exception ignored) {}
         }
         return null;
+    }
+
+    private record LookupKey(String owner, long session, String origin, long track, String scripts) {}
+    private record MatchKey(LookupKey track, String platform) {}
+    private record CatalogMatch(long checkedAt, JSONObject info) {}
+    private record MenuRow(String sourceId, String sourceName, String platform, String token, String quality) {
+        List<String> key() { return List.of(sourceId, platform, token); }
+        JSONObject json(boolean previous) throws Exception {
+            return new JSONObject().put("sourceID", sourceId).put("sourceName", sourceName).put("platform", platform)
+                    .put("token", token).put("quality", quality).put("previous", previous);
+        }
+    }
+    private record RecentRow(long checkedAt, MenuRow row) {}
+
+    private static final long DISCOVERY_TTL = 10 * 60 * 1000L;
+    private final LinkedHashMap<MatchKey, CatalogMatch> catalogMatches = new LinkedHashMap<>(32, .75f, true);
+    private final LinkedHashMap<LookupKey, List<RecentRow>> recentOptions = new LinkedHashMap<>(32, .75f, true);
+
+    private LookupKey lookupKey(JSONObject track, MusicApi api, QQMusicAuth qqAuth, ExtraPlatformAuth extraAuth) {
+        return new LookupKey(OfflineDownload.owner(api, qqAuth, extraAuth), api.sessionEpoch(),
+                PlaybackSources.originalPlatform(track), track.optLong("id"), audioSourceSignature());
+    }
+
+    private static boolean fresh(long checkedAt, long now) { return now - checkedAt < DISCOVERY_TTL; }
+
+    private synchronized void rememberOptions(LookupKey key, List<ProbeRow> found) {
+        if (found.isEmpty() || key.track() <= 0 || key.scripts().isEmpty()) return;
+        long now = android.os.SystemClock.elapsedRealtime();
+        var rows = new LinkedHashMap<List<String>, RecentRow>();
+        for (var row : found) {
+            var option = row.menuRow();
+            rows.put(option.key(), new RecentRow(now, option));
+        }
+        for (var old : recentOptions.getOrDefault(key, List.of())) {
+            if (fresh(old.checkedAt(), now)) rows.putIfAbsent(old.row().key(), old);
+        }
+        recentOptions.put(key, new ArrayList<>(rows.values()));
+        if (recentOptions.size() > 80) recentOptions.remove(recentOptions.keySet().iterator().next());
+    }
+
+    private synchronized List<MenuRow> previousOptions(LookupKey key) {
+        long now = android.os.SystemClock.elapsedRealtime();
+        List<MenuRow> rows = new ArrayList<>();
+        for (var old : recentOptions.getOrDefault(key, List.of())) {
+            if (fresh(old.checkedAt(), now)) rows.add(old.row());
+        }
+        return rows;
+    }
+
+    JSONArray availableQualities(JSONObject track, MusicApi api, QQMusicAuth qqAuth, ExtraPlatformAuth extraAuth,
+                                 Consumer<JSONObject> onVerified) {
+        LookupKey key = lookupKey(track, api, qqAuth, extraAuth);
+        var found = scanVerified(track, api, qqAuth, extraAuth, key, null, false, row -> {
+            if (!key.equals(lookupKey(track, api, qqAuth, extraAuth))) return;
+            try { onVerified.accept(row.menuRow().json(false)); }
+            catch (Exception ignored) {}
+        });
+        JSONArray qualities = new JSONArray();
+        if (!key.equals(lookupKey(track, api, qqAuth, extraAuth))) return qualities;
+        rememberOptions(key, found);
+        var verifiedNow = new java.util.HashSet<List<String>>();
+        for (var result : found) {
+            var row = result.menuRow();
+            try { if (verifiedNow.add(row.key())) qualities.put(row.json(false)); }
+            catch (Exception ignored) {}
+        }
+        // An empty refresh must not discard probes already verified by the player.
+        for (var row : previousOptions(key)) {
+            try { if (!verifiedNow.contains(row.key())) qualities.put(row.json(true)); }
+            catch (Exception ignored) {}
+        }
+        return qualities;
+    }
+
+    private JSONObject catalogMusicInfo(String platform, JSONObject track, LookupKey key, MusicApi api,
+                                        QQMusicAuth qqAuth, ExtraPlatformAuth extraAuth) {
+        if (key.track() <= 0) return buildMusicInfo(platform, track, key.origin(), api, qqAuth, extraAuth);
+        MatchKey matchKey = new MatchKey(key, platform);
+        synchronized (catalogMatches) {
+            CatalogMatch known = catalogMatches.get(matchKey);
+            if (known != null && fresh(known.checkedAt(), android.os.SystemClock.elapsedRealtime())) return known.info();
+        }
+        JSONObject info = buildMusicInfo(platform, track, key.origin(), api, qqAuth, extraAuth);
+        if (info != null && key.equals(lookupKey(track, api, qqAuth, extraAuth))) {
+            synchronized (catalogMatches) {
+                catalogMatches.put(matchKey, new CatalogMatch(android.os.SystemClock.elapsedRealtime(), info));
+                if (catalogMatches.size() > 240) catalogMatches.remove(catalogMatches.keySet().iterator().next());
+            }
+        }
+        return info;
+    }
+
+    private synchronized String audioSourceSignature() {
+        StringBuilder signature = new StringBuilder();
+        for (JSONObject source : sources) if (source.optBoolean("isEnabled", true))
+            signature.append(source.optString("id")).append(':').append(source.optLong("importedAt")).append(';');
+        return signature.toString();
+    }
+
+    CustomAudioFiles.Lease acquireAudio(JSONObject track, String requested, String owner, ResolvedStream selected,
+                                        MusicApi api, QQMusicAuth qqAuth, ExtraPlatformAuth extraAuth) throws Exception {
+        if (track.has("pc") || !track.optString("kugouCloudAudioId").isEmpty()) throw new IOException("云盘歌曲不使用自定义音源");
+        String quality = MusicApi.normalizeQuality(requested);
+        String scripts = audioSourceSignature();
+        if (scripts.isEmpty()) throw new IOException("暂无启用的自定义音源");
+        var key = new CustomAudioFiles.Key(owner, PlaybackSources.originalPlatform(track), track.getLong("id"), quality, scripts);
+        return audioFiles.acquire(key, selected != null, () -> {
+            requireAudioScope(owner, scripts, api, qqAuth, extraAuth);
+            ResolvedStream first = selected != null ? selected : bestAvailable(track, quality, api, qqAuth, extraAuth);
+            if (first == null) throw new IOException("当前歌曲暂无完整音源");
+            requireAudioScope(owner, scripts, api, qqAuth, extraAuth);
+            try { return fetchAudio(track, quality, first); }
+            catch (IOException invalid) {
+                if (selected != null) throw invalid;
+                requireAudioScope(owner, scripts, api, qqAuth, extraAuth);
+                LookupKey lookup = lookupKey(track, api, qqAuth, extraAuth);
+                var alternatives = scanVerified(track, api, qqAuth, extraAuth, lookup, quality, false, null);
+                rememberOptions(lookup, alternatives);
+                alternatives.sort((a, b) -> Integer.compare(b.rank(), a.rank()));
+                var attempted = new java.util.HashSet<String>();
+                attempted.add(first.url);
+                for (var row : alternatives) {
+                    var candidate = row.candidate();
+                    if (!attempted.add(candidate.stream().url)) continue;
+                    requireAudioScope(owner, scripts, api, qqAuth, extraAuth);
+                    try { return fetchAudio(track, candidate.selectionTier(), candidate.stream()); }
+                    catch (IOException ignored) {}
+                }
+                throw invalid;
+            }
+        });
+    }
+
+    private void requireAudioScope(String owner, String scripts, MusicApi api, QQMusicAuth qqAuth,
+                                   ExtraPlatformAuth extraAuth) throws IOException {
+        if (Thread.currentThread().isInterrupted() || !owner.equals(OfflineDownload.owner(api, qqAuth, extraAuth))
+                || !scripts.equals(audioSourceSignature())) throw new IOException("播放账号或音源已切换");
+    }
+
+    private CustomAudioFiles.Audio fetchAudio(JSONObject track, String tier, ResolvedStream stream) throws IOException {
+        if (!audioDirectory.isDirectory() && !audioDirectory.mkdirs() && !audioDirectory.isDirectory())
+            throw new IOException("音频缓存目录创建失败");
+        File file = File.createTempFile("clip-", ".audio", audioDirectory);
+        HttpURLConnection connection = null;
+        boolean keep = false;
+        try {
+            connection = (HttpURLConnection) new URL(stream.url).openConnection();
+            connection.setConnectTimeout(15000);
+            connection.setReadTimeout(30000);
+            connection.setRequestProperty("Accept-Encoding", "identity");
+            connection.setRequestProperty("User-Agent", "Mozilla/5.0");
+            long bytes = 0, expected = connection.getContentLengthLong();
+            int status = connection.getResponseCode();
+            long limit = 600L * 1024 * 1024;
+            if (expected > limit || (status != 200 && (status != 206 ||
+                    !OfflineDownload.completeRange(connection.getHeaderField("Content-Range"), expected))))
+                throw new IOException("服务端未返回完整音频");
+            try (InputStream in = connection.getInputStream(); FileOutputStream out = new FileOutputStream(file)) {
+                byte[] buffer = new byte[32768];
+                for (int n; (n = in.read(buffer)) != -1; ) {
+                    bytes += n;
+                    if (bytes > limit || Thread.currentThread().isInterrupted()) throw new IOException("音频传输中止");
+                    out.write(buffer, 0, n);
+                }
+                out.getFD().sync();
+            }
+            if (expected > 0 && bytes != expected) throw new IOException("音频下载不完整");
+            String actual = OfflineDownload.verify(file, sourceDurationMs(track));
+            if (MusicApi.qualityTierRank(actual) > MusicApi.qualityTierRank(tier))
+                throw new IOException("实际音质高于所选档位");
+            keep = true;
+            return new CustomAudioFiles.Audio(file, actual, stream.scriptName, stream.sourcePlatform,
+                    "lossless".equals(actual) || "hires".equals(actual));
+        } finally {
+            if (connection != null) connection.disconnect();
+            if (!keep) file.delete();
+        }
+    }
+
+    ResolvedStream bestAvailable(JSONObject track, String ceiling, MusicApi api, QQMusicAuth qqAuth, ExtraPlatformAuth extraAuth) {
+        LookupKey key = lookupKey(track, api, qqAuth, extraAuth);
+        var found = scanVerified(track, api, qqAuth, extraAuth, key, ceiling, true, null);
+        if (!key.equals(lookupKey(track, api, qqAuth, extraAuth))) return null;
+        rememberOptions(key, found);
+        ProbeRow best = null;
+        for (var row : found) {
+            if (best == null || row.rank() > best.rank()) best = row;
+        }
+        return best != null ? best.candidate().stream() : null;
+    }
+
+    private record VerifiedCandidate(ResolvedStream stream, String selectionTier) {}
+    private record ProbeRow(String sourceId, String token, VerifiedCandidate candidate) {
+        int rank() { return customTierRank(candidate.selectionTier()); }
+        MenuRow menuRow() {
+            var stream = candidate.stream();
+            return new MenuRow(sourceId, stream.scriptName, stream.sourcePlatform, token, stream.quality);
+        }
+    }
+
+    private static int customTierRank(String quality) {
+        return MusicApi.QUALITY_LEVELS.size() - 1 - MusicApi.QUALITY_LEVELS.indexOf(MusicApi.normalizeQuality(quality));
+    }
+
+    // The token selects the provider's rendition; the badge only reports what the file verifies.
+    private static String selectionTier(String requested, String measured, boolean isMp4, double bitrate) {
+        if ("jymaster".equals(requested) && "hires".equals(measured)) return requested;
+        if (("sky".equals(requested) || "jyeffect".equals(requested)) &&
+                ("hires".equals(measured) || "lossless".equals(measured) || (isMp4 && bitrate >= 240_000))) return requested;
+        return measured;
+    }
+
+    private record PlatformInfo(String platform, JSONObject info) {}
+
+    private List<ProbeRow> scanVerified(JSONObject track, MusicApi api, QQMusicAuth qqAuth, ExtraPlatformAuth extraAuth,
+                                        LookupKey key, String ceiling, boolean stopAtExact, Consumer<ProbeRow> onVerified) {
+        List<JSONObject> enabled = new ArrayList<>();
+        synchronized (this) {
+            for (JSONObject source : sources) if (source.optBoolean("isEnabled", true)) enabled.add(source);
+        }
+        String origin = key.origin();
+        long duration = sourceDurationMs(track);
+        int maxRank = ceiling == null ? Integer.MAX_VALUE : customTierRank(ceiling);
+        List<ProbeRow> results = new ArrayList<>();
+        for (var source : enabled) {
+            if (Thread.currentThread().isInterrupted()) break;
+            String id = source.optString("id");
+            String name = source.optString("name", "自定义音源");
+            var ready = new ExecutorCompletionService<PlatformInfo>(platformProbes);
+            var tasks = new ArrayList<Future<PlatformInfo>>();
+            try {
+                ScriptRuntime runtime = ensureRuntime(id);
+                for (String platform : candidatePlatforms(origin, runtime.capabilities))
+                    tasks.add(ready.submit(() -> new PlatformInfo(platform, catalogMusicInfo(platform, track, key, api, qqAuth, extraAuth))));
+                // The picker consumes ready matches; playback keeps its priority order. LX requests stay serial per scan.
+                for (var task : tasks) {
+                    PlatformInfo match;
+                    try { match = (onVerified == null ? task : ready.take()).get(); }
+                    catch (ExecutionException failedPlatform) { continue; }
+                    if (match.info() == null) continue;
+                    var rows = probePlatform(runtime, id, name, match.platform(), match.info(), duration,
+                                             maxRank, stopAtExact, onVerified);
+                    results.addAll(rows);
+                    if (stopAtExact && !rows.isEmpty() && rows.get(rows.size()-1).rank() == maxRank)
+                        return results;
+                }
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                break;
+            } catch (Exception ignored) {
+            } finally {
+                for (var task : tasks) if (!task.isDone()) task.cancel(true);
+            }
+        }
+        return results;
+    }
+
+    private static List<ProbeRow> probePlatform(ScriptRuntime runtime, String sourceId, String name, String platform,
+                                                 JSONObject info, long duration, int maxRank, boolean stopAtExact,
+                                                 Consumer<ProbeRow> onVerified) {
+        List<String> declared = runtime.capabilities.get(platform);
+        List<String> tokens = new ArrayList<>();
+        for (String tier : TOKEN_ORDER) {
+            if (declared != null) for (String token : declared) {
+                if (tier.equalsIgnoreCase(token)) { tokens.add(token); break; }
+            }
+        }
+        if (tokens.isEmpty()) tokens.addAll(List.of("128k", "320k", "flac", "flac24bit"));
+        Collections.reverse(tokens);
+        List<ProbeRow> rows = new ArrayList<>();
+        for (String token : tokens) {
+            if (Thread.currentThread().isInterrupted()) break;
+            if (customTierRank(tokenToAntunesQuality(token)) > maxRank) continue;
+            try {
+                String url = runtime.musicUrl(platform, token, info);
+                VerifiedCandidate candidate = verifiedStream(url, duration, token, name, platform);
+                if (candidate == null || customTierRank(candidate.stream().quality) > maxRank) continue;
+                ProbeRow row = new ProbeRow(sourceId, token, candidate);
+                if (row.rank() > maxRank) continue;
+                rows.add(row);
+                if (onVerified != null) onVerified.accept(row);
+                if (stopAtExact && row.rank() == maxRank) break;
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                break;
+            } catch (Exception ignored) {}
+        }
+        return rows;
+    }
+
+    ResolvedStream resolveCandidate(JSONObject track, JSONObject candidate, MusicApi api, QQMusicAuth qqAuth, ExtraPlatformAuth extraAuth) throws Exception {
+        String sourceID = candidate.optString("sourceID"), platform = candidate.optString("platform"), token = candidate.optString("token");
+        JSONObject source = null;
+        synchronized (this) {
+            for (JSONObject item : sources) if (item.optBoolean("isEnabled", true) && sourceID.equals(item.optString("id"))) { source = item; break; }
+        }
+        if (source == null || !TOKEN_ORDER.contains(token.toLowerCase(Locale.ROOT))) return null;
+        ScriptRuntime runtime = ensureRuntime(sourceID);
+        LookupKey key = lookupKey(track, api, qqAuth, extraAuth);
+        if (!candidatePlatforms(key.origin(), runtime.capabilities).contains(platform)) return null;
+        JSONObject info = catalogMusicInfo(platform, track, key, api, qqAuth, extraAuth);
+        if (info == null) return null;
+        String url = runtime.musicUrl(platform, token, info);
+        VerifiedCandidate verified = verifiedStream(url, sourceDurationMs(track), token,
+                source.optString("name", "自定义音源"), platform);
+        if (verified == null || !key.equals(lookupKey(track, api, qqAuth, extraAuth))) return null;
+        rememberOptions(key, List.of(new ProbeRow(sourceID, token, verified)));
+        return verified.stream();
+    }
+
+    private static VerifiedCandidate verifiedStream(String url, long duration, String token, String source, String platform) {
+        ProbeResult probe = probeAudio(url, duration);
+        // 只要求确认是音频；长度未知（chunked / 代理不回报长度）的合法流不能被判死。
+        if (!probe.ok || !probe.codaRecognized) return null;
+        String served = probe.quality != null ? probe.quality : ("320k".equalsIgnoreCase(token) ? "exhigh" : "standard");
+        ResolvedStream stream = new ResolvedStream(url, served, source, platform, probe.isFlac);
+        return new VerifiedCandidate(stream, selectionTier(tokenToAntunesQuality(token), served, probe.isMp4, probe.bps));
     }
 
     private List<String> candidatePlatforms(String origin, Map<String, List<String>> caps) {
@@ -509,7 +838,7 @@ final class CustomSourceManager {
             JSONObject alObj = track.optJSONObject("album");
             if (alObj != null) album = alObj.optString("name", "");
             else album = track.optString("album", "");
-            long dur = track.optLong("duration", track.optLong("dt", 0L));
+            long dur = sourceDurationMs(track);
             JSONObject info = baseMusicInfo(name, artist, album, dur, platform);
 
             if ("wy".equals(platform)) {
@@ -585,6 +914,14 @@ final class CustomSourceManager {
         return null;
     }
 
+    private static long sourceDurationMs(JSONObject track) {
+        long duration = track.optLong("duration");
+        if (duration <= 0) duration = track.optLong("dt", 0L);
+        // 旧队列中的酷狗时长有秒值；脚本 interval 和音频校验都必须接收毫秒。
+        return duration > 0 && duration < 6_000 && "kugou".equals(track.optString("platform"))
+                ? duration * 1_000 : duration;
+    }
+
     private static JSONObject baseMusicInfo(String name, String singer, String album, long durationMs, String source) throws Exception {
         long sec = Math.max(0L, durationMs / 1000L);
         String interval = String.format(Locale.US, "%02d:%02d", sec / 60, sec % 60);
@@ -642,14 +979,25 @@ final class CustomSourceManager {
         List<String> out = new ArrayList<>();
         java.util.Set<String> seen = new java.util.HashSet<>();
         if (declared != null && !declared.isEmpty()) {
+            // 脚本声明的标记大小写不统一（Master / Hires / JYMASTER 都见过），而
+            // tokenToAntunesQuality 是按小写判档的：这里也按小写比对，否则母带档匹配不上，
+            // ladder 直接落到环绕声（表现为「超清母带被降为高清环绕声」）。
+            // 比对用小写，回传给脚本的仍是它自己声明的原样标记。
+            java.util.Map<String, String> canonical = new java.util.HashMap<>();
+            for (String token : declared) {
+                if (token == null) continue;
+                canonical.putIfAbsent(token.toLowerCase(Locale.ROOT), token);
+            }
             for (String tier : ladder) {
                 for (String tok : tierTokens(tier)) {
-                    if (declared.contains(tok) && seen.add(tok)) out.add(tok);
+                    String original = canonical.get(tok);
+                    if (original != null && seen.add(tok)) out.add(original);
                 }
             }
             if (!out.isEmpty()) return out;
             for (String tok : TOKEN_ORDER) {
-                if (declared.contains(tok)) return Collections.singletonList(tok);
+                String original = canonical.get(tok);
+                if (original != null) return Collections.singletonList(original);
             }
             return Collections.singletonList(declared.get(0));
         }
@@ -661,7 +1009,7 @@ final class CustomSourceManager {
         return out;
     }
 
-    private static String tokenToAntunesQuality(String tok) {
+    static String tokenToAntunesQuality(String tok) {
         if (tok == null) return "exhigh";
         String t = tok.toLowerCase(Locale.ROOT);
         if ("128k".equals(t)) return "standard";
@@ -675,12 +1023,17 @@ final class CustomSourceManager {
     }
 
     private static final class ProbeResult {
-        boolean ok, refused, isFlac, isMp4;
+        boolean ok, refused, isFlac, isMp4, codaRecognized;
+        long byteCount;
         double bps;
         String quality, error;
     }
 
     private static ProbeResult probeAudio(String address, long durationMs) {
+        return probeAudio(address, durationMs, true);
+    }
+
+    private static ProbeResult probeAudio(String address, long durationMs, boolean ranged) {
         ProbeResult out = new ProbeResult();
         if (address == null || (!address.startsWith("http://") && !address.startsWith("https://"))) {
             out.refused = true;
@@ -691,12 +1044,17 @@ final class CustomSourceManager {
         try {
             conn = (HttpURLConnection) new URL(address).openConnection();
             conn.setRequestMethod("GET");
-            conn.setConnectTimeout(4500);
-            conn.setReadTimeout(4500);
+            conn.setConnectTimeout(8000);
+            conn.setReadTimeout(8000);
             conn.setInstanceFollowRedirects(true);
             conn.setRequestProperty("User-Agent", "Mozilla/5.0");
-            conn.setRequestProperty("Range", "bytes=0-41");
+            if (ranged) conn.setRequestProperty("Range", "bytes=0-41");
             int code = conn.getResponseCode();
+            if (ranged && (code == 400 || code == 403 || code == 405 || code == 416)) {
+                conn.disconnect();
+                conn = null;
+                return probeAudio(address, durationMs, false);
+            }
             if (code < 200 || code >= 300) {
                 out.refused = code >= 400 && code < 500;
                 out.error = "播放地址已失效（HTTP " + code + "）";
@@ -704,6 +1062,12 @@ final class CustomSourceManager {
             }
             String ct = conn.getContentType();
             if (ct != null && (ct.toLowerCase(Locale.ROOT).contains("text/html") || ct.toLowerCase(Locale.ROOT).contains("application/json"))) {
+                // 部分音源服务器给 Range 请求回落地页，整段请求才是音频；再试一次不带 Range。
+                if (ranged) {
+                    conn.disconnect();
+                    conn = null;
+                    return probeAudio(address, durationMs, false);
+                }
                 out.refused = true;
                 out.error = "返回的不是音频文件";
                 return out;
@@ -744,6 +1108,9 @@ final class CustomSourceManager {
             }
             out.isFlac = isFlac;
             out.isMp4 = isMp4;
+            out.byteCount = total;
+            out.codaRecognized = isFlac || isMp4 || (read >= 3 && header[0] == 'I' && header[1] == 'D' && header[2] == '3')
+                    || (read >= 2 && (header[0] & 0xff) == 0xff && (header[1] & 0xe0) == 0xe0 && (header[1] & 0x06) != 0);
             if (isFlac) {
                 if (read == 42 && (header[4] & 0x7f) == 0 && header[5] == 0 && header[6] == 0 && header[7] == 34) {
                     long info = 0L;
@@ -765,6 +1132,8 @@ final class CustomSourceManager {
             return out;
         } catch (Exception e) {
             out.error = e.getMessage();
+            // 部分音源对 Range 请求直接超时/断流，整段请求却正常；再给一次无 Range 的机会。
+            if (ranged) return probeAudio(address, durationMs, false);
             return out;
         } finally {
             if (conn != null) conn.disconnect();

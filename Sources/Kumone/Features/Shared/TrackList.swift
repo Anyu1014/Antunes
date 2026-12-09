@@ -798,7 +798,6 @@ struct TrackListView: View {
         // transfer elsewhere must not rebuild the whole list.
         if DownloadManager.shared.offlineTracksByID[track.id] != nil { return .playable }
         // With unblock enabled, gray tracks resolve from third-party sources.
-        if SettingsManager.shared.canResolveUnblockedTracks { return .playable }
         return track.playability(
             privilege: privileges[track.id],
             isLoggedIn: account.isLoggedIn,

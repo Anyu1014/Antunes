@@ -1,4 +1,5 @@
 import AVFoundation
+import CryptoKit
 import Foundation
 
 enum OfflineAudioValidator {
@@ -7,34 +8,53 @@ enum OfflineAudioValidator {
     static func validate(url: URL, descriptor: OfflineAudioDescriptor) throws {
         let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize.map(Int64.init) ?? 0
         guard size >= 4096 else { throw OfflineAudioError.incomplete }
-        if descriptor.byteCount > 1024 {
-            let minimumExpected = Int64(Double(descriptor.byteCount) * 0.98)
-            guard size >= minimumExpected else { throw OfflineAudioError.incomplete }
-        }
+        try verifySize(actual: size, expected: descriptor.byteCount)
         try rejectErrorPage(at: url)
+        if let checksum = descriptor.checksumMD5 {
+            let file = try FileHandle(forReadingFrom: url)
+            defer { try? file.close() }
+            var digest = Insecure.MD5()
+            while let chunk = try file.read(upToCount: 256 * 1024), !chunk.isEmpty { digest.update(data: chunk) }
+            let measured = digest.finalize().map { String(format: "%02x", $0) }.joined()
+            guard measured == checksum.lowercased() else { throw OfflineAudioError.checksumMismatch }
+        }
         do {
             let audio = try AVAudioFile(forReading: url)
             guard let buffer = AVAudioPCMBuffer(pcmFormat: audio.processingFormat, frameCapacity: 16_384),
                   audio.processingFormat.sampleRate > 0 else { throw OfflineAudioError.invalidAudio }
+            let declaredFrames = audio.length
             var frames: Int64 = 0
-            // Read at least the opening frames and decode through EOF.
-            // Stop cleanly on frameLength == 0 because VBR MP3 / some FLAC files
-            // report an estimated `length` slightly larger than actual decodable frames.
-            while audio.framePosition < audio.length {
-                let remaining = audio.length - audio.framePosition
+            while audio.framePosition < declaredFrames {
+                let remaining = declaredFrames - audio.framePosition
                 let count = AVAudioFrameCount(min(Int64(buffer.frameCapacity), remaining))
                 guard count > 0 else { break }
                 try audio.read(into: buffer, frameCount: count)
                 if buffer.frameLength == 0 { break }
                 frames += Int64(buffer.frameLength)
             }
-            let duration = Double(frames) / audio.processingFormat.sampleRate
-            guard frames > 0, duration >= 1 else { throw OfflineAudioError.invalidAudio }
-        } catch {
-            // Some valid FLAC/M4A files with non-standard metadata padding fail
-            // ExtAudioFile full-stream reads; fall back to container + audio track check.
-            guard hasValidAudioContainer(at: url) else { throw OfflineAudioError.invalidAudio }
-        }
+            try verifyDuration(actual: Double(frames) / audio.processingFormat.sampleRate,
+                               expected: max(descriptor.duration, Double(declaredFrames) / audio.processingFormat.sampleRate))
+        } catch { throw OfflineAudioError.invalidAudio }
+    }
+
+    static func verifySize(actual: Int64, expected: Int64) throws {
+        if expected > 1024 && actual != expected { throw OfflineAudioError.incomplete }
+    }
+
+    static func verifyDuration(actual: Double, expected: Double) throws {
+        guard actual.isFinite, actual >= 1,
+              expected < 15 || actual >= expected * 0.92 || expected - actual <= 4 else { throw OfflineAudioError.invalidAudio }
+    }
+
+    static func measuredQuality(url: URL, bytes: Int64) -> String? {
+        guard let file = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? file.close() }
+        guard let header = try? file.read(upToCount: 42) else { return nil }
+        if let tier = AudioQualityCheck.flacTier(header: header) { return tier.rawValue }
+        guard let audio = try? AVAudioFile(forReading: url), audio.fileFormat.sampleRate > 0 else { return nil }
+        let duration = Double(audio.length) / audio.fileFormat.sampleRate
+        guard duration > 0 else { return nil }
+        return AudioQualityCheck.localTier(url: url, bitrate: Double(bytes) * 8 / duration, fallback: .standard)?.rawValue
     }
 
     private static func rejectErrorPage(at url: URL) throws {
@@ -51,19 +71,4 @@ enum OfflineAudioValidator {
         }
     }
 
-    private static func hasValidAudioContainer(at url: URL) -> Bool {
-        guard let file = try? FileHandle(forReadingFrom: url) else { return false }
-        defer { try? file.close() }
-        guard let head = try? file.read(upToCount: 16), head.count >= 4 else { return false }
-        let bytes = [UInt8](head)
-        let isFLAC = bytes[0] == 0x66 && bytes[1] == 0x4C && bytes[2] == 0x61 && bytes[3] == 0x43 // fLaC
-        let isID3 = bytes[0] == 0x49 && bytes[1] == 0x44 && bytes[2] == 0x33 // ID3
-        let isMP3Sync = bytes[0] == 0xFF && (bytes[1] & 0xE0) == 0xE0
-        let isMP4 = bytes.count >= 8 && bytes[4] == 0x66 && bytes[5] == 0x74 && bytes[6] == 0x79 && bytes[7] == 0x70 // ftyp
-        let isOGG = bytes[0] == 0x4F && bytes[1] == 0x67 && bytes[2] == 0x67 && bytes[3] == 0x53 // OggS
-        let isRIFF = bytes[0] == 0x52 && bytes[1] == 0x49 && bytes[2] == 0x46 && bytes[3] == 0x46 // RIFF
-        guard isFLAC || isID3 || isMP3Sync || isMP4 || isOGG || isRIFF else { return false }
-        let asset = AVURLAsset(url: url)
-        return asset.isPlayable || !asset.tracks(withMediaType: .audio).isEmpty
-    }
 }

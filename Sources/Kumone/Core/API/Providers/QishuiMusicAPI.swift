@@ -387,7 +387,12 @@ final class QishuiMusicAPI: ObservableObject {
     func profile(sessionID: String, cookie: String? = nil) async throws -> [String: Any] {
         guard Self.validSessionID(sessionID) else { throw QishuiError.expiredLogin }
         let body = try await request(host: .pc, path: "/luna/pc/me", query: ["aid": "386088"], cookie: cookie ?? "sessionid=\(sessionID);")
-        let profile = body["my_info"] as? [String: Any] ?? body["user"] as? [String: Any] ?? body
+        // Same unwrapping order as the Android client: the PC endpoint has
+        // returned the user under `data` as well as at the top level.
+        let root = body["data"] as? [String: Any] ?? body
+        let profile = body["my_info"] as? [String: Any] ?? body["user"] as? [String: Any]
+            ?? root["my_info"] as? [String: Any] ?? root["user"] as? [String: Any]
+            ?? root
         guard !Self.string(profile["id"]).isEmpty else { throw QishuiError.expiredLogin }
         return profile
     }
@@ -517,6 +522,13 @@ final class QishuiMusicAPI: ObservableObject {
             Self.playlist(($0["entity"] as? [String: Any])?["playlist"] as? [String: Any])
         }.filter { seen.insert($0.id).inserted }.prefix(limit))
     }
+
+    /// 「在抖音收藏的音乐」是汽水从抖音同步过来的收藏歌单，不是用户自建：
+    /// 归到「收藏的歌单」，与安卓端 ExtraPlatformAuth 的判定保持一致。
+    static func isDouyinCollected(_ name: String) -> Bool {
+        name.contains("抖音") && (name.contains("收藏") || name.contains("喜欢"))
+    }
+
     func userPlaylists() async throws -> [ProviderPlaylist] {
         guard isLoggedIn else { throw QishuiError.expiredLogin }
         let account = credentials
@@ -529,6 +541,7 @@ final class QishuiMusicAPI: ObservableObject {
             for item in body["playlists"] as? [[String: Any]] ?? [] {
                 if var playlist = Self.playlist(item), let id = playlist.qishui?.playlistID, seen.insert(id).inserted {
                     playlist.ownerID = account["userid"]
+                    playlist.isOwned = !Self.isDouyinCollected(playlist.name)
                     playlists.append(playlist)
                 }
             }
@@ -537,6 +550,32 @@ final class QishuiMusicAPI: ObservableObject {
             guard !cursor.isEmpty, cursors.insert(cursor).inserted, cursors.count < 200 else { throw QishuiError.invalidResponse }
         } while true
     }
+
+    /// Reads one saved account's created playlists with that account's own credentials.
+    /// Never touches the active session.
+    func createdPlaylists(credentials: [String: String], limit: Int = 200) async -> [ProviderPlaylist] {
+        guard credentials["sessionid"] != nil || credentials["sid_tt"] != nil else { return [] }
+        var cursor = "", cursors = Set<String>(), seen = Set<String>(), playlists: [ProviderPlaylist] = []
+        repeat {
+            guard let body = try? await request(host: .pc, path: "/luna/pc/me/playlist", query: [
+                "aid": "386088", "iid": "27960026095955", "version_code": "30020100", "cursor": cursor, "count": "50"
+            ], cookie: Self.accountCookie(credentials)) else { return playlists }
+            for item in body["playlists"] as? [[String: Any]] ?? [] {
+                if var playlist = Self.playlist(item), let id = playlist.qishui?.playlistID, seen.insert(id).inserted {
+                    playlist.ownerID = credentials["userid"]
+                    playlist.isOwned = !Self.isDouyinCollected(playlist.name)
+                    playlists.append(playlist)
+                }
+            }
+            let next = Self.string(body["next_cursor"] ?? body["cursor"])
+            if !Self.boolean(body["has_more"]), next.isEmpty { break }
+            if !cursors.insert(next).inserted { break }
+            cursor = next
+            if playlists.count >= limit { break }
+        } while true
+        return Array(playlists.prefix(limit))
+    }
+
 
     // Protocol: libresoda playlist_edit.rs, 0c6f4df; see qishui-integration.md.
     func createPlaylist(name: String, isPrivate: Bool) async throws -> ProviderPlaylist {
@@ -990,7 +1029,17 @@ final class QishuiMusicAPI: ObservableObject {
     static func number(_ value: Any?) -> Double { (value as? NSNumber)?.doubleValue ?? Double(value as? String ?? "") ?? 0 }
     static func boolean(_ value: Any?) -> Bool { ["1", "true"].contains(string(value).lowercased()) }
     static func imageURL(_ value: Any?) -> String {
-        let raw: String
+        // Douyin-style media objects carry `url_list` (and sometimes nested
+        // arrays) rather than `urls`; both must resolve, or avatars come back
+        // as the bare `uri` path and get dropped by `profileAvatar`.
+        if let list = value as? [Any] {
+            for item in list {
+                let url = imageURL(item)
+                if !url.isEmpty { return url }
+            }
+            return ""
+        }
+        var raw: String
         if let text = value as? String {
             raw = text
         } else if let object = value as? [String: Any] {
@@ -999,14 +1048,18 @@ final class QishuiMusicAPI: ObservableObject {
             if !uri.isEmpty, !template.isEmpty, !uri.contains("://") {
                 return "https://p3-luna.douyinpic.com/img/\(uri)~\(template)-resize:960:960.png"
             }
-            if let urls = object["urls"] as? [String], let first = urls.first(where: { !$0.isEmpty }) {
-                raw = uri.isEmpty || first.contains(uri) || !first.hasSuffix("/") ? first : first + uri
-            } else {
-                raw = string(object["url"] ?? object["uri"])
+            var candidate = imageURL(object["urls"])
+            if candidate.isEmpty { candidate = imageURL(object["url_list"]) }
+            if candidate.isEmpty {
+                candidate = imageURL(object["url"])
+                if candidate.isEmpty { candidate = uri }
             }
+            if !uri.isEmpty, candidate.hasSuffix("/"), !candidate.contains(uri) { candidate += uri }
+            raw = candidate
         } else {
-            raw = (value as? [String])?.first ?? ""
+            raw = ""
         }
+        if raw.hasPrefix("//") { raw = "https:" + raw }
         if raw.contains("douyinpic.com/") {
             return raw.replacingOccurrences(
                 of: #"-resize:(?:[1-5]\d{2}):(?:[1-5]\d{2})"#,

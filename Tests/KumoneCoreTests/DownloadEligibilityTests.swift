@@ -24,7 +24,7 @@ struct DownloadEligibilityTests {
         }
         let full = try MusicAPI.downloadResource(data: response(), track: track, accountScope: "test")
         #expect(full.url.scheme == "https")
-        #expect(throws: OfflineAudioError.unavailable) {
+        #expect(throws: OfflineAudioError.needsMembership) {
             try MusicAPI.downloadResource(data: response(trial: true), track: track, accountScope: "test")
         }
         #expect(throws: OfflineAudioError.unavailable) {

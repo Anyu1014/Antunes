@@ -492,6 +492,22 @@ final class BodianMusicAPI {
         return lists
     }
 
+    /// Reads one saved account's created playlists with that account's own credentials.
+    func createdPlaylists(credentials: [String: String], limit: Int = 200) async -> [ProviderPlaylist] {
+        let uid = Self.string(credentials["userid"])
+        guard !uid.isEmpty else { return [] }
+        let user = [("userId", uid), ("fromUid", uid)]
+        guard let own = try? await data("service/playlist/userCreate", user, account: credentials) else { return [] }
+        var lists: [ProviderPlaylist] = []
+        for row in own["playLists"] as? [[String: Any]] ?? [] {
+            guard var item = Self.playlist(row, source: 5, ownerID: uid) else { continue }
+            item.isOwned = true
+            lists.append(item)
+            if lists.count >= limit { break }
+        }
+        return lists
+    }
+
     func collectedAlbums() async throws -> [ProviderAlbum] {
         let uid = try requireAccount()
         let rows = try await allPages("service/collect/4/list", extra: [("userId", uid), ("fromUid", uid)],

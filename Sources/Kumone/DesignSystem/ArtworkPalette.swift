@@ -5,6 +5,8 @@ enum CollectionGradientStyle: String {
     case soft = "gradient"
     case dimmed = "gradientDimmed"
     case flow = "gradientFlow"
+    /// 横屏歌单的 Cover Flow：封面排成 iPOD 那一排，中间一张正对观众。
+    case coverFlow = "coverFlow"
 }
 
 /// Dominant-color extraction for artwork-driven backgrounds

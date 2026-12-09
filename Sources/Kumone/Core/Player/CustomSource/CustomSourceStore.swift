@@ -60,6 +60,19 @@ final class CustomSourceStore: ObservableObject {
     @Published private(set) var statuses: [String: Status] = [:]
     @Published private(set) var updateNotices: [String: LXScriptRuntime.UpdateNotice] = [:]
     @Published private(set) var latencies: [String: Latency] = [:]
+    /// 播放/取链时脚本自己报的错（典型是 API Key 当日配额用尽），只用于界面标注，不参与失败判定。
+    @Published private(set) var playbackFailures: [String: String] = [:]
+
+    func notePlaybackFailure(id: String, message: String) {
+        let text = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, playbackFailures[id] != text else { return }
+        playbackFailures[id] = text
+    }
+
+    func clearPlaybackFailure(id: String) {
+        guard playbackFailures[id] != nil else { return }
+        playbackFailures[id] = nil
+    }
 
     private var measurements: [String: Task<Void, Never>] = [:]
     private var runtimes: [String: LXScriptRuntime] = [:]
@@ -80,6 +93,10 @@ final class CustomSourceStore: ObservableObject {
 
     var enabledSources: [CustomSource] { sources.filter(\.isEnabled) }
     var hasEnabledSources: Bool { sources.contains(where: \.isEnabled) }
+
+    var selectableQualities: [AudioQuality] {
+        CustomSourceResolver.settingsTiers(capabilities: enabledSources.map(\.capabilities))
+    }
 
     // MARK: - Import
 

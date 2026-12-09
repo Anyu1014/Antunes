@@ -332,12 +332,17 @@ enum MusicAPI {
         let result: [PlaylistSummary]
     }
 
-    static func personalizedPlaylists(limit: Int = 30) async throws -> [PlaylistSummary] {
-        if await ExtraPlatformRouter.shared.activePlatform != nil {
+    /// `provider: .netease` 表示「这条请求一定要走网易云，即使当前激活的是其它平台」——
+    /// 多平台推荐页里的网易云板块用得到（那时 ExtraPlatformRouter 会把请求全导到别的平台）。
+    static func personalizedPlaylists(limit: Int = 30, provider: MusicPlatform? = nil,
+                                      using override: MusicClient? = nil) async throws -> [PlaylistSummary] {
+        if provider != .netease, await ExtraPlatformRouter.shared.activePlatform != nil {
             return try await ExtraPlatformRouter.shared.recommendedPlaylists(limit: limit)
         }
-        return try await eapi(PersonalizedResponse.self, "/personalized/playlist",
-                       ["limit": limit, "total": true, "n": 1000]).result
+        let active = override ?? client
+        let data = try await active.eapi("/personalized/playlist",
+                                         ["limit": limit, "total": true, "n": 1000])
+        return try active.decoded(PersonalizedResponse.self, from: data).result
     }
 
     struct RecommendResourceResponse: Decodable {
@@ -450,12 +455,16 @@ enum MusicAPI {
         let data: Body?
     }
 
-    static func dailyRecommendSongs() async throws -> [Track] {
-        if await ExtraPlatformRouter.shared.activePlatform != nil {
+    static func dailyRecommendSongs(provider: MusicPlatform? = nil,
+                                    using override: MusicClient? = nil) async throws -> [Track] {
+        if provider != .netease, await ExtraPlatformRouter.shared.activePlatform != nil {
             return try await ExtraPlatformRouter.shared.recommendations(fm: false)
         }
-        let resp = try await eapi(RecommendSongsResponse.self, "/v3/discovery/recommend/songs")
-        return resp.data?.dailySongs ?? []
+        // 传入 client 时用它取数：多平台推荐页里的网易云板块、以及激活了别的平台时的
+        // 「保存的网易云账号」，都要靠这个 client 带着 cookie 才能拿到每日推荐。
+        let active = override ?? client
+        let data = try await active.eapi("/v3/discovery/recommend/songs")
+        return try active.decoded(RecommendSongsResponse.self, from: data).data?.dailySongs ?? []
     }
 
     struct RecommendDislikeResponse: Decodable {
@@ -628,8 +637,8 @@ enum MusicAPI {
 
     nonisolated(unsafe) static var knownToplistIDs: Set<Int> = [19_723_756, 3_779_629, 2_884_035, 3_778_678, 60198]
 
-    static func toplists() async throws -> [ToplistItem] {
-        if await ExtraPlatformRouter.shared.activePlatform != nil {
+    static func toplists(provider: MusicPlatform? = nil) async throws -> [ToplistItem] {
+        if provider != .netease, await ExtraPlatformRouter.shared.activePlatform != nil {
             let list = try await ExtraPlatformRouter.shared.topLists()
             for item in list { knownToplistIDs.insert(item.id) }
             return list
@@ -869,12 +878,13 @@ enum MusicAPI {
     /// 无法播放 while a second try a moment later worked (#210). Reading a
     /// playback URL changes nothing, so asking twice is safe.
     static func songURLRetrying(ids: [Int], level: String, using client: MusicClient = .shared,
+                                useActivePlatform: Bool = true,
                                 retryDelay: Duration = .milliseconds(400)) async throws -> [SongURLData] {
         do {
-            return try await songURL(ids: ids, level: level, using: client)
+            return try await songURL(ids: ids, level: level, using: client, useActivePlatform: useActivePlatform)
         } catch where TransientRequestFailure.matches(error) {
             try await Task.sleep(for: retryDelay)
-            return try await songURL(ids: ids, level: level, using: client)
+            return try await songURL(ids: ids, level: level, using: client, useActivePlatform: useActivePlatform)
         }
     }
 
@@ -882,19 +892,197 @@ enum MusicAPI {
     /// An injectable client lets the compatibility probe use an isolated cookie
     /// jar without reading or changing the listener's current login.
     static func songDownloadResource(track: Track, level: String, accountScope: String,
-                                     client: MusicClient = .shared) async throws -> OfflineAudioResource {
+                                     client: MusicClient = .shared, mode: PlaybackSources.Mode? = nil,
+                                     allowsMetered: Bool = true) async throws -> OfflineAudioResource {
+        #if os(iOS)
+        let selectedMode = await MainActor.run { mode ?? PlaybackSources.shared.mode }
+        // 播放档位与下载档位同一档：直接用正在播的那条流，和播放拿到同一份字节。
+        // 播放接口能给的档位（网易云母带）下载接口未必给，复用播放这条流才对得上。
+        // 自定义音源有自己的共享文件通道（见下面 .custom 分支），不在这里重复。
+        if selectedMode != .custom,
+           let shared = await playbackSharedDownloadResource(track: track, level: level, accountScope: accountScope) {
+            return shared
+        }
+        switch selectedMode {
+        case .custom:
+            let tier = AudioQuality(rawValue: level) ?? .exhigh
+            let playbackTier = await MainActor.run { SettingsManager.shared.audioQuality }
+            let sameTier = MusicAPI.playbackFallbackLevels(from: playbackTier.rawValue).first
+                == MusicAPI.playbackFallbackLevels(from: tier.rawValue).first
+            if let file = try await CustomSourceResolver.sharedAudio(track: track, quality: tier, accountScope: accountScope,
+                                                                     createIfMissing: sameTier, allowsMetered: allowsMetered) {
+                return OfflineAudioResource(descriptor: file.descriptor, url: file.url, sharedCustomFile: file)
+            }
+            guard !sameTier, let custom = await customSourceDownloadResource(track: track, level: level, accountScope: accountScope) else {
+                try Task.checkCancellation()
+                throw OfflineAudioError.unavailable
+            }
+            return custom
+        case .accounts:
+            return try await PlayerService.shared.downloadFromMember(track: track, level: level, accountScope: accountScope)
+        case .pathPriority, .qualityPriority, .official:
+            return try await officialDownloadResource(track: track, level: level, accountScope: accountScope, client: client)
+        }
+        #else
+        do {
+            return try await officialDownloadResource(track: track, level: level, accountScope: accountScope, client: client)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            // 官方链路拿不到直链（灰歌、脚本专属源）时开放自定义音源：
+            // 脚本给出的直链一样能离线，落盘仍归当前账号目录。
+            guard let custom = await customSourceDownloadResource(track: track, level: level, accountScope: accountScope) else { throw error }
+            return custom
+        }
+        #endif
+    }
+
+    private static func officialDownloadResource(track: Track, level: String, accountScope: String,
+                                                 client: MusicClient) async throws -> OfflineAudioResource {
         let isQQ = await MainActor.run {
-            QQMusicAuth.shared.isActivePlatform || QQMusicAuth.shared.trackMeta(for: track.id) != nil
+            track.platformSong?.source == .qq || QQMusicAuth.shared.trackMeta(for: track.id) != nil
         }
         if isQQ {
             return try await QQMusicAuth.shared.downloadResource(track: track, level: level, accountScope: accountScope)
         }
         let routedToExtra = await ExtraPlatformRouter.shared.hasSong(track.id)
         if track.platformSong != nil || routedToExtra {
-            return try await ExtraPlatformRouter.shared.downloadResource(track: track, level: level, accountScope: accountScope)
+            let source = track.platformSong?.source.platform
+            let requested = AudioQuality(rawValue: level) ?? .exhigh
+            let tier = source.map { requested.atMost(in: AudioQuality.choices(for: $0)).rawValue } ?? level
+            return try await ExtraPlatformRouter.shared.downloadResource(track: track, level: tier, accountScope: accountScope)
         }
-        let data = try await songDownloadURL(id: track.id, level: level, client: client)
-        return try downloadResource(data: data, track: track, accountScope: accountScope, requestedQuality: level)
+        // 下载也要像播放那样逐档回落：会员到期或该曲没有更高音源时，
+        // 服务端对请求档位回空 url，直接失败会让「无损」用户一夜之间什么都下不了。
+        // 顺序：请求档位 → 依次降低 → 标准。任一档拿到完整音源即用该档记录。
+        var lastError: Error = OfflineAudioError.unavailable
+        // 下载接口有时不报错，而是直接回一条低档的直链（要母带给无损），
+        // 所以这里按「回报档位」验收：低于本轮请求档位的不算成功，先留着当兜底，
+        // 继续往上问播放接口要同一档的直链。
+        var lowerFallback: OfflineAudioResource?
+        for candidate in downloadFallbackLevels(from: level) {
+            let requestedRank = (AudioQuality(rawValue: candidate) ?? .exhigh).qualityRank
+            if let data = try? await songDownloadURL(id: track.id, level: candidate, client: client),
+               let resource = try? downloadResource(data: data, track: track, accountScope: accountScope,
+                                                    requestedQuality: candidate) {
+                let servedRank = (AudioQuality(rawValue: resource.descriptor.identity.quality) ?? .exhigh).qualityRank
+                if servedRank >= requestedRank { return resource }
+                if lowerFallback == nil { lowerFallback = resource }
+            } else {
+                lastError = OfflineAudioError.unavailable
+            }
+            // 下载接口这一档给不了、或偷偷降到别的档：问播放接口要这一档的直链，
+            // 播放能拿到母带，下载就跟着拿母带。
+            if let player = await playerURLDownloadResource(track: track, level: candidate,
+                                                             accountScope: accountScope) {
+                let servedRank = (AudioQuality(rawValue: player.descriptor.identity.quality) ?? .exhigh).qualityRank
+                if servedRank >= requestedRank { return player }
+                if lowerFallback == nil { lowerFallback = player }
+            }
+        }
+        if let lowerFallback { return lowerFallback }
+        throw lastError
+    }
+
+    /// 用已启用的 LX 脚本解析一条可下载直链；identity 里带 accountScope，
+    /// 文件因此落在 `OfflineStore` 的当前账号目录下，切号后互不可见。
+    private static func customSourceDownloadResource(track: Track, level: String, accountScope: String) async -> OfflineAudioResource? {
+        guard !track.isCloud, track.platformSong?.kugouCloud == nil, track.duration > 0,
+              let result = await CustomSourceResolver.bestAvailable(track: track, upTo: AudioQuality(rawValue: level) ?? .exhigh), !Task.isCancelled else { return nil }
+        let identity = OfflineAudioIdentity(
+            accountScope: accountScope, trackID: track.id, source: Upstream.tag,
+            quality: result.quality.rawValue, format: result.format,
+            contentMD5: Data("custom:\(result.sourceID):\(result.platform):\(track.id):\(result.token):\(result.quality.rawValue):\(result.byteCount)".utf8).md5Hex()
+        )
+        let descriptor = OfflineAudioDescriptor(identity: identity, byteCount: result.byteCount, duration: track.duration)
+        do { try descriptor.validate() } catch { return nil }
+        return OfflineAudioResource(descriptor: descriptor, url: result.stream.url)
+    }
+
+    /// 用「播放接口」的直链做下载源。播放能拿到、下载接口拿不到的档位（网易云母带）
+    /// 靠这条兜住：字节从同一条 CDN 拉，档位按播放接口回报的实际档位记录。
+    private static func playerURLDownloadResource(track: Track, level: String,
+                                                 accountScope: String) async -> OfflineAudioResource? {
+        guard track.duration > 0,
+              let data = (try? await songURL(ids: [track.id], level: level))?.first,
+              data.id == track.id, data.code == 200, data.freeTrialInfo == nil,
+              let raw = data.url, let url = URL(string: raw), !url.isFileURL else { return nil }
+        let quality = data.level ?? level
+        guard let format = data.type.flatMap({ OfflineAudioFormat(rawValue: $0.lowercased()) })
+                ?? OfflineAudioFormat(rawValue: url.pathExtension.lowercased()),
+              let byteCount = await remoteByteCount(of: url),
+              byteCount > 4_096, byteCount <= 2_000_000_000 else { return nil }
+        let identity = OfflineAudioIdentity(
+            accountScope: accountScope, trackID: track.id, source: playbackSourceTag,
+            quality: quality, format: format,
+            contentMD5: Data("player:\(track.id):\(quality):\(byteCount):\(url.path)".utf8).md5Hex()
+        )
+        let descriptor = OfflineAudioDescriptor(identity: identity, byteCount: byteCount, duration: track.duration)
+        do { try descriptor.validate() } catch { return nil }
+        return OfflineAudioResource(descriptor: descriptor, url: url)
+    }
+
+    /// 复用播放直链时 identity 的 source 标记（下载失败要据此丢弃快照、回退重新解析）。
+    static let playbackSourceTag = "playback"
+
+    /// 播放档与下载档为同一档位时，把正在播的那条流直接当下载源。
+    /// 播放接口与下载接口对同一档位的授权不同（网易云母带能播、下载只给无损），
+    /// 复用它才能做到「播什么下什么」。拿不到总字节数（分块传输、只给片段）就返回 nil，
+    /// 下载回落到平台下载接口。记录里的档位写实际播到的那一档，不虚标。
+    static func playbackSharedDownloadResource(track: Track, level: String, accountScope: String) async -> OfflineAudioResource? {
+        guard !track.isCloud, track.platformSong?.kugouCloud == nil, track.duration > 0 else { return nil }
+        guard let stream = await MainActor.run(body: { PlayerService.shared.playbackStream(for: track.id) }),
+              !stream.url.isFileURL,
+              let playedRaw = stream.quality, let played = AudioQuality(rawValue: playedRaw),
+              let requested = AudioQuality(rawValue: level),
+              played.qualityRank == requested.qualityRank,
+              let format = OfflineAudioFormat(rawValue: stream.url.pathExtension.lowercased()),
+              let byteCount = await remoteByteCount(of: stream.url),
+              byteCount > 4_096, byteCount <= 2_000_000_000 else { return nil }
+        let identity = OfflineAudioIdentity(
+            accountScope: accountScope, trackID: track.id, source: playbackSourceTag,
+            quality: playedRaw, format: format,
+            contentMD5: Data("playback:\(track.id):\(playedRaw):\(byteCount):\(stream.url.path)".utf8).md5Hex()
+        )
+        let descriptor = OfflineAudioDescriptor(identity: identity, byteCount: byteCount, duration: track.duration)
+        do { try descriptor.validate() } catch { return nil }
+        return OfflineAudioResource(descriptor: descriptor, url: stream.url)
+    }
+
+    /// 只取响应头里的总字节数，不读正文（大文件不能整包拉）。
+    private static func remoteByteCount(of url: URL) async -> Int64? {
+        var head = URLRequest(url: url)
+        head.httpMethod = "HEAD"
+        head.timeoutInterval = 15
+        if let (_, response) = try? await URLSession.shared.data(for: head),
+           let http = response as? HTTPURLResponse,
+           http.statusCode == 200, http.expectedContentLength > 0 {
+            return http.expectedContentLength
+        }
+        var ranged = URLRequest(url: url)
+        ranged.setValue("bytes=0-0", forHTTPHeaderField: "Range")
+        ranged.timeoutInterval = 15
+        guard let (bytes, response) = try? await URLSession.shared.bytes(for: ranged),
+              let http = response as? HTTPURLResponse else { return nil }
+        bytes.task.cancel()
+        if let range = http.value(forHTTPHeaderField: "Content-Range"),
+           let size = range.split(separator: "/").last.flatMap({ Int64($0) }) {
+            return size
+        }
+        if http.statusCode == 200, http.expectedContentLength > 0 { return http.expectedContentLength }
+        return nil
+    }
+
+    static func playbackFallbackLevels(from level: String) -> [String] {
+        let chain = ["jymaster", "sky", "jyeffect", "hires", "lossless", "exhigh", "standard"]
+        let requested = level == "higher" ? "exhigh" : level
+        return Array(chain[(chain.firstIndex(of: requested) ?? chain.count - 2)...])
+    }
+
+    /// 下载用的音质回落链：从请求档位一路降到「标准」。
+    /// 不含 jyeffect/sky/jymaster 这类沉浸声档位——它们对下载没有意义。
+    static func downloadFallbackLevels(from level: String) -> [String] {
+        playbackFallbackLevels(from: level == "higher" ? "exhigh" : level)
     }
 
     static func songDownloadURL(id: Int, level: String, client: MusicClient = .shared) async throws -> SongURLData {
@@ -908,11 +1096,11 @@ enum MusicAPI {
 
     static func downloadResource(data: SongURLData, track: Track, accountScope: String,
                                  requestedQuality: String? = nil) throws -> OfflineAudioResource {
-        guard data.id == track.id, data.code == 200, data.freeTrialInfo == nil,
+        // 试听片段单独报错，列表里能直接显示「需要会员」而不是笼统的不可下载。
+        if data.freeTrialInfo != nil { throw OfflineAudioError.needsMembership }
+        guard data.id == track.id, data.code == 200,
               let md5 = data.md5?.lowercased(),
-              // 服务端会把无损以上的档位一律回成 level=lossless，但下载记的是「请求的档位」，
-              // 否则用户在「我的下载」里永远看到无损。
-              let quality = requestedQuality ?? data.level,
+              let quality = data.level ?? requestedQuality,
               let format = data.type.flatMap({ OfflineAudioFormat(rawValue: $0.lowercased()) }),
               let rawURL = data.url, var components = URLComponents(string: rawURL),
               ["http", "https"].contains(components.scheme?.lowercased() ?? ""),
@@ -930,7 +1118,9 @@ enum MusicAPI {
         guard duration > 0 else { throw OfflineAudioError.unavailable }
         let identity = OfflineAudioIdentity(accountScope: accountScope, trackID: track.id, source: Upstream.tag,
                                             quality: quality, format: format, contentMD5: md5)
-        let descriptor = OfflineAudioDescriptor(identity: identity, byteCount: Int64(data.size), duration: duration)
+        let descriptor = OfflineAudioDescriptor(identity: identity, byteCount: Int64(data.size),
+                                                duration: track.duration > 0 && !track.isCloud ? track.duration : duration,
+                                                checksumMD5: md5)
         try descriptor.validate()
         return OfflineAudioResource(descriptor: descriptor, url: url)
     }
@@ -999,8 +1189,8 @@ enum MusicAPI {
         let albums: [AlbumSummary]
     }
 
-    static func newAlbums(area: String = "ALL", limit: Int = 30, offset: Int = 0) async throws -> [AlbumSummary] {
-        if await ExtraPlatformRouter.shared.activePlatform != nil {
+    static func newAlbums(area: String = "ALL", limit: Int = 30, offset: Int = 0, provider: MusicPlatform? = nil) async throws -> [AlbumSummary] {
+        if provider != .netease, await ExtraPlatformRouter.shared.activePlatform != nil {
             return try await ExtraPlatformRouter.shared.newAlbums(limit: limit, offset: offset)
         }
         return try await eapi(NewAlbumsResponse.self, "/album/new",
@@ -1075,8 +1265,8 @@ enum MusicAPI {
         let list: Body
     }
 
-    static func topArtists(limit: Int = 100) async throws -> [ArtistSummary] {
-        if await ExtraPlatformRouter.shared.activePlatform != nil {
+    static func topArtists(limit: Int = 100, provider: MusicPlatform? = nil) async throws -> [ArtistSummary] {
+        if provider != .netease, await ExtraPlatformRouter.shared.activePlatform != nil {
             return try await ExtraPlatformRouter.shared.topArtists(limit: limit)
         }
         return try await eapi(ToplistArtistResponse.self, "/toplist/artist",
@@ -1180,8 +1370,8 @@ enum MusicAPI {
     /// 热歌榜（3778678）的歌曲，24 首。
     /// 「近期云村热播」「最近的热门歌曲」两个板块的兜底数据源；
     /// `/top/song` 在 eapi 下取不到（服务端回「接口未找到！」），所以走榜单详情。
-    static func hotChartSongs(limit: Int = 24) async throws -> [Track] {
-        if let extra = await ExtraPlatformRouter.shared.activePlatform {
+    static func hotChartSongs(limit: Int = 24, provider: MusicPlatform? = nil) async throws -> [Track] {
+        if provider != .netease, let extra = await ExtraPlatformRouter.shared.activePlatform {
             let tracks = try await ExtraPlatformRouter.shared.recommendations(fm: extra == .qishui)
             return Array(tracks.prefix(limit))
         }

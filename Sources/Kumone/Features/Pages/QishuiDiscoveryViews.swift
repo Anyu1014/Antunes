@@ -132,7 +132,7 @@ final class QishuiHomeViewModel: ObservableObject {
     }
 
     func loadScenes() async {
-        guard ExtraPlatformAuthStore.shared.activePlatform == .qishui else { return }
+        guard ProviderPlatformOverride.effectiveActive == .qishui else { return }
         isLoadingScenes = true
         scenesError = nil
         defer { isLoadingScenes = false }
@@ -145,7 +145,7 @@ final class QishuiHomeViewModel: ObservableObject {
     }
 
     func loadToplists() async {
-        guard ExtraPlatformAuthStore.shared.activePlatform == .qishui else { return }
+        guard ProviderPlatformOverride.effectiveActive == .qishui else { return }
         isLoadingToplists = true
         toplistsError = nil
         defer { isLoadingToplists = false }
@@ -157,7 +157,7 @@ final class QishuiHomeViewModel: ObservableObject {
     }
 
     func loadRadios() async {
-        guard ExtraPlatformAuthStore.shared.activePlatform == .qishui else { return }
+        guard ProviderPlatformOverride.effectiveActive == .qishui else { return }
         isLoadingRadios = true
         radiosError = nil
         defer { isLoadingRadios = false }
@@ -177,11 +177,7 @@ final class QishuiHomeViewModel: ObservableObject {
                 let songs = try await ExtraPlatformRouter.shared.qishuiSceneTracks(scene)
                 guard !songs.isEmpty else { return }
                 activeSceneMode = scene.mode
-                PlayerService.shared.play(
-                    tracks: songs,
-                    source: .none,
-                    context: PlayContext(kind: .fm, id: 0, name: scene.title)
-                )
+                PlayerService.shared.startQishuiScene(scene, initialTracks: songs)
             } catch {
                 if !(error is CancellationError) { scenesError = error.localizedDescription }
             }
@@ -190,18 +186,56 @@ final class QishuiHomeViewModel: ObservableObject {
 }
 
 struct QishuiHomeView: View {
+    /// 内嵌模式：作为「多平台推荐」板块显示时，不自己套 ScrollView 与导航标题。
+    private let embedded: Bool
+
+    init(embedded: Bool = false) {
+        self.embedded = embedded
+    }
+
     @EnvironmentObject private var account: AccountStore
     @EnvironmentObject private var player: PlayerService
     @ObservedObject private var model = QishuiHomeViewModel.shared
     @AppStorage(HomeFeed.hiddenSectionsKey) private var hiddenHomeSections = ""
+    /// 当前平台自己的推荐页也用同一个可折叠标题。
+    @State private var feedCollapsed = false
+    @AppStorage(HomeFeedBlock.blocksKey) private var homeFeedBlocks = ""
+
+    /// 只有还开着别的平台时，才需要给自己的推荐页加标题来区分。
+    private var showsMultiPlatformFeed: Bool { HomeFeedBlock.enabled(homeFeedBlocks).count > 1 }
 
     private func shows(_ key: String) -> Bool {
         isSectionVisible(key, hiddenRaw: hiddenHomeSections)
     }
 
+    /// 内嵌成「多平台推荐」板块时，以汽水音乐自己的身份拉首页数据。
+    private func asSelf<T>(_ body: () async throws -> T) async rethrows -> T {
+        try await ProviderPlatformOverride.run(as: embedded ? .qishui : nil, body)
+    }
+
     var body: some View {
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: Theme.Layout.sectionSpacing) {
+        if embedded {
+            homeContent
+        } else if showsMultiPlatformFeed {
+            // 多平台形态：推荐页就是按设置顺序排的块列表，当前平台也是其中一块。
+            ScrollView { HomeFeedBlocksShelf() }
+                .navigationTitle("推荐")
+                .refreshable {
+                    await asSelf { await model.load(scope: account.offlineScope, force: true) }
+                }
+        } else {
+            ScrollView { homeContent }
+                .navigationTitle("推荐")
+                .refreshable {
+                    await asSelf { await model.load(scope: account.offlineScope, force: true) }
+                }
+        }
+    }
+
+    private var homeContent: some View {
+        LazyVStack(alignment: .leading, spacing: Theme.Layout.sectionSpacing) {
+                // 「多平台推荐」板块：已开启平台的内容（本平台在别人的页面里出现，自己的页面不重复）。
+
                 if shows(ExtraHomeSectionKey.qishuiListeningModes) {
                     listeningModesSection
                 }
@@ -213,48 +247,76 @@ struct QishuiHomeView: View {
                 }
                 PlayerClearanceSpacer()
             }
-            .padding(.top, 12)
-        }
-        .navigationTitle("推荐")
+        .padding(.top, embedded ? 0 : 12)
         .task(id: account.offlineScope ?? "") {
-            await model.load(scope: account.offlineScope)
-        }
-        .refreshable {
-            await model.load(scope: account.offlineScope, force: true)
+            await asSelf { await model.load(scope: account.offlineScope) }
         }
     }
 
     private var listeningModesSection: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        let scenes = model.scenes.isEmpty ? QishuiListeningScene.preferences : model.scenes
+        let rows = 4
+        let columns = max(1, (scenes.count + rows - 1) / rows)
+        return VStack(alignment: .leading, spacing: 12) {
             SectionHeader(title: "听歌模式")
                 .padding(.horizontal, Theme.Layout.contentInset)
 
-            LazyVGrid(
-                columns: [GridItem(.adaptive(minimum: 84, maximum: 120), spacing: 10)],
-                spacing: 10
-            ) {
-                ForEach(model.scenes) { scene in
-                    QishuiListeningModeTile(
-                        title: scene.title,
-                        systemImage: Self.modeSymbol(for: scene.mode),
-                        isSelected: model.activeSceneMode == scene.mode,
-                        isPending: model.pendingSceneMode == scene.mode
-                    ) {
-                        model.playScene(scene)
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(alignment: .top, spacing: 10) {
+                    ForEach(0..<columns, id: \.self) { column in
+                        VStack(spacing: 10) {
+                            ForEach(scenes.dropFirst(column * rows).prefix(rows)) { scene in
+                                ListeningModeCard(
+                                    title: scene.title,
+                                    mode: scene.mode,
+                                    icon: modeIcon(for: scene.mode),
+                                    status: modeStatus(of: scene)
+                                ) {
+                                    model.playScene(scene)
+                                }
+                            }
+                        }
                     }
                 }
+                .padding(.horizontal, Theme.Layout.contentInset)
             }
-            .padding(.horizontal, Theme.Layout.contentInset)
+            #if os(macOS)
+            .task {
+                if modeIcons.isEmpty {
+                    modeIcons = await ListeningModeIcons.thumbnails.value
+                }
+            }
+            #endif
 
-            if let error = model.scenesError, model.scenes.count <= QishuiListeningScene.preferences.count {
+            if let error = model.scenesError {
                 HStack(spacing: 10) {
                     Text(error).font(.footnote).foregroundStyle(.secondary).lineLimit(1)
-                    Button("重试") { Task { await model.loadScenes() } }
+                    Button("重试") { Task { await asSelf { await model.loadScenes() } } }
                         .font(.footnote.weight(.medium))
                 }
                 .padding(.horizontal, Theme.Layout.contentInset)
             }
         }
+    }
+
+    #if os(macOS)
+    @State private var modeIcons: [String: CGImage] = [:]
+    #endif
+
+    private func modeIcon(for mode: String) -> Image {
+        #if os(macOS)
+        ListeningModeIcons.image(for: mode, in: modeIcons)
+        #else
+        ListeningModeIcons.image(for: mode)
+        #endif
+    }
+
+    private func modeStatus(of scene: QishuiListeningScene) -> ListeningModeCard.Status {
+        if model.pendingSceneMode == scene.mode { return .loading }
+        if model.activeSceneMode == scene.mode, player.isFMMode {
+            return .current(isPlaying: player.isPlaying)
+        }
+        return .idle
     }
 
     private var toplistsSection: some View {
@@ -265,7 +327,7 @@ struct QishuiHomeView: View {
             if model.isLoadingToplists && model.toplists.isEmpty {
                 ProgressView().frame(maxWidth: .infinity, minHeight: 120)
             } else if let error = model.toplistsError, model.toplists.isEmpty {
-                ErrorStateView(message: error) { Task { await model.loadToplists() } }
+                ErrorStateView(message: error) { Task { await asSelf { await model.loadToplists() } } }
                     .padding(.horizontal, Theme.Layout.contentInset)
             } else if !model.toplists.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -297,7 +359,7 @@ struct QishuiHomeView: View {
             if model.isLoadingRadios && model.radios.isEmpty {
                 ProgressView().frame(maxWidth: .infinity, minHeight: 120)
             } else if let error = model.radiosError, model.radios.isEmpty {
-                ErrorStateView(message: error) { Task { await model.loadRadios() } }
+                ErrorStateView(message: error) { Task { await asSelf { await model.loadRadios() } } }
                     .padding(.horizontal, Theme.Layout.contentInset)
             } else if model.radios.isEmpty {
                 Text("暂无精选电台")
@@ -323,32 +385,6 @@ struct QishuiHomeView: View {
                     .padding(.horizontal, Theme.Layout.contentInset)
                 }
             }
-        }
-    }
-
-    private static func modeSymbol(for mode: String) -> String {
-        switch mode {
-        case "default": return "sparkles"
-        case "familiar": return "heart.fill"
-        case "fresh": return "leaf.fill"
-        case "bedtime", "sleep": return "moon.stars.fill"
-        case "focus", "library": return "book.fill"
-        case "sport": return "figure.run"
-        case "car_mode", "commute": return "car.fill"
-        case "emo", "breakup": return "cloud.rain.fill"
-        case "dj", "electronic": return "waveform.path.ecg"
-        case "rock": return "guitars.fill"
-        case "rap": return "mic.fill"
-        case "folk", "chinese_style", "cantonese": return "music.quarternote.3"
-        case "chill", "calm", "heal", "lying_flat": return "wind"
-        case "happy", "lucky", "ktv": return "sun.max.fill"
-        case "night_time": return "moon.fill"
-        case "rain": return "cloud.drizzle.fill"
-        case "travel", "beach": return "airplane"
-        case "game": return "gamecontroller.fill"
-        case "non_vocal": return "pianokeys"
-        case "douyin_roam": return "flame.fill"
-        default: return "music.note"
         }
     }
 }
@@ -379,7 +415,7 @@ final class KugouHomeViewModel: ObservableObject {
            !data.playlists.isEmpty || !data.toplists.isEmpty {
             return
         }
-        guard ExtraPlatformAuthStore.shared.activePlatform == .kugou else { return }
+        guard ProviderPlatformOverride.effectiveActive == .kugou else { return }
         isLoading = true
         errorMessage = nil
         defer { isLoading = false }
@@ -397,18 +433,54 @@ final class KugouHomeViewModel: ObservableObject {
 }
 
 struct KugouHomeView: View {
+    /// 内嵌模式：作为「多平台推荐」板块显示时，不自己套 ScrollView 与导航标题。
+    private let embedded: Bool
+
+    init(embedded: Bool = false) {
+        self.embedded = embedded
+    }
+
     @EnvironmentObject private var account: AccountStore
     @EnvironmentObject private var player: PlayerService
     @ObservedObject private var model = KugouHomeViewModel.shared
     @AppStorage(HomeFeed.hiddenSectionsKey) private var hiddenHomeSections = ""
+    /// 当前平台自己的推荐页也用同一个可折叠标题。
+    @State private var feedCollapsed = false
+    @AppStorage(HomeFeedBlock.blocksKey) private var homeFeedBlocks = ""
+
+    /// 只有还开着别的平台时，才需要给自己的推荐页加标题来区分。
+    private var showsMultiPlatformFeed: Bool { HomeFeedBlock.enabled(homeFeedBlocks).count > 1 }
 
     private func shows(_ key: String) -> Bool {
         isSectionVisible(key, hiddenRaw: hiddenHomeSections)
     }
 
+    /// 内嵌成「多平台推荐」板块时，以酷狗音乐自己的身份拉首页数据。
+    private func asSelf<T>(_ body: () async throws -> T) async rethrows -> T {
+        try await ProviderPlatformOverride.run(as: embedded ? .kugou : nil, body)
+    }
+
     var body: some View {
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: Theme.Layout.sectionSpacing) {
+        if embedded {
+            homeContent
+        } else if showsMultiPlatformFeed {
+            // 多平台形态：推荐页就是按设置顺序排的块列表，当前平台也是其中一块。
+            ScrollView { HomeFeedBlocksShelf() }
+                .navigationTitle("推荐")
+                .refreshable {
+                    await asSelf { await model.load(scope: account.offlineScope, force: true) }
+                }
+        } else {
+            ScrollView { homeContent }
+                .navigationTitle("推荐")
+                .refreshable {
+                    await asSelf { await model.load(scope: account.offlineScope, force: true) }
+                }
+        }
+    }
+
+    private var homeContent: some View {
+        LazyVStack(alignment: .leading, spacing: Theme.Layout.sectionSpacing) {
                 if shows(HomeSupplement.daily.rawValue) || shows(HomeSupplement.privateFM.rawValue) {
                     ExtraFeatureShortcutsRow(
                         showsDaily: shows(HomeSupplement.daily.rawValue),
@@ -421,7 +493,7 @@ struct KugouHomeView: View {
                     ProgressView().frame(maxWidth: .infinity, minHeight: 200)
                 } else if let error = model.errorMessage, model.data.playlists.isEmpty && model.data.toplists.isEmpty {
                     ErrorStateView(message: error) {
-                        Task { await model.load(scope: account.offlineScope, force: true) }
+                        Task { await asSelf { await model.load(scope: account.offlineScope, force: true) } }
                     }
                     .padding(.horizontal, Theme.Layout.contentInset)
                 } else {
@@ -452,14 +524,9 @@ struct KugouHomeView: View {
                 }
                 PlayerClearanceSpacer()
             }
-            .padding(.top, 12)
-        }
-        .navigationTitle("推荐")
+        .padding(.top, embedded ? 0 : 12)
         .task(id: account.offlineScope ?? "") {
-            await model.load(scope: account.offlineScope)
-        }
-        .refreshable {
-            await model.load(scope: account.offlineScope, force: true)
+            await asSelf { await model.load(scope: account.offlineScope) }
         }
     }
 }
@@ -629,7 +696,7 @@ final class BodianHomeViewModel: ObservableObject {
            !data.toplists.isEmpty || !data.personalPlaylists.isEmpty || !data.encounterSongs.isEmpty {
             return
         }
-        guard ExtraPlatformAuthStore.shared.activePlatform == .bodian else { return }
+        guard ProviderPlatformOverride.effectiveActive == .bodian else { return }
         isLoading = true
         errorMessage = nil
         defer { isLoading = false }
@@ -647,18 +714,54 @@ final class BodianHomeViewModel: ObservableObject {
 }
 
 struct BodianHomeView: View {
+    /// 内嵌模式：作为「多平台推荐」板块显示时，不自己套 ScrollView 与导航标题。
+    private let embedded: Bool
+
+    init(embedded: Bool = false) {
+        self.embedded = embedded
+    }
+
     @EnvironmentObject private var account: AccountStore
     @EnvironmentObject private var player: PlayerService
     @ObservedObject private var model = BodianHomeViewModel.shared
     @AppStorage(HomeFeed.hiddenSectionsKey) private var hiddenHomeSections = ""
+    /// 当前平台自己的推荐页也用同一个可折叠标题。
+    @State private var feedCollapsed = false
+    @AppStorage(HomeFeedBlock.blocksKey) private var homeFeedBlocks = ""
+
+    /// 只有还开着别的平台时，才需要给自己的推荐页加标题来区分。
+    private var showsMultiPlatformFeed: Bool { HomeFeedBlock.enabled(homeFeedBlocks).count > 1 }
 
     private func shows(_ key: String) -> Bool {
         isSectionVisible(key, hiddenRaw: hiddenHomeSections)
     }
 
+    /// 内嵌成「多平台推荐」板块时，以波点音乐自己的身份拉首页数据。
+    private func asSelf<T>(_ body: () async throws -> T) async rethrows -> T {
+        try await ProviderPlatformOverride.run(as: embedded ? .bodian : nil, body)
+    }
+
     var body: some View {
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: Theme.Layout.sectionSpacing) {
+        if embedded {
+            homeContent
+        } else if showsMultiPlatformFeed {
+            // 多平台形态：推荐页就是按设置顺序排的块列表，当前平台也是其中一块。
+            ScrollView { HomeFeedBlocksShelf() }
+                .navigationTitle("推荐")
+                .refreshable {
+                    await asSelf { await model.load(scope: account.offlineScope, force: true) }
+                }
+        } else {
+            ScrollView { homeContent }
+                .navigationTitle("推荐")
+                .refreshable {
+                    await asSelf { await model.load(scope: account.offlineScope, force: true) }
+                }
+        }
+    }
+
+    private var homeContent: some View {
+        LazyVStack(alignment: .leading, spacing: Theme.Layout.sectionSpacing) {
                 if shows(HomeSupplement.daily.rawValue) || shows(HomeSupplement.privateFM.rawValue) {
                     ExtraFeatureShortcutsRow(
                         showsDaily: shows(HomeSupplement.daily.rawValue),
@@ -671,7 +774,7 @@ struct BodianHomeView: View {
                     ProgressView().frame(maxWidth: .infinity, minHeight: 200)
                 } else if let error = model.errorMessage, model.data.toplists.isEmpty && model.data.encounterSongs.isEmpty {
                     ErrorStateView(message: error) {
-                        Task { await model.load(scope: account.offlineScope, force: true) }
+                        Task { await asSelf { await model.load(scope: account.offlineScope, force: true) } }
                     }
                     .padding(.horizontal, Theme.Layout.contentInset)
                 } else {
@@ -696,14 +799,9 @@ struct BodianHomeView: View {
                 }
                 PlayerClearanceSpacer()
             }
-            .padding(.top, 12)
-        }
-        .navigationTitle("推荐")
+        .padding(.top, embedded ? 0 : 12)
         .task(id: account.offlineScope ?? "") {
-            await model.load(scope: account.offlineScope)
-        }
-        .refreshable {
-            await model.load(scope: account.offlineScope, force: true)
+            await asSelf { await model.load(scope: account.offlineScope) }
         }
     }
 }
@@ -820,7 +918,7 @@ final class QishuiExploreShelfModel: ObservableObject {
 
     func loadMore(reset: Bool = false) async {
         guard reset || (!isLoading && hasMore) else { return }
-        guard ExtraPlatformAuthStore.shared.activePlatform == .qishui else { return }
+        guard ProviderPlatformOverride.effectiveActive == .qishui else { return }
         isLoading = true
         errorMessage = nil
         defer { isLoading = false }
@@ -1245,54 +1343,6 @@ private struct ExtraArtistShelf: View {
                 .padding(.horizontal, Theme.Layout.contentInset)
             }
         }
-    }
-}
-
-private struct QishuiListeningModeTile: View {
-    let title: String
-    let systemImage: String
-    let isSelected: Bool
-    let isPending: Bool
-    let action: () -> Void
-
-    var body: some View {
-        let shape = RoundedRectangle(cornerRadius: Theme.Radius.standard, style: .continuous)
-        let iconTint: Color = isSelected ? .white : Theme.accent
-
-        Button(action: action) {
-            Color.clear
-                .aspectRatio(1, contentMode: .fit)
-                .overlay {
-                    VStack(spacing: 8) {
-                        Group {
-                            if isPending {
-                                ProgressView().controlSize(.small).tint(iconTint)
-                            } else {
-                                Image(systemName: systemImage)
-                                    .font(.system(size: 22, weight: .semibold))
-                                    .foregroundStyle(iconTint)
-                            }
-                        }
-                        .frame(width: 28, height: 28)
-
-                        Text(title)
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(isSelected ? Color.white : .primary)
-                            .multilineTextAlignment(.center)
-                            .lineLimit(2)
-                    }
-                    .padding(8)
-                }
-                .background {
-                    #if os(iOS)
-                    shape.fill(isSelected ? Theme.accent : Color(uiColor: .secondarySystemBackground))
-                    #else
-                    shape.fill(isSelected ? Theme.accent : Color.primary.opacity(0.06))
-                    #endif
-                }
-                .contentShape(shape)
-        }
-        .buttonStyle(.plain)
     }
 }
 

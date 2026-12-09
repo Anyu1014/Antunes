@@ -20,12 +20,17 @@ struct Shelf<Content: View>: View {
     /// leaves the enclosing horizontal ScrollView with nothing to lay out
     /// against and collapses the whole page.
     var rowHeight: CGFloat?
+    /// Optional control pinned to the right of the header (a collapse toggle).
+    var trailing: AnyView?
     @ViewBuilder var content: () -> Content
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Layout.sectionHeaderSpacing) {
-            SectionHeader(title: title, action: seeAll)
-                .padding(.horizontal, Theme.Layout.contentInset)
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                SectionHeader(title: title, action: seeAll)
+                if let trailing { trailing }
+            }
+            .padding(.horizontal, Theme.Layout.contentInset)
             ScrollView(.horizontal, showsIndicators: false) {
                 cards
                     .padding(.vertical, 6)

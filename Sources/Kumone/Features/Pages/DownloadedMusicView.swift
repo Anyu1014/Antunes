@@ -53,14 +53,16 @@ struct DownloadedMusicView: View {
             guard !assets.isEmpty else { continue }
             let rank = AudioQuality.allCases.map(\.rawValue)
             let best = assets.max { lhs, rhs in
-                let l = rank.firstIndex(of: lhs.descriptor.identity.quality) ?? -1
-                let r = rank.firstIndex(of: rhs.descriptor.identity.quality) ?? -1
+                let l = rank.firstIndex(of: lhs.measuredQuality ?? lhs.descriptor.identity.quality) ?? -1
+                let r = rank.firstIndex(of: rhs.measuredQuality ?? rhs.descriptor.identity.quality) ?? -1
                 return l < r
             }
+            guard let best else { continue }
             result[entry.id] = DownloadFacts(
-                bytes: assets.reduce(0) { $0 + $1.descriptor.byteCount },
+                bytes: best.descriptor.byteCount,
                 downloadedAt: assets.compactMap { $0.verifiedModificationDate ?? $0.lastPlayed }.max(),
-                quality: best?.descriptor.identity.quality
+                quality: AudioQuality.confirmedTier(measured: best.measuredQuality,
+                                                    declared: best.descriptor.identity.quality)
             )
         }
         return result
@@ -102,7 +104,7 @@ struct DownloadedMusicView: View {
             }
         } rows: { layout in
             TrackListView(tracks: visible, source: .none, selection: isSelecting ? $selectedIDs : nil,
-                          layout: layout, sizeLabels: sizeLabels)
+                          layout: layout, sizeLabels: sizeLabels(for: visible))
                 .disabled(isRemoving)
                 .padding(.horizontal, Theme.Layout.contentInset - 10)
         } footer: {
@@ -158,15 +160,18 @@ struct DownloadedMusicView: View {
     }
 
     /// 「已下载」每行右侧：占用空间 · 下载档位（档位认不出时只显示空间）。
-    private var sizeLabels: [Int: String] {
+    /// 档位名跟随歌曲所属平台的官方叫法：QQ 曲目显示「臻品母带 2.0」，网易云曲目显示「超清母带」。
+    private func sizeLabels(for tracks: [Track]) -> [Int: String] {
         let facts = self.facts
         var labels: [Int: String] = [:]
-        for (id, bytes) in downloads.downloadedBytes {
-            let size = ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
-            if let quality = facts[id]?.quality, let named = AudioQuality(rawValue: quality)?.displayName {
-                labels[id] = "\(size) · \(named)"
+        for track in tracks {
+            guard let fact = facts[track.id] else { continue }
+            let size = ByteCountFormatter.string(fromByteCount: fact.bytes, countStyle: .file)
+            let platform = track.platformSong.flatMap { MusicPlatform(rawValue: $0.source.rawValue) }
+            if let quality = fact.quality, let tier = AudioQuality(rawValue: quality) {
+                labels[track.id] = "\(size) · \(tier.title(for: platform))"
             } else {
-                labels[id] = size
+                labels[track.id] = size
             }
         }
         return labels

@@ -6,6 +6,11 @@ import UIKit
 
 struct QQPlaylistDetailView: View {
     let playlist: QQMusicAuth.PlaylistSummary
+    /// 非 nil 时表示这是「其他已登录账号」的歌单：曲目用这份凭证读取，
+    /// 不读写当前账号的缓存，也不提供改名/收藏等写操作。
+    var credentialsOverride: [String: String]?
+    var accountUinOverride: String?
+    var ownerNameOverride: String?
     @Environment(\.dismiss) private var dismiss
     @ObservedObject private var qqAuth = QQMusicAuth.shared
     @ObservedObject private var downloads = DownloadManager.shared
@@ -58,12 +63,16 @@ struct QQPlaylistDetailView: View {
         effectiveDirID == 201 || qqAuth.likedPlaylist?.id == playlist.id
     }
 
+    /// 其他账号的歌单只读（即便 id 恰好和当前账号的歌单重名）。
+    private var isOtherAccountPlaylist: Bool { credentialsOverride != nil }
+
     private var isOwnPlaylist: Bool {
-        effectiveDirID > 0
+        !isOtherAccountPlaylist && effectiveDirID > 0
     }
 
     private var creatorDisplayName: String {
-        isOwnPlaylist ? (qqAuth.nickname.isEmpty ? "QQ 音乐" : qqAuth.nickname) : "QQ 音乐"
+        if let ownerNameOverride, !ownerNameOverride.isEmpty { return ownerNameOverride }
+        return isOwnPlaylist ? (qqAuth.nickname.isEmpty ? "QQ 音乐" : qqAuth.nickname) : "QQ 音乐"
     }
 
     private var countAndPlayText: String {
@@ -192,6 +201,11 @@ struct QQPlaylistDetailView: View {
             editSheetContent
         }
         .task(id: playlist.id) {
+            if isOtherAccountPlaylist {
+                // 别的账号的歌单不进本机 QQ 缓存，直接按凭证拉一次。
+                await load()
+                return
+            }
             isSubscribed = qqAuth.collectedPlaylists.contains { $0.id == playlist.id }
             if let cached = qqAuth.cachedPlaylistDetail(id: cacheKey) {
                 tracks = cached.tracks
@@ -407,7 +421,7 @@ struct QQPlaylistDetailView: View {
 
     private var compactHero: some View {
         let trimmedDesc = descriptionText.trimmingCharacters(in: .whitespacesAndNewlines)
-        let needsDescription = isOwnPlaylist && trimmedDesc.isEmpty
+        let needsDescription = isOwnPlaylist && !isOtherAccountPlaylist && trimmedDesc.isEmpty
         return VStack(alignment: .leading, spacing: 14) {
             HStack(alignment: .top, spacing: 14) {
                 CachedAsyncImage(url: URL(string: effectiveCoverURL), animated: false) {
@@ -496,19 +510,8 @@ struct QQPlaylistDetailView: View {
 
                     downloadButton(compact: true)
 
-                    if isLikedPlaylist {
-                        Button {
-                            startHeartbeat()
-                        } label: {
-                            Image(systemName: "heart.circle.fill")
-                                .font(.system(size: 18))
-                                .foregroundStyle(Theme.heartColor)
-                                .frame(width: 38, height: 38)
-                                .background(.primary.opacity(0.06), in: Circle())
-                        }
-                        .buttonStyle(.pressable)
-                        .accessibilityLabel("心动模式")
-                    } else if !isOwnPlaylist && !playlist.isToplist {
+                    // 心动模式只在网易云的喜欢歌单里提供，QQ 的喜欢歌单不再给这个入口。
+                    if !isLikedPlaylist, !isOwnPlaylist, !isOtherAccountPlaylist, !playlist.isToplist {
                         Button { toggleFavorite() } label: {
                             Image(systemName: isSubscribed ? "star.fill" : "star")
                                 .font(.system(size: 15, weight: .semibold))
@@ -647,18 +650,6 @@ struct QQPlaylistDetailView: View {
                 ToastCenter.shared.show("已收藏 \(picked.count) 首")
             } catch {
                 ToastCenter.shared.show(error.localizedDescription)
-            }
-        }
-    }
-
-    private func startHeartbeat() {
-        Task {
-            let fmTracks = await qqAuth.fetchFMTracks()
-            if !fmTracks.isEmpty {
-                player.play(tracks: fmTracks, source: .none)
-                ToastCenter.shared.show("已开启心动模式")
-            } else {
-                ToastCenter.shared.show("心动模式暂时不可用")
             }
         }
     }
@@ -833,6 +824,14 @@ struct QQPlaylistDetailView: View {
     private func load() async {
         if tracks.isEmpty { isLoading = true }
         errorMessage = nil
+        if let credentialsOverride {
+            let uin = accountUinOverride ?? ""
+            let loaded = await qqAuth.playlistTracks(dissid: playlist.id, credentials: credentialsOverride, uin: uin)
+            tracks = loaded
+            isLoading = false
+            if loaded.isEmpty { errorMessage = "无法读取这个歌单（账号凭证可能已失效）" }
+            return
+        }
         do {
             let detail = playlist.isToplist
                 ? try await qqAuth.fetchToplistDetail(topId: playlist.id)

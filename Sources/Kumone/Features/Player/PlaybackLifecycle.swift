@@ -5,7 +5,14 @@ struct PlaybackLifecycle: ViewModifier {
 
     func body(content: Content) -> some View {
         content
-            .task { await SyncService.shared.start() }
+            .task {
+                await SyncService.shared.start()
+                #if os(iOS)
+                // 冷启动只跑这一次：设置里开了自动续播才出声（见
+                // `PlayerService.autoResumeOnLaunchIfNeeded`）。
+                PlayerService.shared.autoResumeOnLaunchIfNeeded()
+                #endif
+            }
             #if os(macOS)
             .onChange(of: scenePhase) { _, phase in
                 PlayerService.shared.checkpointPlayback()

@@ -150,6 +150,38 @@ final class QQMusicAuth {
         return savedAccounts.length();
     }
 
+    /** 登录数据搬运：已保存账号的原始记录（含加密库里的凭证），不改激活账号。 */
+    synchronized JSONArray savedLoginRecords() throws JSONException {
+        return new JSONArray(savedAccounts.toString());
+    }
+
+    /** 只补新账号，写回时沿用当前激活的 uin。 */
+    synchronized int importLoginRecords(JSONArray incoming) throws Exception {
+        if (incoming == null || incoming.length() == 0) return 0;
+        JSONArray next = new JSONArray(savedAccounts.toString());
+        Set<String> existing = new HashSet<>();
+        for (int i = 0; i < next.length(); i++) {
+            JSONObject rec = next.optJSONObject(i);
+            if (rec != null) existing.add(rec.optString("uin", ""));
+        }
+        int added = 0;
+        for (int i = 0; i < incoming.length(); i++) {
+            JSONObject row = incoming.optJSONObject(i);
+            if (row == null) continue;
+            JSONObject cookies = row.optJSONObject("cookies");
+            String uin = row.optString("uin", "");
+            if (uin.isEmpty() || cookies == null || !hasCredential(cookies) || !existing.add(uin)) continue;
+            next.put(new JSONObject().put("uin", uin)
+                .put("nickname", row.optString("nickname"))
+                .put("vipBadge", row.optString("vipBadge", ""))
+                .put("avatarUrl", row.optString("avatarUrl", ""))
+                .put("cookies", cookies));
+            added++;
+        }
+        if (added > 0) commit(next, activeUin);
+        return added;
+    }
+
     synchronized boolean isLoggedIn() {
         JSONObject rec = findRecord(activeUin);
         if (rec == null) return false;
@@ -193,6 +225,11 @@ final class QQMusicAuth {
             JSONObject rec = savedAccounts.getJSONObject(i);
             String u = rec.optString("uin", "");
             String nick = rec.optString("nickname", "");
+            // cookies 里没有任何可用凭证（qm_keyst / musickey / skey…）就是登录已过期。
+            JSONObject jar = rec.optJSONObject("cookies");
+            boolean expired = jar == null || !hasCredential(jar);
+            if (expired) AccountSessionHealth.markExpired(appContext, "qq", u);
+            else AccountSessionHealth.clearExpired(appContext, "qq", u);
             out.put(new JSONObject()
                 .put("id", u)
                 .put("uin", u)
@@ -200,6 +237,7 @@ final class QQMusicAuth {
                 .put("vipBadge", rec.optString("vipBadge", ""))
                 .put("avatarUrl", rec.optString("avatarUrl", ""))
                 .put("active", !activeUin.isEmpty() && activeUin.equals(u))
+                .put("sessionExpired", expired)
                 .put("platform", "qq"));
         }
         return out;
@@ -337,6 +375,7 @@ final class QQMusicAuth {
             if (rec == null) throw new IOException("未找到已保存的 QQ 音乐账号");
             targetCookies = rec.optJSONObject("cookies");
             if (targetCookies == null || extractIdentity(targetCookies).isEmpty() || !hasCredential(targetCookies)) {
+                AccountSessionHealth.markExpired(appContext, "qq", targetUin);
                 throw new IOException("该 QQ 音乐账号登录已失效，请重新登录");
             }
         }
@@ -360,6 +399,7 @@ final class QQMusicAuth {
             if (!found) throw new IOException("未找到已保存的 QQ 音乐账号");
             commit(next, targetUin);
         }
+        AccountSessionHealth.clearExpired(appContext, "qq", targetUin);
         return status();
     }
 
@@ -1344,17 +1384,184 @@ final class QQMusicAuth {
             .put("collectedPlaylists", buckets.collected);
     }
 
+    /** 可参与「展示其他已登录账号的歌单」的 QQ 账号清单（不含当前激活 uin）。 */
+    synchronized JSONArray otherAccountScopes() throws Exception {
+        JSONArray out = new JSONArray();
+        for (int i = 0; i < savedAccounts.length(); i++) {
+            JSONObject rec = savedAccounts.optJSONObject(i);
+            if (rec == null) continue;
+            String uin = rec.optString("uin", "");
+            JSONObject cookies = rec.optJSONObject("cookies");
+            if (uin.isEmpty() || uin.equals(activeUin) || cookies == null || !hasCredential(cookies)) continue;
+            String nick = rec.optString("nickname", "");
+            out.put(new JSONObject().put("platform", "qq").put("accountId", uin)
+                .put("scope", "qq:" + uin)
+                .put("nickname", nick.isEmpty() ? defaultNickname(uin) : nick));
+        }
+        return out;
+    }
+
+    /**
+     * 其他 QQ 账号「创建的歌单」：用该记录自己的 cookies 走 musicu GetUserPlaylist(order=1)，
+     * 全程只读，不切换也不读取全局激活账号。
+     *
+     * @param skipScopes 形如 qq:12345 的作用域，命中后连请求都不发。
+     */
+    synchronized JSONArray otherAccountPlaylists(java.util.Set<String> skipScopes) throws Exception {
+        JSONArray out = new JSONArray();
+        for (int i = 0; i < savedAccounts.length(); i++) {
+            JSONObject rec = savedAccounts.optJSONObject(i);
+            if (rec == null) continue;
+            String uin = rec.optString("uin", "");
+            JSONObject cookies = rec.optJSONObject("cookies");
+            if (uin.isEmpty() || uin.equals(activeUin) || cookies == null || !hasCredential(cookies)) continue;
+            if (skipScopes != null && skipScopes.contains("qq:" + uin)) continue;
+            try {
+                for (int j = 0; j < 1; j++) {
+                    JSONObject created = createdPlaylistsFor(uin, cookies);
+                    JSONArray list = created.optJSONArray("playlists");
+                    if (list == null) continue;
+                    for (int k = 0; k < list.length(); k++) {
+                        JSONObject pl = list.optJSONObject(k);
+                        if (pl == null) continue;
+                        String pid = pl.optString("dissid", "");
+                        if (pid.isEmpty()) continue;
+                        out.put(new JSONObject()
+                            .put("platform", "qq")
+                            .put("accountId", uin)
+                            .put("name", pl.optString("dissname", ""))
+                            .put("trackCount", pl.optInt("songnum", 0))
+                            .put("coverUrl", pl.optString("logo", ""))
+                            .put("playlistId", pid));
+                    }
+                }
+            } catch (Exception ignored) {}
+        }
+        return out;
+    }
+
+    /** 单个 QQ 账号的「创建的歌单」原始条目（dissid/dissname/logo/songnum）。 */
+    private JSONObject createdPlaylistsFor(String uin, JSONObject cookies) throws Exception {
+        long numericUin = 0L;
+        try { numericUin = Long.parseLong(uin); } catch (Exception ignored) {}
+        JSONObject comm = new JSONObject()
+            .put("ct", 24)
+            .put("cv", 0)
+            .put("uin", numericUin)
+            .put("qq", uin)
+            .put("platform", "yqq")
+            .put("tmeLoginType", loginType(cookies))
+            .put("format", "json");
+        String key = loginKey(cookies);
+        if (!key.isEmpty()) comm.put("authst", key);
+        JSONObject payload = new JSONObject()
+            .put("comm", comm)
+            .put("req_1", new JSONObject()
+                .put("module", "music.musichallSong.PlayListDataServer")
+                .put("method", "GetUserPlaylist")
+                .put("param", new JSONObject()
+                    .put("uin", numericUin)
+                    .put("sin", 0)
+                    .put("size", 100)
+                    .put("order", 1)));
+        String cookieHeader = playlistCookieHeader(cookies);
+        if (cookieHeader.isEmpty()) cookieHeader = buildCookieHeader(cookies);
+        // 主路径：web 端「我的歌单」接口。它吃 userid + 该账号自己的 Cookie，
+        // 在账号非激活（甚至当前没有 QQ 登录态）时也能取，musicu 的 GetUserPlaylist
+        // 对这种「拿自己的票据查自己」会回 500003/860100001，所以只作为兜底。
+        List<String> headers = new ArrayList<>();
+        if (!cookieHeader.isEmpty()) headers.add(cookieHeader);
+        String built = buildCookieHeader(cookies);
+        if (!built.isEmpty() && !built.equals(cookieHeader)) headers.add(built);
+        int gtk = calcGtk(cookies);
+        JSONArray playlists = new JSONArray();
+        JSONArray list = null;
+        for (String header : headers) {
+            String homeUrl = "https://c.y.qq.com/rsc/fcgi-bin/fcg_get_profile_homepage.fcg?cid=205360838&userid="
+                + uin + "&reqfrom=1&g_tk=" + gtk + "&loginUin=" + uin
+                + "&hostUin=0&format=json&inCharset=utf8&outCharset=utf-8&notice=0&platform=yqq.json&needNewCode=0";
+            JSONObject home = httpGetJson(homeUrl, header, "https://y.qq.com/portal/profile.html");
+            JSONObject data = home != null && home.optInt("code", -1) == 0 ? home.optJSONObject("data") : null;
+            JSONObject mydiss = data != null ? data.optJSONObject("mydiss") : null;
+            list = mydiss != null ? mydiss.optJSONArray("list") : null;
+            if (list != null && list.length() > 0) break;
+            String createdUrl = "https://c.y.qq.com/rsc/fcgi-bin/fcg_user_created_diss?hostUin=0&hostuin="
+                + uin + "&sin=0&size=200&g_tk=" + gtk + "&loginUin=" + uin
+                + "&format=json&inCharset=utf8&outCharset=utf-8&notice=0&platform=yqq.json&needNewCode=0";
+            JSONObject createdRes = httpGetJson(createdUrl, header, "https://y.qq.com/portal/profile.html");
+            JSONObject cData = createdRes != null ? createdRes.optJSONObject("data") : null;
+            list = cData != null ? cData.optJSONArray("disslist") : null;
+            if (list != null && list.length() > 0) break;
+        }
+        if (list == null || list.length() == 0) {
+            for (String header : headers) {
+                list = extractPlaylistArray(postMusicuRaw(payload, header, API_UA));
+                if (list != null && list.length() > 0) break;
+            }
+        }
+        if (list != null) {
+            for (int i = 0; i < list.length(); i++) {
+                JSONObject row = list.optJSONObject(i);
+                if (row == null) continue;
+                // fcg_user_created_diss 的字段是 tid / diss_name / diss_cover / song_cnt；
+                // fcg_get_profile_homepage 的 mydiss.list 才是 dissid / dissname / logo / songnum。
+                // 两套都要认，否则名字和封面会是空的，列表只剩「未命名歌单」。
+                String dissid = row.optString("dissid",
+                    row.optString("tid", row.optString("diss_id", row.optString("id", ""))));
+                if (dissid.isEmpty() || dissid.equals("0")) continue;
+                int dirid = row.optInt("dirid", row.optInt("dirId", 0));
+                String name = row.optString("diss_name",
+                    row.optString("dissname",
+                    row.optString("dir_name",
+                    row.optString("dirName", row.optString("name", row.optString("title", ""))))));
+                name = unescapeHtml(name).trim();
+                // QZone 背景音乐不是歌单，web 端也会给一条 dirid=205、tid=0 的空条目。
+                if (dirid == 205 || name.contains("QZone") || name.contains("空间背景音乐") || name.contains("背景音乐")) continue;
+                if (name.isEmpty()) continue;
+                int songnum = row.optInt("song_cnt",
+                    row.optInt("songnum", row.optInt("songNum", row.optInt("num0", row.optInt("total_song_num", 0)))));
+                if (songnum <= 0) {
+                    // web 版把曲目数写在 subtitle 里，形如「332首    1.5万次播放」。
+                    java.util.regex.Matcher m = java.util.regex.Pattern.compile("(\\d+)\\s*首").matcher(row.optString("subtitle", ""));
+                    if (m.find()) try { songnum = Integer.parseInt(m.group(1)); } catch (Exception ignored) {}
+                }
+                String cover = row.optString("diss_cover",
+                    row.optString("logo", row.optString("picurl",
+                    row.optString("cover", row.optString("dir_pic_url", "")))));
+                playlists.put(new JSONObject()
+                    .put("dissid", dissid)
+                    .put("dissname", name)
+                    .put("logo", cover)
+                    .put("songnum", songnum));
+            }
+        }
+        return new JSONObject().put("playlists", playlists);
+    }
+
     JSONObject fetchPlaylistDetail(String dissid) throws Exception {
+        return fetchPlaylistDetail(dissid, "");
+    }
+
+    /** accountUin 非空时用那个账号自己的 cookies 只读拉取，不切会话、不改激活账号。 */
+    JSONObject fetchPlaylistDetail(String dissid, String accountUin) throws Exception {
         String currentUin;
         JSONObject activeCookies;
         String cookieHeader;
         synchronized (this) {
-            if (!isLoggedIn()) throw new IOException("请先登录 QQ 音乐");
-            currentUin = activeUin;
-            JSONObject rec = findRecord(activeUin);
+            String target = accountUin == null ? "" : accountUin.trim();
+            JSONObject rec;
+            if (!target.isEmpty()) {
+                rec = findRecord(target);
+                if (rec == null || !hasCredential(rec.optJSONObject("cookies"))) throw new IOException("QQ 音乐账号已失效，请重新登录");
+                currentUin = target;
+            } else {
+                if (!isLoggedIn()) throw new IOException("请先登录 QQ 音乐");
+                currentUin = activeUin;
+                rec = findRecord(activeUin);
+            }
             activeCookies = rec != null ? rec.optJSONObject("cookies") : null;
             cookieHeader = activeCookies != null ? playlistCookieHeader(activeCookies) : "";
-            if (cookieHeader.isEmpty()) cookieHeader = cookieHeader();
+            if (cookieHeader.isEmpty()) cookieHeader = activeCookies != null ? buildCookieHeader(activeCookies) : cookieHeader();
         }
         String url = "https://c.y.qq.com/qzone/fcg-bin/fcg_ucc_getcdinfo_byids_cp.fcg?type=1&json=1&utf8=1&onlysong=0&new_format=1&disstid="
             + dissid + "&loginUin=" + (currentUin.isEmpty() ? "0" : currentUin)
@@ -1563,6 +1770,7 @@ final class QQMusicAuth {
         } else if ("jymaster".equals(preferredQuality)) {
             tiers = new String[][]{
                 {"AI00", "flac", "jymaster"},
+                {"Q000", "flac", "sky"},
                 {"RS01", "flac", "hires"},
                 {"F000", "flac", "lossless"},
                 {"M800", "mp3", "exhigh"},

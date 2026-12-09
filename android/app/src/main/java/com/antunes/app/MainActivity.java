@@ -33,9 +33,11 @@ public class MainActivity extends Activity {
     private Object backInvokedCallback;
     private static final int PLAYLIST_COVER_REQUEST=42;
     private static final int CUSTOM_SOURCE_PICK_REQUEST=43;
+    private static final int LYRIC_FONT_REQUEST=44;
     private String coverPickerRequest;
     private long coverPickerSession;
     private String customSourcePickerRequest;
+    private String lyricFontRequest;
     final BroadcastReceiver playback=new BroadcastReceiver(){public void onReceive(Context c,Intent i){emitState();}};
     @Override public void onCreate(Bundle saved){
         super.onCreate(saved);
@@ -186,12 +188,28 @@ public class MainActivity extends Activity {
         try{JSONObject result=new JSONObject().put("id",id).put("data",data==null?JSONObject.NULL:data).put("error",error==null?JSONObject.NULL:error);evaluate("window.dispatchEvent(new CustomEvent('native-reply',{detail:"+result+"}));");}catch(JSONException ignored){}
     }
     void evaluate(String js){ui.post(()->{if(!destroyed&&web!=null)web.evaluateJavascript(js,null);});}
+    /** 剪贴板当前文本；不可读或为空时返回空串。 */
+    String clipboardText(){
+        ClipboardManager clipboard=(ClipboardManager)getSystemService(CLIPBOARD_SERVICE);
+        if(clipboard==null||!clipboard.hasPrimaryClip())return "";
+        ClipData clip=clipboard.getPrimaryClip();
+        if(clip==null||clip.getItemCount()==0)return "";
+        CharSequence text=clip.getItemAt(0).coerceToText(this);
+        return text==null?"":text.toString().trim();
+    }
     void emitState(){PlaybackService s=PlaybackService.current;if(s!=null)evaluate("window.dispatchEvent(new CustomEvent('playback',{detail:"+s.state()+"}));");}
     final Runnable tick=new Runnable(){public void run(){if(destroyed)return;emitState();ui.postDelayed(this,500);}};
     class Bridge{
         @JavascriptInterface public void call(String id,String operation,String raw){
             if(destroyed||id==null||operation==null||raw==null||id.length()>100||raw.length()>2*1024*1024)return;
             final long requestSession=api.sessionEpoch();
+            if (Set.of("switchAccount","logout","loginImport","qqSwitchAccount","qqLogout","qqCookieLogin",
+                    "extraSwitchAccount","extraLogout","extraCookieLogin").contains(operation)) downloadAccountRevision.incrementAndGet();
+            final long requestDownloadRevision = downloadAccountRevision.get();
+            final boolean isDownload = "download".equals(operation);
+            final String requestDownloadOwner = (isDownload || "deleteDownload".equals(operation)) ? currentDownloadOwner() : null;
+            final String requestDownloadQuality = isDownload ? getSharedPreferences("player",MODE_PRIVATE).getString("download_quality","exhigh") : null;
+            final PlaybackSources.Mode requestDownloadMode = isDownload ? playbackSources.mode() : null;
             if ("beginAccountLogin".equals(operation) || "cancelAccountLogin".equals(operation)) {
                 try {
                     String attempt = new JSONObject(raw).getString("attempt");
@@ -207,18 +225,57 @@ public class MainActivity extends Activity {
                 JSONObject a=new JSONObject(raw);Object result=new JSONObject();
                 switch(operation){
                     case "status":result=api.status();break;
-                    case "playbackSources":result=playbackSources.settings();break;
+                    case "playbackSources":result=playbackSourceSettings();break;
                     case "playbackSourceOptions":{
-                        playbackSources.setOptions(a);result=playbackSources.settings();break;
+                        playbackSources.setOptions(a);result=playbackSourceSettings();break;
                     }
                     case "customSourcesList":
                         customSources.loadEnabledAsync();
                         result=customSources.snapshot();
                         break;
+                    case "customSourceAvailableQualities":
+                        result=customSources.availableQualities(a.getJSONObject("track"),api,qqAuth,extraAuth,row->{
+                            if(requestSession!=api.sessionEpoch())return;
+                            try{
+                                JSONObject progress=new JSONObject().put("id",id).put("row",row);
+                                evaluate("window.dispatchEvent(new CustomEvent('custom-quality-progress',{detail:"+progress+"}));");
+                            }catch(JSONException ignored){}
+                        });
+                        break;
+                    case "customSourceSelect": {
+                        JSONObject track = a.getJSONObject("track");
+                        CustomSourceManager.ResolvedStream stream = customSources.resolveCandidate(track, a.getJSONObject("candidate"), api, qqAuth, extraAuth);
+                        if (stream == null) throw new java.io.IOException("音源不可用，请重新查询");
+                        ui.post(() -> {
+                            if (requestSession == api.sessionEpoch() && PlaybackService.current != null)
+                                PlaybackService.current.switchCustomSource(track, stream,
+                                        CustomSourceManager.tokenToAntunesQuality(a.optJSONObject("candidate").optString("token")));
+                        });
+                        break;
+                    }
                     case "customSourceImportUrl":
                         result=customSources.importOnline(a.getString("url"));
                         break;
-                    case "customSourcePickFile":
+                    case "pickLyricFont":
+                    // 选择器是异步的，结果由 onActivityResult 单独回复；这里直接返回，
+                    // 否则外层会先回一个空对象把前端的 Promise 提前结束掉。
+                    ui.post(()->pickLyricFontFile(id));
+                    return;
+                case "lyricFontLoad":{
+                    org.json.JSONObject payload=new org.json.JSONObject();
+                    java.io.File file=new java.io.File(getFilesDir(),"lyric-font.bin");
+                    payload.put("data",file.isFile()?android.util.Base64.encodeToString(java.nio.file.Files.readAllBytes(file.toPath()),android.util.Base64.NO_WRAP):"");
+                    result=payload;
+                    break;
+                }
+                case "lyricFontClear":{
+                    java.io.File file=new java.io.File(getFilesDir(),"lyric-font.bin");
+                    org.json.JSONObject payload=new org.json.JSONObject();
+                    payload.put("cleared",file.delete()||!file.exists());
+                    result=payload;
+                    break;
+                }
+                case "customSourcePickFile":
                         ui.post(()->pickCustomSourceFiles(id));
                         return;
                     case "customSourceToggle":
@@ -244,6 +301,7 @@ public class MainActivity extends Activity {
                         result=customSources.measureAllLatencies();
                         break;
                     case "request":result=api.request(a.getString("path"),a.optJSONObject("payload")==null?new JSONObject():a.getJSONObject("payload"),requestSession);break;
+                    case "requestAs":result=api.requestAs(a.optLong("uid",0),a.getString("path"),a.optJSONObject("payload")==null?new JSONObject():a.getJSONObject("payload"));break;
                     case "pickPlaylistCover":ui.post(()->pickPlaylistCover(id,requestSession));return;
                     case "updatePlaylistCover":result=api.updatePlaylistCover(a.getLong("id"),a.getString("jpeg"),requestSession);break;
                     case "cookieLogin":api.cookieLogin(a.getString("cookie"),a.getString("attempt"),requestSession,qqAuth.savedCount()+extraAuth.savedCount());qqAuth.deactivateForSwitch();extraAuth.deactivateForSwitch();ui.post(()->resetPlaybackAfterAccountChange());break;
@@ -270,6 +328,20 @@ public class MainActivity extends Activity {
                     case "switchAccount":api.switchAccount(a.getLong("id"),requestSession);qqAuth.deactivateForSwitch();extraAuth.deactivateForSwitch();ui.post(()->resetPlaybackAfterAccountChange());break;
                     case "removeAccount":api.removeAccount(a.getLong("id"),requestSession);break;
                     case "logout":api.logout(requestSession);ui.post(()->resetPlaybackAfterAccountChange());break;
+                    // 登录数据搬运：与 iOS LoginTransferService 同一份剪贴板 JSON。
+                    case "loginExport": {
+                        String text=LoginTransfer.exportJson(MainActivity.this);
+                        ClipboardManager clipboard=(ClipboardManager)MainActivity.this.getSystemService(CLIPBOARD_SERVICE);
+                        clipboard.setPrimaryClip(ClipData.newPlainText("Antunes 登录数据",text));
+                        result=new JSONObject().put("ok",true).put("count",new JSONObject(text).getJSONArray("accounts").length());
+                        break;
+                    }
+                    case "loginImport": {
+                        String text=MainActivity.this.clipboardText();
+                        if(text.isEmpty())throw new IOException("剪贴板是空的");
+                        result=new JSONObject().put("ok",true).put("imported",LoginTransfer.importJson(MainActivity.this,text));
+                        break;
+                    }
                     case "qqStatus":result=qqAuth.status();break;
                     case "qqRefreshNickname":result=qqAuth.refreshActiveNickname(a.optString("uin"));break;
                     case "qqWebEmbed":ui.post(()->embedQQWebView(id,a));return;
@@ -292,6 +364,7 @@ public class MainActivity extends Activity {
                     case "extraStatus":result=extraAuth.status();break;
                     case "extraRefreshProfile":result=extraAuth.refreshActiveProfile(a.optString("id"));break;
                     case "extraRefreshMembership":result=extraAuth.refreshMembership();break;
+                    case "debugKugouVip":result=extraAuth.debugKugouVip();break;
                     case "extraQrStart": {
                         String p=a.getString("platform");
                         if("qishui".equals(p)){
@@ -325,7 +398,46 @@ public class MainActivity extends Activity {
                     case "extraSwitchAccount":result=extraAuth.switchAccount(a.getString("id"));api.deactivateForSwitch();qqAuth.deactivateForSwitch();ui.post(()->resetPlaybackAfterAccountChange());break;
                     case "extraRemoveAccount":extraAuth.removeAccount(a.getString("id"));break;
                     case "extraLogout":result=extraAuth.logout();ui.post(()->resetPlaybackAfterAccountChange());break;
-                    case "extraHome":result=extraAuth.fetchHome();break;
+                    case "extraHome":result=extraAuth.fetchHome(a.optString("platform",""));break;
+                    case "extraPlatformRecommend":result=extraAuth.fetchPlatformRecommend(a.optString("platform",""));break;
+                    case "otherAccountPlaylists": {
+                        // 只读别的账号凭证：任一平台失败都不影响其它平台返回。
+                        // exclude = 设置里被单独关掉的账号作用域（platform:accountId），命中后连请求都不发。
+                        JSONArray exclude=a.optJSONArray("exclude");
+                        JSONArray accounts=new JSONArray();
+                        try{
+                            JSONArray extraScopes=extraAuth.otherAccountScopes();
+                            for(int i=0;i<extraScopes.length();i++)accounts.put(extraScopes.opt(i));
+                        }catch(Throwable ignored){}
+                        try{
+                            JSONArray neteaseScopes=api.otherAccountScopes(api.activeAccountId());
+                            for(int i=0;i<neteaseScopes.length();i++)accounts.put(neteaseScopes.opt(i));
+                        }catch(Throwable ignored){}
+                        try{
+                            JSONArray qqScopes=qqAuth.otherAccountScopes();
+                            for(int i=0;i<qqScopes.length();i++)accounts.put(qqScopes.opt(i));
+                        }catch(Throwable ignored){}
+                        JSONArray other=new JSONArray();
+                        StringBuilder errs=new StringBuilder();
+                        if(!a.optBoolean("accountsOnly",false)){
+                            try{
+                                JSONArray extraRows=extraAuth.otherAccountPlaylists(exclude);
+                                for(int i=0;i<extraRows.length();i++)other.put(extraRows.opt(i));
+                            }catch(Throwable t){errs.append("extra:").append(t);}
+                            try{
+                                JSONArray neteaseRows=api.otherAccountPlaylists(api.activeAccountId(),exclude);
+                                for(int i=0;i<neteaseRows.length();i++)other.put(neteaseRows.opt(i));
+                            }catch(Throwable t){errs.append(errs.length()>0?" | ":"").append("netease:").append(t);}
+                            try{
+                                java.util.Set<String> skip=new java.util.HashSet<>();
+                                if(exclude!=null)for(int i=0;i<exclude.length();i++)skip.add(exclude.optString(i,""));
+                                JSONArray qqRows=qqAuth.otherAccountPlaylists(skip);
+                                for(int i=0;i<qqRows.length();i++)other.put(qqRows.opt(i));
+                            }catch(Throwable t){errs.append(errs.length()>0?" | ":"").append("qq:").append(t);}
+                        }
+                        result=new JSONObject().put("playlists",other).put("count",other.length()).put("accounts",accounts).put("errors",errs.toString());
+                        break;
+                    }
                     case "extraExplore":result=extraAuth.fetchExplore(a.optString("category","推荐歌单"),a.optInt("offset",0),a.optJSONArray("exposureIds"));break;
                     case "extraQishuiSceneFeed":result=extraAuth.fetchQishuiSceneFeed(a.optString("mode","default"),a.optInt("sceneId",-1));break;
                     case "extraDaily":result=extraAuth.fetchDaily();break;
@@ -346,7 +458,7 @@ public class MainActivity extends Activity {
                     case "extraPlaylistTracks":result=extraAuth.playlistTracks(a.optJSONObject("playlist"),a.optJSONArray("tracks"),a.optBoolean("add",true));break;
                     case "extraUpdatePlaylistCover":result=extraAuth.updatePlaylistCover(a.getString("id"),a.getString("jpeg"));break;
                     case "qqLibrary":result=qqAuth.fetchLibrary();break;
-                    case "qqPlaylistDetail":result=qqAuth.fetchPlaylistDetail(a.getString("id"));break;
+                    case "qqPlaylistDetail":result=qqAuth.fetchPlaylistDetail(a.getString("id"),a.optString("accountUin",""));break;
                     case "qqLyric":result=qqAuth.fetchLyrics(a.getString("mid"));break;
                     case "qqHome":result=qqAuth.fetchHome();break;
                     case "qqExplore":result=qqAuth.fetchExplore(a.optString("category","推荐歌单"),a.optInt("offset",0));break;
@@ -370,7 +482,7 @@ public class MainActivity extends Activity {
                     case "qqLikeComment":result=qqAuth.likeComment(a.getLong("songId"),a.getString("commentId"),a.optBoolean("like",true));break;
                     case "state":
                         if(PlaybackService.current!=null)result=PlaybackService.current.state();
-                        else {android.content.SharedPreferences p=getSharedPreferences("player",MODE_PRIVATE);result=new JSONObject().put("queue",new JSONArray(p.getString("queue","[]"))).put("index",p.getInt("index",0)).put("mode",p.getString("mode","list")).put("playing",false).put("position",p.getInt("position",0)).put("duration",0);}
+                        else {android.content.SharedPreferences p=getSharedPreferences("player",MODE_PRIVATE);result=new JSONObject().put("queue",new JSONArray(p.getString("queue","[]"))).put("index",p.getInt("index",0)).put("mode",p.getString("mode","list")).put("playing",p.getBoolean("playing",false)).put("position",p.getInt("position",0)).put("duration",0);}
                         break;
                     case "control":ui.post(()->{if(requestSession==api.sessionEpoch())control(a);});break;
                     // 音质七档（与 MeloX 一致）：写进偏好，播放时按档位请求，
@@ -385,17 +497,20 @@ public class MainActivity extends Activity {
                     case "lyric":result=readLyric(a.getString("id"));break;
                     case "lyricStats":result=lyricStats();break;
                     case "clearLyrics":clearLyrics();break;
-                    case "download":result=download(a.getJSONObject("track"),requestSession);break;
+                    case "download":result=download(a.getJSONObject("track"),requestSession,requestDownloadOwner,requestDownloadQuality,requestDownloadMode,requestDownloadRevision);break;
                     case "deleteDownload":
                         long songId=a.getLong("id");if(songId<=0)throw new Exception("歌曲无效");
                         String delPlatform=a.optString("platform","");
                         if(delPlatform.isEmpty()&&extraAuth!=null&&extraAuth.isLoggedIn())delPlatform=extraAuth.activePlatform();
                         boolean qqDel="qq".equals(delPlatform)||(qqAuth!=null&&qqAuth.isLoggedIn());
                         boolean extraDel="kugou".equals(delPlatform)||"qishui".equals(delPlatform)||"bodian".equals(delPlatform);
-                        String delKey=extraDel&&new File(getFilesDir(),"audio/"+delPlatform+"_"+songId+".audio").exists()?(delPlatform+"_"+songId):(qqDel&&new File(getFilesDir(),"audio/qq_"+songId+".audio").exists()?("qq_"+songId):String.valueOf(songId));
-                        File audio=new File(getFilesDir(),"audio/"+delKey+".audio");if(audio.exists()&&!audio.delete())throw new IOException("文件删除失败");
-                        File meta=new File(getFilesDir(),"audio/"+delKey+".json");if(meta.exists()&&!meta.delete())throw new IOException("元数据删除失败");
-                        File merged=new File(getFilesDir(),"audio/"+delKey+".txt");if(merged.exists())merged.delete();
+                        requireDownloadOwner(requestDownloadOwner,requestSession,requestDownloadRevision);
+                        if("guest".equals(requestDownloadOwner))throw new IOException("请先登录");
+                        File delDir=OfflineDownload.directory(MainActivity.this,requestDownloadOwner);
+                        String delKey=extraDel&&OfflineDownload.read(delDir,delPlatform+"_"+songId,requestDownloadOwner)!=null
+                                ?delPlatform+"_"+songId:(qqDel&&OfflineDownload.read(delDir,"qq_"+songId,requestDownloadOwner)!=null?("qq_"+songId):String.valueOf(songId));
+                        OfflineDownload.delete(delDir,delKey,requestDownloadOwner);
+                        File merged=new File(delDir,delKey+".txt");if(merged.exists())merged.delete();
                         File stray=new File(lyricsDir(),delKey+".txt");if(stray.exists())stray.delete();
                         break;
                     case "openUrl":
@@ -406,6 +521,10 @@ public class MainActivity extends Activity {
                         break;
                     case "theme":ui.post(()->{if(destroyed||web==null)return;boolean dark=a.optBoolean("dark");getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_LAYOUT_STABLE|View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN|View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION|(dark?0:View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR|View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR));web.setBackgroundColor(dark?Color.rgb(18,18,20):Color.WHITE);});break;
                     case "moveToBack":ui.post(()->moveTaskToBack(true));break;
+                    // 关于页的版本号：跟着 build.gradle 的 versionName 走，不再写死在 JS 里。
+                    case "appVersion":
+                        result=BuildConfig.VERSION_NAME;
+                        break;
                     default:throw new Exception("未识别的操作");
                 }
                 reply(id,result,null);
@@ -423,6 +542,17 @@ public class MainActivity extends Activity {
         }catch(ActivityNotFoundException e){coverPickerRequest=null;reply(request,null,"找不到照片选择器");}
     }
 
+    private void pickLyricFontFile(String request){
+        if(lyricFontRequest!=null){reply(request,null,"正在选择字体文件");return;}
+        // 不设 MIME 过滤：很多设备把 .ttf 认成 application/octet-stream 或干脆不识别，
+        // 过滤后文件列表会空；格式在拿到字节后用文件头校验。
+        Intent picker=new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*");
+        try{
+            lyricFontRequest=request;
+            startActivityForResult(picker,LYRIC_FONT_REQUEST);
+        }catch(ActivityNotFoundException e){lyricFontRequest=null;reply(request,null,"找不到文件选择器");}
+    }
+
     private void pickCustomSourceFiles(String request){
         if(customSourcePickerRequest!=null){reply(request,null,"正在选择脚本文件");return;}
         Intent picker=new Intent(Intent.ACTION_OPEN_DOCUMENT)
@@ -437,6 +567,36 @@ public class MainActivity extends Activity {
 
     @Override protected void onActivityResult(int code,int result,Intent data){
         super.onActivityResult(code,result,data);
+        if(code==LYRIC_FONT_REQUEST&&lyricFontRequest!=null){
+            String request=lyricFontRequest;lyricFontRequest=null;
+            if(result!=RESULT_OK||data==null||data.getData()==null){reply(request,null,null);return;}
+            android.net.Uri uri=data.getData();
+            network.execute(()->{
+                try{
+                    String name="lyric.ttf";
+                    try(android.database.Cursor c=getContentResolver().query(uri,new String[]{android.provider.OpenableColumns.DISPLAY_NAME},null,null,null)){
+                        if(c!=null&&c.moveToFirst()){String n=c.getString(0);if(n!=null&&!n.isEmpty())name=n;}
+                    }catch(Exception ignored){}
+                    byte[] bytes;
+                    try(InputStream in=getContentResolver().openInputStream(uri)){
+                        if(in==null)throw new IOException("无法读取字体文件");
+                        bytes=CustomSourceManager.readBytes(in,20*1024*1024+1);
+                    }
+                    if(bytes==null||bytes.length<12)throw new IOException("字体文件为空或已损坏");
+                    if(bytes.length>20*1024*1024)throw new IOException("字体文件超过 20MB");
+                    int b0=bytes[0]&0xff,b1=bytes[1]&0xff,b2=bytes[2]&0xff,b3=bytes[3]&0xff;
+                    boolean ttf=(b0==0&&b1==1&&b2==0&&b3==0)||(b0=='O'&&b1=='T'&&b2=='T'&&b3=='O');
+                    if(!ttf)throw new IOException("只支持 .ttf / .otf 字体文件");
+                    try(OutputStream out=new FileOutputStream(new java.io.File(getFilesDir(),"lyric-font.bin"))){
+                        out.write(bytes);
+                    }
+                    org.json.JSONObject payload=new org.json.JSONObject();
+                    payload.put("name",name);
+                    reply(request,payload,null);
+                }catch(Throwable e){reply(request,null,e.getMessage()==null?"字体导入失败":e.getMessage());}
+            });
+            return;
+        }
         if(code==CUSTOM_SOURCE_PICK_REQUEST&&customSourcePickerRequest!=null){
             String request=customSourcePickerRequest;customSourcePickerRequest=null;
             if(result!=RESULT_OK||data==null){reply(request,null,null);return;}
@@ -495,6 +655,18 @@ public class MainActivity extends Activity {
     }
 
     /// 播放来源跟着账号走：scope = "平台:账号id"（网易云用数字 uid）。
+    private JSONObject playbackSourceSettings() throws Exception {
+        JSONObject settings = playbackSources.settings();
+        if (playbackSources.mode() == PlaybackSources.Mode.ACCOUNTS) {
+            JSONArray platforms = new JSONArray();
+            String active = extraAuth.isLoggedIn() ? extraAuth.activePlatform() : qqAuth.isLoggedIn() ? "qq" : "netease";
+            for (var account : PlaybackSources.rankedAccounts(active, api, qqAuth, extraAuth))
+                if (Boolean.TRUE.equals(account.member())) platforms.put(account.platform());
+            settings.put("memberPlatforms", platforms);
+        }
+        return settings;
+    }
+
     private String currentPlaybackScope(){
         String id = extraAuth.activeScope();
         if (!id.isEmpty()) return extraAuth.activePlatform() + ":" + id;
@@ -503,6 +675,7 @@ public class MainActivity extends Activity {
     }
 
     private void resetPlaybackAfterAccountChange() {
+        downloadAccountRevision.incrementAndGet();
         playbackSources.setScope(currentPlaybackScope());
         PlaybackService playback = PlaybackService.current;
         if (playback != null) playback.clearForAccountChange();
@@ -511,19 +684,24 @@ public class MainActivity extends Activity {
 
     void control(JSONObject a){
         String action=a.optString("action");
-        if(!Set.of("queue","replaceQueue","toggle","pause","next","previous","seek","mode","sleep","remove","reload").contains(action))return;
+        if(!Set.of("queue","replaceQueue","toggle","pause","next","previous","seek","mode","sleep","remove","reload","resumeCached").contains(action))return;
         Intent intent=new Intent(this,PlaybackService.class).putExtra("action",action).putExtra("value",a.optLong("value",0)).putExtra("mode",a.optString("mode","list"));
         if(action.equals("queue")||action.equals("replaceQueue")){JSONArray q=a.optJSONArray("queue");if(q==null||q.length()==0)return;intent.putExtra("queue",q.toString()).putExtra("index",a.optInt("index",0));}
         // 手动换档位：这一次跳过本地文件，按新档位重新取网络地址。
-        if(action.equals("reload"))intent.putExtra("force",a.optBoolean("force",true));
+        if(action.equals("reload")){
+            intent.putExtra("force",a.optBoolean("force",true));
+            if(a.has("quality"))intent.putExtra("quality",MusicApi.normalizeQuality(a.optString("quality")));
+        }
         if(PlaybackService.current==null&&!action.equals("queue"))return;
         if(Build.VERSION.SDK_INT>=33&&checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)!=android.content.pm.PackageManager.PERMISSION_GRANTED)requestPermissions(new String[]{android.Manifest.permission.POST_NOTIFICATIONS},11);
         try{startForegroundService(intent);}catch(Exception e){evaluate("window.dispatchEvent(new CustomEvent('native-error',{detail:'播放服务启动失败'}));");}
     }
     File lyricsDir(){File dir=new File(getFilesDir(),"lyrics");if(!dir.isDirectory())dir.mkdirs();return dir;}
-    File audioDir(){File dir=new File(getFilesDir(),"audio");if(!dir.isDirectory())dir.mkdirs();return dir;}
-    // 已下载歌曲的歌词合并进下载（audio 目录），只有「听过但没下载」的歌词才算歌词缓存。
-    boolean isDownloaded(String id){return id!=null&&new File(audioDir(),id+".audio").isFile();}
+    File audioDir(){return OfflineDownload.directory(this,currentDownloadOwner());}
+    boolean isDownloaded(String id){
+        String owner=currentDownloadOwner();
+        return id!=null && !"guest".equals(owner) && OfflineDownload.read(OfflineDownload.directory(this,owner),id,owner)!=null;
+    }
     File lyricFile(String id){return new File(isDownloaded(id)?audioDir():lyricsDir(),id+".txt");}
     synchronized void saveLyric(String id,String text)throws Exception{
         if(id==null||text==null||text.isEmpty())return;
@@ -555,22 +733,9 @@ public class MainActivity extends Activity {
             f.delete();
         }
     }
+    private final java.util.concurrent.atomic.AtomicLong downloadAccountRevision = new java.util.concurrent.atomic.AtomicLong();
     private String currentDownloadOwner(){
-        try{
-            if(extraAuth!=null&&extraAuth.isLoggedIn()){
-                String scope=extraAuth.activeScope();
-                if(!scope.isEmpty())return scope;
-            }
-            if(qqAuth!=null&&qqAuth.isLoggedIn()){
-                String uin=qqAuth.status().optString("uin","").trim();
-                if(!uin.isEmpty())return "qq:"+uin;
-            }
-            if(api!=null&&api.loggedIn()){
-                long aid=api.activeAccountId();
-                if(aid>0)return "ne:"+aid;
-            }
-        }catch(Exception ignored){}
-        return "guest";
+        return OfflineDownload.owner(api,qqAuth,extraAuth);
     }
     private static boolean isExtraPlatform(String p) {
         return "kugou".equals(p) || "qishui".equals(p) || "bodian".equals(p);
@@ -578,77 +743,151 @@ public class MainActivity extends Activity {
 
     synchronized JSONArray downloads() throws Exception{
         String owner=currentDownloadOwner();
-        JSONArray list=new JSONArray();File dir=audioDir();File[] files=dir.listFiles((d,name)->name.endsWith(".json"));if(files!=null)for(File f:files){
-            if(!new File(dir,f.getName().replace(".json",".audio")).exists())continue;
-            try(InputStream in=new FileInputStream(f)){JSONObject item=new JSONObject(new String(in.readAllBytes(),java.nio.charset.StandardCharsets.UTF_8));File audioFile=new File(dir,f.getName().replace(".json",".audio"));
-                String itemOwner=item.optString("owner","").trim();
-                if(!itemOwner.isEmpty()){
-                    if(!itemOwner.equals(owner))continue;
-                }else{
-                    boolean isQQItem="qq".equals(item.optString("platform",""))||!item.optString("mid","").isEmpty();
-                    if(owner.startsWith("qq:")&&!isQQItem)continue;
-                    if(owner.startsWith("ne:")&&isQQItem)continue;
-                }
-                item.put("bytes",audioFile.length());
-                if(item.optLong("downloadedAt",0L)<=0L)item.put("downloadedAt",audioFile.lastModified());
-                list.put(item);}
-        }return list;
+        if("guest".equals(owner))return new JSONArray();
+        OfflineDownload.migrateLegacy(this,owner);
+        JSONArray list=new JSONArray();
+        File dir=OfflineDownload.directory(this,owner);
+        File[] files=dir.listFiles((d,name)->name.endsWith(".json"));
+        if(files!=null)for(File f:files){
+            String key=f.getName().substring(0,f.getName().length()-5);
+            OfflineDownload.Entry entry=OfflineDownload.read(dir,key,owner);
+            if(entry==null)continue;
+            JSONObject item=entry.metadata();
+            item.put("bytes",entry.audio().length());
+            item.put("quality",OfflineDownload.quality(entry));
+            if(item.optLong("downloadedAt",0L)<=0L)item.put("downloadedAt",entry.audio().lastModified());
+            list.put(item);
+        }
+        return owner.equals(currentDownloadOwner()) ? list : new JSONArray();
     }
-    synchronized JSONObject download(JSONObject track,long submittedSession)throws Exception{
-        long id=track.getLong("id");if(id<=0)throw new Exception("歌曲无效");
-        // 下载走单独的「下载音质」，与播放音质解耦。
-        String quality=getSharedPreferences("player",MODE_PRIVATE).getString("download_quality",getSharedPreferences("player",MODE_PRIVATE).getString("quality","exhigh"));
+
+    synchronized JSONObject download(JSONObject track,long session,String owner,String quality,PlaybackSources.Mode mode,long revision)throws Exception{
+        if("guest".equals(owner))throw new IOException("登录后即可下载歌曲");
+        requireDownloadOwner(owner,session,revision);
+        OfflineDownload.migrateLegacy(this,owner);
+        IOException last = null;
+        for (String tier : MusicApi.qualityFallbacks(quality)) {
+            requireDownloadOwner(owner,session,revision);
+            try { return downloadAt(track,session,owner,tier,mode,revision); }
+            catch (TransferRejected error) { last = error; }
+        }
+        throw last != null ? last : new IOException("当前歌曲暂无完整音源");
+    }
+
+    private static final class TransferRejected extends IOException {
+        TransferRejected(String message) { super(message); }
+        TransferRejected(IOException error) { super(error.getMessage(),error); }
+    }
+
+    private JSONObject downloadAt(JSONObject track,long submittedSession,String owner,String quality,PlaybackSources.Mode sourceMode,long revision)throws Exception{
+        long id=track.getLong("id");if(id<=0)throw new IOException("歌曲无效");
         String platform=track.optString("platform","");
         boolean isQQ="qq".equals(platform)||!track.optString("mid").isEmpty();
         boolean isExtra=isExtraPlatform(platform);
         String url;
-        String actualQuality=quality;
         java.util.Map<String,String> extraHeaders=null;
-        if(isExtra){
+        boolean usingCustom = sourceMode == PlaybackSources.Mode.CUSTOM;
+        boolean usingMember = sourceMode == PlaybackSources.Mode.ACCOUNTS;
+        if (usingCustom) {
+            if(track.has("pc") || !track.optString("kugouCloudAudioId","").isEmpty()) throw new IOException("云盘歌曲暂不支持自定义音源下载");
+            try (var lease = customSources.acquireAudio(track, quality, owner, null, api, qqAuth, extraAuth)) {
+                var audio = lease.audio();
+                File dir = OfflineDownload.directory(this,owner);
+                if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("下载目录创建失败");
+                File tmp = File.createTempFile("download-", ".part", dir);
+                try {
+                    java.nio.file.Files.copy(audio.file().toPath(), tmp.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                    if (tmp.length() != audio.file().length()) throw new IOException("音频复制不完整");
+                    try (var output = new FileOutputStream(tmp, true)) { output.getFD().sync(); }
+                    requireDownloadOwner(owner,submittedSession,revision);
+                    String origin = PlaybackSources.originalPlatform(track);
+                    String key = "netease".equals(origin) ? String.valueOf(id) : origin+"_"+id;
+                    track.put("quality",audio.quality()).put("verifiedAudio",true).put("downloadedAt",System.currentTimeMillis());
+                    OfflineDownload.publish(dir,key,tmp,track,owner);
+                    return track;
+                } finally { tmp.delete(); }
+            }
+        }
+        if(usingMember) {
+            if(!track.optString("kugouCloudAudioId","").isEmpty())throw new IOException("酷狗云盘歌曲暂不支持其他平台下载");
+            String active = extraAuth.isLoggedIn() ? extraAuth.activePlatform() : qqAuth.isLoggedIn() ? "qq" : "netease";
+            var stream = PlaybackSources.resolveAccountAudio(track, sourceMode, active,
+                    platform.isEmpty() ? isQQ ? "qq" : "netease" : platform, quality, submittedSession, api, qqAuth, extraAuth);
+            if(stream==null)throw new TransferRejected("其他会员平台未返回完整音源");
+            url=stream.url();
+            extraHeaders=stream.headers();
+        }else if(isExtra){
             if("kugou".equals(platform)&&!track.optString("kugouCloudAudioId","").isEmpty()){
                 throw new IOException("酷狗云盘歌曲暂不支持离线下载");
             }
-            ExtraPlatformAuth.ResolvedAudio ra=extraAuth.resolveAudio(track,quality);
+            ExtraPlatformAuth.ResolvedAudio ra=extraAuth.resolveAudioDescending(track,quality,true);
             url=ra.url;
-            actualQuality=ra.quality;
             extraHeaders=ra.headers;
         }else if(isQQ){
             QQMusicAuth.ResolvedAudio ra=qqAuth.resolveAudio(track.optString("mid"),track.optString("mediaMid"),quality);
             url=ra.url;
-            actualQuality=ra.level;
         }else{
-            url=api.audioURL(id,quality,submittedSession);
-            String resolvedLevel=api.lastResolvedLevel();
-            if(resolvedLevel!=null&&!resolvedLevel.isEmpty())actualQuality=resolvedLevel;
+            url=api.downloadAudioURL(id,quality,submittedSession);
         }
+        requireDownloadOwner(owner,submittedSession,revision);
         String fileKey=isExtra?(platform+"_"+id):(isQQ?("qq_"+id):String.valueOf(id));
-        String cachePrefix=isExtra?(platform+"_"+id):(isQQ?("qq_"+id):("ne_"+id));
-        String cacheKey=cachePrefix+"_"+(actualQuality==null||actualQuality.isEmpty()?"lossless":actualQuality);
-        File dir=audioDir();if(!dir.isDirectory()&&!dir.mkdirs())throw new IOException("下载目录创建失败");
-        File tmp=new File(dir,fileKey+".part");
+        File dir=OfflineDownload.directory(this,owner);
+        if(!dir.isDirectory()&&!dir.mkdirs())throw new IOException("下载目录创建失败");
+        File tmp=File.createTempFile("download-", ".part",dir);
         HttpURLConnection con=null;
-        try{
-            // 若该曲同档位已在在线播放缓存（SimpleCache）中完整落盘，直接导出转正，免重复下载并清掉缓存副本。
-            if(!PlaybackService.exportFromCacheIfComplete(this,cacheKey,tmp)){
-                con=(HttpURLConnection)new URL(url).openConnection();con.setInstanceFollowRedirects(true);con.setConnectTimeout(15000);con.setReadTimeout(30000);
-                if(isQQ)con.setRequestProperty("Referer","https://y.qq.com/");
-                if(extraHeaders!=null){for(java.util.Map.Entry<String,String> h:extraHeaders.entrySet())con.setRequestProperty(h.getKey(),h.getValue());}
-                int code=con.getResponseCode();if(code!=200&&code!=206)throw new IOException("音频下载失败");
-                String type=con.getContentType();if(type!=null&&(type.contains("text")||type.contains("json")))throw new IOException("下载的内容不是音频");
-                long expected=con.getContentLengthLong();long total=0;
-                try(InputStream in=con.getInputStream();FileOutputStream out=new FileOutputStream(tmp)){byte[] buffer=new byte[32768];int n;while((n=in.read(buffer))!=-1){total+=n;if(total>600L*1024*1024)throw new IOException("音频文件过大");out.write(buffer,0,n);}out.getFD().sync();}
-                if(total<4096||(expected>1024&&total<(long)(expected*0.98)))throw new IOException("音频下载不完整");
+        try {
+            long expected;
+            InputStream input;
+            if (url.startsWith("file:")) {
+                File local=OfflineDownload.qishuiLocalFile(this,url);
+                expected=local.length();
+                input=new FileInputStream(local);
+            } else {
+                con=(HttpURLConnection)new URL(url).openConnection();
+                con.setInstanceFollowRedirects(true);con.setConnectTimeout(15000);con.setReadTimeout(30000);
+                con.setRequestProperty("Accept-Encoding","identity");
+                if(isQQ&&!usingMember)con.setRequestProperty("Referer","https://y.qq.com/");
+                if(extraHeaders!=null)for(var h:extraHeaders.entrySet())con.setRequestProperty(h.getKey(),h.getValue());
+                int code=con.getResponseCode();
+                expected=con.getContentLengthLong();
+                if(code!=200 && (code!=206 || !OfflineDownload.completeRange(con.getHeaderField("Content-Range"),expected)))
+                    throw new TransferRejected("服务端未返回完整音频");
+                input=con.getInputStream();
             }
-            File audio=new File(dir,fileKey+".audio");if(!tmp.renameTo(audio))throw new IOException("音频保存失败");
-            PlaybackService.evictTrackCache(this,cachePrefix);
-            track.put("quality",actualQuality);
-            track.put("downloadedAt",System.currentTimeMillis());
-            track.put("owner",currentDownloadOwner());
-            android.util.AtomicFile metadata=new android.util.AtomicFile(new File(dir,fileKey+".json"));FileOutputStream out=metadata.startWrite();
-            try{out.write(track.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));metadata.finishWrite(out);}catch(Exception e){metadata.failWrite(out);throw e;}
+            long total=0;
+            try(InputStream in=input;FileOutputStream out=new FileOutputStream(tmp)){
+                byte[] buffer=new byte[32768];int n;
+                while((n=in.read(buffer))!=-1){
+                    total+=n;if(total>600L*1024*1024)throw new IOException("音频文件过大");
+                    out.write(buffer,0,n);
+                }
+                out.getFD().sync();
+            }
+            if(expected>0 && total!=expected)throw new TransferRejected("音频下载不完整");
+            final String actualQuality;
+            try { actualQuality=OfflineDownload.verify(tmp,track.optLong("duration",track.optLong("dt",0))); }
+            catch (IOException invalid) { throw new TransferRejected(invalid); }
+            if(MusicApi.qualityTierRank(actualQuality)>MusicApi.qualityTierRank(quality))
+                throw new TransferRejected("实际音质高于所选档位");
+            requireDownloadOwner(owner,submittedSession,revision);
+            // 实测只能分辨到 Hi-Res：母带/全景声的物理文件就是 24bit/96kHz FLAC，和 Hi-Res 同分辨率。
+            // 声明档位高于 Hi-Res 且实测不低于 Hi-Res 时保留声明档位，否则下载列表会把臻品母带 2.0 写成 Hi-Res。
+            String shownQuality = actualQuality;
+            if (MusicApi.qualityTierRank(quality) > MusicApi.qualityTierRank("hires")
+                    && MusicApi.qualityTierRank(actualQuality) >= MusicApi.qualityTierRank("hires")) shownQuality = quality;
+            track.put("quality",shownQuality).put("verifiedAudio",true).put("downloadedAt",System.currentTimeMillis());
+            OfflineDownload.publish(dir,fileKey,tmp,track,owner);
             return track;
-        }finally{if(con!=null)con.disconnect();if(tmp.exists())tmp.delete();}
+        } finally {
+            if(con!=null)con.disconnect();
+            tmp.delete();
+        }
     }
+
+    private void requireDownloadOwner(String owner,long session,long revision) throws IOException {
+        if(revision!=downloadAccountRevision.get() || session!=api.sessionEpoch() || !owner.equals(currentDownloadOwner()))throw new IOException("账号已切换");
+    }
+
     private void embedQQWebView(String requestId, JSONObject bounds){
         if(destroyed||rootContainer==null||web==null){reply(requestId,null,"页面已关闭");return;}
         double rx=bounds.optDouble("rx",0),ry=bounds.optDouble("ry",0),rw=bounds.optDouble("rw",1),rh=bounds.optDouble("rh",0.6);

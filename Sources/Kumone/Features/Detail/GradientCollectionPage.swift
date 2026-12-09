@@ -20,7 +20,12 @@ struct CollectionCoverPreference: DynamicProperty {
 
     func style(landscape: Bool) -> String {
         if landscape { return self.landscape.isEmpty ? portrait : self.landscape }
-        return portrait == CollectionGradientStyle.flow.rawValue ? CollectionGradientStyle.soft.rawValue : portrait
+        // 横屏专用的封面排列（流光、Cover Flow）不进竖屏，竖屏回落到柔和。
+        if portrait == CollectionGradientStyle.flow.rawValue
+            || portrait == CollectionGradientStyle.coverFlow.rawValue {
+            return CollectionGradientStyle.soft.rawValue
+        }
+        return portrait
     }
 }
 
@@ -31,6 +36,10 @@ struct GradientCollectionPage<Tools: View, Rows: View>: View {
     let coverURL: URL?
     let style: CollectionGradientStyle
     var portraitSquareCover = false
+    /// 横屏 Cover Flow 的封面来源；空数组表示这个页面不提供 Cover Flow。
+    var coverFlowItems: [CoverFlowStripItem] = []
+    var coverFlowFocus: (Int) -> Void = { _ in }
+    var coverFlowOpen: (Int) -> Void = { _ in }
     let title: String
     let author: String?
     var authorLink: Destination? = nil
@@ -45,6 +54,10 @@ struct GradientCollectionPage<Tools: View, Rows: View>: View {
     @ViewBuilder var tools: () -> Tools
     @ViewBuilder var rows: () -> Rows
 
+    /// 横屏 Cover Flow 的「定位当前歌曲」：写入当前曲目 id，整排封面滚到它。
+    @State private var coverFlowFocusRequest: String?
+    @State private var coverFlowFocusNonce = 0
+    @ObservedObject private var player = PlayerService.shared
     @State private var image: PlatformImage?
     @State private var palette: ArtworkColors
     @State private var hasPalette: Bool
@@ -62,6 +75,9 @@ struct GradientCollectionPage<Tools: View, Rows: View>: View {
         coverURL: URL?,
         style: CollectionGradientStyle,
         portraitSquareCover: Bool = false,
+        coverFlowItems: [CoverFlowStripItem] = [],
+        coverFlowFocus: @escaping (Int) -> Void = { _ in },
+        coverFlowOpen: @escaping (Int) -> Void = { _ in },
         title: String,
         author: String?,
         authorLink: Destination? = nil,
@@ -81,6 +97,9 @@ struct GradientCollectionPage<Tools: View, Rows: View>: View {
         self.coverURL = coverURL
         self.style = style
         self.portraitSquareCover = portraitSquareCover
+        self.coverFlowItems = coverFlowItems
+        self.coverFlowFocus = coverFlowFocus
+        self.coverFlowOpen = coverFlowOpen
         self.title = title
         self.author = author
         self.authorLink = authorLink
@@ -129,6 +148,13 @@ struct GradientCollectionPage<Tools: View, Rows: View>: View {
         _hasPalette = State(initialValue: resolved)
     }
 
+    /// 正在播放的曲目在这排封面里的位置；不在本歌单里时为 nil（定位键隐藏）。
+    private var coverFlowCurrentIndex: Int? {
+        guard let id = player.currentTrack?.id else { return nil }
+        let key = String(id)
+        return coverFlowItems.firstIndex { $0.id == key }
+    }
+
     private var heroAccent: Color { portraitSquareCover ? (palette.heroAccent ?? palette.secondary) : palette.secondary }
     private var coverHeight: CGFloat { min(max(260, width), 520) }
     private var hasFlow: Bool { style == .flow && palette.flowEdges.count == 4 }
@@ -140,7 +166,35 @@ struct GradientCollectionPage<Tools: View, Rows: View>: View {
 
     var body: some View {
         Group {
-            if let fallbackLeftWidth = landscapeLeftWidth {
+            if landscapeLeftWidth != nil && style == .coverFlow && !coverFlowItems.isEmpty {
+                // 整页就是那一排封面：列表与文字块都收起，只剩 Cover Flow。
+                // 下方给播放控制器留出的高度通过 bottomInset 交给几何计算，
+                // 这样封面、反光和标题不会被底栏压住。
+                GeometryReader { proxy in
+                    PlaylistCoverFlow(items: coverFlowItems,
+                                      initialID: coverFlowItems.first?.id,
+                                      bottomInset: proxy.safeAreaInsets.bottom + 92,
+                                      // 顶部留给导航栏那排圆钮，整块往下挪，避免被按钮压住。
+                                      topInset: 64,
+                                      focusID: coverFlowFocusRequest,
+                                      focusNonce: coverFlowFocusNonce,
+                                      onFocus: { id in
+                                          if let index = coverFlowItems.firstIndex(where: { $0.id == id }) {
+                                              coverFlowFocus(index)
+                                          }
+                                      },
+                                      onOpen: { item in
+                                          if let index = coverFlowItems.firstIndex(where: { $0.id == item.id }) {
+                                              coverFlowOpen(index)
+                                          }
+                                      })
+                    // 参考实现的台面就是纯黑/纯白，不跟封面调色；标题按反色显示。
+                    .background(systemColorScheme == .dark ? Color.black : Color.white)
+                    // 歌单名走导航栏的 principal 位置：和返回键同一行自动居中，
+                    // 不再靠自己算 44pt 带子（导航栏高度随系统/玻璃样式变化，算不准）。
+                    .ignoresSafeArea()
+                }
+            } else if let fallbackLeftWidth = landscapeLeftWidth {
                 GeometryReader { proxy in
                     // 歌单封面从屏幕顶延伸到播放控制器底边，保持正方形。
                     let side = landscapeSide(available: proxy.size.width,
@@ -207,8 +261,34 @@ struct GradientCollectionPage<Tools: View, Rows: View>: View {
         .modifier(CollectionNavigationBarScheme(scheme: hasPalette ? (palette.isLight ? .light : .dark) : nil))
         .compatSymmetricTopEdgeEffect()
         .toolbar {
+            if landscapeLeftWidth != nil && style == .coverFlow {
+                ToolbarItem(placement: .principal) {
+                    Text(title)
+                        .font(.system(size: 17, weight: .semibold))
+                        .foregroundStyle(systemColorScheme == .dark ? Color.white : Color.black)
+                        .lineLimit(1)
+                        .accessibilityAddTraits(.isHeader)
+                }
+            }
             if landscapeLeftWidth != nil {
                 ToolbarItemGroup(placement: .topBarTrailing) {
+                    if style == .coverFlow {
+                        // 和安卓一致：当前歌曲在这张歌单里时，右上角出现定位键，
+                        // 点了把整排封面滚到它。
+                        Button {
+                            guard let index = coverFlowCurrentIndex else { return }
+                            coverFlowFocusRequest = coverFlowItems[index].id
+                            coverFlowFocusNonce += 1
+                            coverFlowFocus(index)
+                        } label: {
+                            Label("定位当前歌曲", systemImage: "scope")
+                        }
+                        .labelStyle(.iconOnly)
+                        .disabled(coverFlowCurrentIndex == nil)
+                        .opacity(coverFlowCurrentIndex == nil ? 0 : 1)
+                        .allowsHitTesting(coverFlowCurrentIndex != nil)
+                        .accessibilityIdentifier("collection-locate-current")
+                    }
                     Button(action: play) {
                         Label("播放全部", systemImage: "play.fill")
                     }

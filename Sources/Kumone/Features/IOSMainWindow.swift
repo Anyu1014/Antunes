@@ -85,6 +85,10 @@ public struct IOSMainWindow: View {
             .onAppear {
                 applyStartupTab()
                 lyricsOpen = bottomBarLyrics
+                if !usesIPadSidebar { player.startsWithCurrentOfficial = followsCurrentOfficial }
+            }
+            .onChange(of: followsCurrentOfficial) { value in
+                if !usesIPadSidebar { player.startsWithCurrentOfficial = value }
             }
             .onChange(of: selectedTab) { tab in
                 if tab != .search { previousTab = tab }
@@ -225,16 +229,39 @@ public struct IOSMainWindow: View {
 
     @ViewBuilder
     private func systemNowPlayingPresentation(usesSystemInteractiveDismissal: Bool) -> some View {
-        // A clear cover background sends iOS 17 into an endless layout pass
-        // over the page: the cover never comes up and the app freezes at
-        // full CPU (#213, reproduced on the iOS 17.5 simulator). Earlier
-        // systems keep the cover's own background.
-        if #available(iOS 18.0, *) {
+        // 透明盖层只在 iOS 26 上成立。18–25 走的是 zoom 过渡，交互下滑退出时
+        // 盖层容器里没有可画的底色，露出来的是窗口黑——就是「从播放器下滑回
+        // 主界面，顶部一大片黑」。iOS 17 更不能透明：透明会把它卡进无尽的布局
+        // 循环（#213，iOS 17.5 模拟器可复现）。
+        if #available(iOS 26.0, *) {
             nowPlayingPresentation(usesSystemInteractiveDismissal: usesSystemInteractiveDismissal)
                 .presentationBackground(.clear)
+        } else if #available(iOS 16.4, *) {
+            nowPlayingPresentation(usesSystemInteractiveDismissal: usesSystemInteractiveDismissal)
+                .presentationBackground(nowPlayingCoverBackdrop)
         } else {
             nowPlayingPresentation(usesSystemInteractiveDismissal: usesSystemInteractiveDismissal)
         }
+    }
+
+    /// 播放页盖层的不透明兜底底色，取主界面同色。
+    ///
+    /// 颜色显式按应用外观解析：播放页自己挂了 `.preferredColorScheme(.dark)`，
+    /// 若交给系统在这个环境里动态解析，浅色主题下也会被解析成黑色。
+    private var nowPlayingCoverBackdrop: Color {
+        #if os(iOS)
+        let style: UIUserInterfaceStyle
+        switch settings.appearance.colorScheme {
+        case .light: style = .light
+        case .dark: style = .dark
+        default: style = .unspecified
+        }
+        let traits = UITraitCollection(userInterfaceStyle: style)
+        let base = activeTab == .library ? UIColor.systemGroupedBackground : UIColor.systemBackground
+        return Color(uiColor: base.resolvedColor(with: traits))
+        #else
+        return Platform.windowBackgroundColor
+        #endif
     }
 
     private var usesIPadSidebar: Bool {
@@ -375,7 +402,11 @@ public struct IOSMainWindow: View {
             let layout = horizontal
                 ? AnyLayout(HStackLayout(spacing: 10))
                 : AnyLayout(VStackLayout(spacing: 8))
-            let playerWidth = min(316, max(256, (size.width - 36) * 0.36))
+            // 横屏：底栏按 46:54 分，播放控制器右缘落在屏宽的 46%，
+            // 右侧歌词条按同一个 10pt 间距跟过去。18 是外层 .padding(.horizontal,18)。
+            let playerWidth = horizontal
+                ? max(240, size.width * 0.46 - 18)
+                : min(316, max(256, (size.width - 36) * 0.36))
             let barHeight = Theme.Layout.FloatingChrome.tabBarHeight
             let bottomOffset: CGFloat = -14
             let landscapeBottomInset: CGFloat = 20
@@ -727,6 +758,10 @@ public struct IOSMainWindow: View {
     /// 那个页面根本不在视图树里，`page()` 会把所有页面 opacity 置 0，
     /// 整屏就只剩窗口底色 —— 表现就是偶发全白屏。这里统一夹到第一个可见板块。
     /// 首帧只建当前板块；其余在第一次被选中时再建。
+    private var followsCurrentOfficial: Bool {
+        binding(for: activeTab).wrappedValue.prefersCurrentOfficial(onHome: activeTab == .home)
+    }
+
     private var activeTab: IOSTab {
         if renderedTabs.contains(selectedTab) { return selectedTab }
         return renderedTabs.first ?? .library
@@ -1287,6 +1322,166 @@ struct IOSLibraryView: View {
     @AppStorage("libraryShowsCloud") private var libraryShowsCloud = true
     @AppStorage("libraryShowsCreatedPlaylists") private var libraryShowsCreatedPlaylists = true
     @AppStorage("libraryShowsCollectedPlaylists") private var libraryShowsCollectedPlaylists = true
+    @AppStorage("libraryShowsOtherAccountsPlaylists") private var libraryShowsOtherAccountsPlaylists = false
+    @AppStorage("libraryHiddenOtherAccountScopes") private var libraryHiddenOtherAccountScopes = ""
+    @StateObject private var otherAccountPlaylists = OtherAccountPlaylistsModel()
+
+    /// 其他账号歌单的缓存签名：只在这些值变化时才重新拉取。
+    private var otherAccountsTaskKey: String {
+        guard libraryShowsOtherAccountsPlaylists else { return "off" }
+        let ids = PlaybackSources.shared.savedAccounts()
+            .map { $0.key }
+            .filter { $0 != activeAccountKey }
+            .sorted()
+        return "on|\(account.activePlatform.rawValue)|\(activeAccountKey ?? "-")|\(libraryHiddenOtherAccountScopes)|\(ids.joined(separator: ","))"
+    }
+
+    /// 当前正在使用的账号键（只排除它本人；同平台的其他账号仍然会列出来）。
+    private var activeAccountKey: String? {
+        let platform = account.activePlatform
+        let accountID: String?
+        switch platform {
+        case .netease: accountID = account.authenticatedAccountID.map(String.init)
+        case .qq: accountID = qqAuth.isLoggedIn ? qqAuth.uin : nil
+        case .kugou, .qishui, .bodian: accountID = extraAuth.activeAccountID
+        }
+        return OtherAccountPlaylistsModel.activeAccountKey(platform: platform, accountID: accountID)
+    }
+
+    /// 当前账号自己的歌单 id。其他账号如果再列一次同一份歌单，就必须跳过：
+    /// 同一个 Section 里出现两行相同 id，SwiftUI 会把行一起吞掉（表现为网易云歌单全没了）。
+    private var ownPlaylistIDs: Set<Int> {
+        Set(account.userPlaylists.map(\.id))
+    }
+
+    private var ownQQPlaylistIDs: Set<String> {
+        // 只有 QQ 是当前激活平台时，`qqAuth` 里的歌单才真的是「我自己」的。
+        // 其它平台下 `qqAuth` 留着的是上一个 QQ 会话的残留，拿它的 id 去做排除，
+        // 会把已保存 QQ 账号的歌单整段吞掉（表现为「创建的歌单里 QQ 的歌单全没了」）。
+        guard account.activePlatform == .qq else { return [] }
+        let created: [QQMusicAuth.PlaylistSummary] =
+            (settings.showLikedInCreated ? (qqAuth.likedPlaylist.map { [$0] } ?? []) : []) + qqAuth.createdPlaylists
+        return Set(created.map(\.id))
+    }
+
+    /// 真正要插入「创建的歌单」的其他账号行（已剔除与自己重复的条目）。
+    private var visibleOtherAccountPlaylists: [OtherAccountPlaylist] {
+        guard libraryShowsOtherAccountsPlaylists else { return [] }
+        return OtherAccountPlaylistsModel.excludingOwn(otherAccountPlaylists.playlists,
+                                                       ownPlaylistIDs: ownPlaylistIDs,
+                                                       ownPlatform: account.activePlatform)
+    }
+
+    private var visibleOtherQQRows: [OtherAccountPlaylistsModel.QqRow] {
+        guard libraryShowsOtherAccountsPlaylists else { return [] }
+        return OtherAccountPlaylistsModel.excludingOwnQQ(otherAccountPlaylists.qqRows,
+                                                         ownPlaylistIDs: ownQQPlaylistIDs)
+    }
+
+    /// 其他账号歌单是否已有可展示的行（普通平台或 QQ）。
+    private var hasOtherAccountRows: Bool {
+        !visibleOtherAccountPlaylists.isEmpty || !visibleOtherQQRows.isEmpty
+    }
+
+    /// 其他账号的歌单行要放进当前平台的「创建的歌单」里：主平台是 QQ 时放进 QQ 那一段，
+    /// 其余情况放进网易云/其它平台那一段，保证同一份数据只出现一次。
+    private var otherAccountRowsInNeteaseSection: Bool { account.activePlatform != .qq }
+
+    /// 创建板块和排序面板共用同一组条目。
+    enum LibraryCreatedRow: Identifiable {
+        case own(PlaylistSummary)
+        case ownQQ(QQMusicAuth.PlaylistSummary)
+        case other(OtherAccountPlaylist)
+        case otherQQ(OtherAccountPlaylistsModel.QqRow)
+
+        var key: String {
+            switch self {
+            case .own(let p): return "self:\(p.id)"
+            case .ownQQ(let p): return "qq:\(p.id)"
+            case .other(let e): return "\(e.platform.rawValue):\(e.playlist.id)"
+            case .otherQQ(let e): return "qq:\(e.accountID):\(e.playlist.id)"
+            }
+        }
+        var id: String { key }
+        var sortItem: NamedPlaylist {
+            switch self {
+            case .own(let p):
+                return NamedPlaylist(id: key, name: p.name, trackCount: p.trackCount, coverURL: p.coverURL?.resizedImageURL(80))
+            case .ownQQ(let p):
+                return NamedPlaylist(id: key, name: p.name, trackCount: p.trackCount, coverURL: Self.qqCoverURL(p.coverURL))
+            case .other(let e):
+                return NamedPlaylist(id: key, name: e.playlist.name, trackCount: e.playlist.trackCount,
+                                     source: e.platform.displayName, coverURL: e.playlist.coverURL?.resizedImageURL(80))
+            case .otherQQ(let e):
+                return NamedPlaylist(id: key, name: e.playlist.name, trackCount: e.playlist.trackCount,
+                                     source: "QQ 音乐", coverURL: Self.qqCoverURL(e.playlist.coverURL))
+            }
+        }
+
+        private static func qqCoverURL(_ raw: String) -> URL? {
+            raw.isEmpty ? nil : URL(string: raw)
+        }
+    }
+
+    private func createdRows(isQQ: Bool) -> [LibraryCreatedRow] {
+        var rows: [LibraryCreatedRow]
+        if isQQ {
+            let own = (settings.showLikedInCreated ? (qqAuth.likedPlaylist.map { [$0] } ?? []) : []) + qqAuth.createdPlaylists
+            rows = own.map { .ownQQ($0) }
+        } else {
+            rows = account.createdPlaylists.map { .own($0) }
+        }
+        rows += visibleOtherAccountPlaylists.map { .other($0) }
+        rows += visibleOtherQQRows.map { .otherQQ($0) }
+        return rows
+    }
+
+    private func orderedCreatedRows(isQQ: Bool) -> [LibraryCreatedRow] {
+        PlaylistOrderStore.ordered(createdRows(isQQ: isQQ), platform: isQQ ? "qq" : "netease", key: \.key)
+    }
+
+    @ViewBuilder
+    private func libraryCreatedRow(_ row: LibraryCreatedRow) -> some View {
+        let item = row.sortItem
+        switch row {
+        case .own(let playlist):
+            NavigationLink(value: Destination.createdPlaylist(playlist.id)) {
+                libraryCreatedLabel(item)
+                    .task(id: playlist.coverURL) { await ImageCache.shared.prefetch(playlist.coverURL?.resizedImageURL(512)) }
+            }
+        case .other(let entry):
+            NavigationLink(value: Destination.createdPlaylist(entry.playlist.id)) {
+                libraryCreatedLabel(item)
+                    .task(id: entry.playlist.coverURL) { await ImageCache.shared.prefetch(entry.playlist.coverURL?.resizedImageURL(512)) }
+            }
+        case .ownQQ(let playlist):
+            NavigationLink(value: Destination.createdQQPlaylist(playlist)) {
+                libraryCreatedLabel(item)
+            }
+        case .otherQQ(let row):
+            NavigationLink(value: Destination.createdQQSavedPlaylist(row)) {
+                libraryCreatedLabel(item)
+            }
+        }
+    }
+
+    private func libraryCreatedLabel(_ item: NamedPlaylist) -> some View {
+        HStack(spacing: 10) {
+            CachedAsyncImage(url: item.coverURL, animated: false)
+                .frame(width: 32, height: 32)
+                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            VStack(alignment: .leading, spacing: 1) {
+                Text(item.name).font(.system(size: 14)).lineLimit(1)
+                Group {
+                    if let source = item.source { Text("\(item.trackCount) 首 · \(source)") }
+                    else { Text("\(item.trackCount) 首") }
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+            }
+        }
+    }
 
     /// “我的音乐”那一组行的顺序与开关，读的是设置里同一批 AppStorage 键。
     private var libraryRowOrder: [String] {
@@ -1367,6 +1562,8 @@ struct IOSLibraryView: View {
         let platformLabel: String
         let avatarURL: URL?
         let isActive: Bool
+        /// 这份保存的登录已经被平台判成过期，需要在名字后面提示重新登录。
+        var isExpired: Bool = false
         let onSelect: () -> Void
     }
 
@@ -1380,6 +1577,7 @@ struct IOSLibraryView: View {
                 platformLabel: "网易云",
                 avatarURL: saved.avatarUrl?.resizedImageURL(80),
                 isActive: isActive,
+                isExpired: AccountSessionHealth.isExpired(platform: .netease, id: String(saved.id)),
                 onSelect: {
                     showQuickAccountPopover = false
                     guard !isActive else { return }
@@ -1401,6 +1599,7 @@ struct IOSLibraryView: View {
                 platformLabel: "QQ 音乐",
                 avatarURL: URL(string: saved.avatarURL),
                 isActive: isActive,
+                isExpired: AccountSessionHealth.isExpired(platform: .qq, id: saved.id),
                 onSelect: {
                     showQuickAccountPopover = false
                     guard !isActive else { return }
@@ -1424,6 +1623,7 @@ struct IOSLibraryView: View {
                 platformLabel: saved.platform.displayName,
                 avatarURL: URL(string: saved.avatarURL),
                 isActive: isActive,
+                isExpired: AccountSessionHealth.isExpired(platform: saved.platform, id: saved.userID),
                 onSelect: {
                     showQuickAccountPopover = false
                     guard !isActive else { return }
@@ -1473,6 +1673,12 @@ struct IOSLibraryView: View {
                                     .font(.system(size: 14, weight: .semibold))
                                     .foregroundStyle(.primary)
                                     .lineLimit(1)
+                                if item.isExpired {
+                                    Text("（登录过期，请重新登录）")
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(.orange)
+                                        .lineLimit(1)
+                                }
                                 Text(item.platformLabel)
                                     .font(.system(size: 11))
                                     .foregroundStyle(.secondary)
@@ -1509,22 +1715,42 @@ struct IOSLibraryView: View {
     @EnvironmentObject private var settings: SettingsManager
     @ObservedObject private var qqAuth = QQMusicAuth.shared
     @State private var showNewPlaylist = false
+    /// 「歌单排序」面板（对齐安卓端那个）：只在「创建的歌单」表头出现。
+    @State private var showPlaylistSort = false
+    /// QQ 账号那一段的歌单排序面板（键前缀 `qq:`）。
+    @State private var showQQPlaylistSort = false
     @State private var newPlaylistName = ""
 
     var body: some View {
         Group {
             #if os(iOS)
             GeometryReader { geo in
-                if HomeView.splitsLandscape(geo.size) {
-                    // 横屏：左栏用户信息 + 我的音乐，右栏创建/收藏的歌单，
-                    // 两栏各是独立 List，滚动互不影响（与「推荐」页同一套判断）。
-                    HStack(alignment: .top, spacing: 0) {
-                        libraryList(columns: .left)
-                            .frame(width: Self.libraryColumnWidth(in: geo.size))
-                        libraryList(columns: .right)
+                let split = HomeView.splitsLandscape(geo.size)
+                Group {
+                    if split {
+                        // 横屏：左栏用户信息 + 我的音乐，右栏创建/收藏的歌单，
+                        // 两栏各是独立 List，滚动互不影响（与「推荐」页同一套判断）。
+                        HStack(alignment: .top, spacing: 0) {
+                            libraryList(columns: .left)
+                                .frame(width: Self.libraryColumnWidth(in: geo.size))
+                            libraryList(columns: .right)
+                        }
+                    } else {
+                        libraryList(columns: .all)
                     }
-                } else {
-                    libraryList(columns: .all)
+                }
+                // 横竖屏切换时列结构会重建，其他账号的歌单经常在这一下没跟上
+                // （表现为「只显示当前平台，转一次竖屏再回来才齐」）。这里强制重取一次。
+                .onChange(of: split) { _ in
+                    Task {
+                        await otherAccountPlaylists.reload(
+                            enabled: libraryShowsOtherAccountsPlaylists,
+                            hiddenScopes: OtherAccountPlaylistsModel.hiddenScopes(from: libraryHiddenOtherAccountScopes),
+                            excludingAccountKey: activeAccountKey,
+                            signature: otherAccountsTaskKey,
+                            force: true
+                        )
+                    }
                 }
             }
             #else
@@ -1532,6 +1758,15 @@ struct IOSLibraryView: View {
             #endif
         }
         .navigationTitle("我的")
+        // 其他账号的歌单与当前平台无关，挂在这里保证任何平台分支下都会加载一次。
+        .task(id: otherAccountsTaskKey) {
+            await otherAccountPlaylists.reload(
+                enabled: libraryShowsOtherAccountsPlaylists,
+                hiddenScopes: OtherAccountPlaylistsModel.hiddenScopes(from: libraryHiddenOtherAccountScopes),
+                excludingAccountKey: activeAccountKey,
+                signature: otherAccountsTaskKey
+            )
+        }
         .toolbar {
             // 两个按钮放进同一个分组，系统才会把它们并排靠在一起；
             // 分两条 ToolbarItem 会被拉开成左右两端。
@@ -1619,6 +1854,20 @@ struct IOSLibraryView: View {
             }
             Button("取消", role: .cancel) { newPlaylistName = "" }
         }
+        .sheet(isPresented: $showQQPlaylistSort) {
+            PlaylistSortView(
+                platform: "qq",
+                items: createdRows(isQQ: true).map(\.sortItem),
+                onCreate: { showQQPlaylistSort = false; showNewPlaylist = true }
+            )
+        }
+        .sheet(isPresented: $showPlaylistSort) {
+            PlaylistSortView(
+                platform: "netease",
+                items: createdRows(isQQ: false).map(\.sortItem),
+                onCreate: { showPlaylistSort = false; showNewPlaylist = true }
+            )
+        }
     }
 
     /// 左栏宽度 = 底栏播放器胶囊的右边缘，和安卓端 `--player-edge` 同一条公式。
@@ -1632,6 +1881,9 @@ struct IOSLibraryView: View {
             // Profile / Login header
             if columns != .right { Section {
                 SyncedLoginButtons()
+                    // 打开「我的」时补刷一次会员状态：登录那次若失败（网络抖动、
+                    // token 还没落盘），徽章会一直空着——和 Coda 的 refreshMemberships() 对齐。
+                    .task { await extraAuth.refreshMemberships() }
                 if let profile = extraAuth.syntheticProfile ?? account.profile {
                     HStack(spacing: 14) {
                         CachedAsyncImage(url: profile.avatarUrl?.resizedImageURL(128))
@@ -1774,31 +2026,23 @@ struct IOSLibraryView: View {
                 let qqCreatedLists: [QQMusicAuth.PlaylistSummary] =
                     (settings.showLikedInCreated ? (qqAuth.likedPlaylist.map { [$0] } ?? []) : [])
                     + qqAuth.createdPlaylists
-                if columns != .left, libraryShowsCreatedPlaylists, !qqCreatedLists.isEmpty {
+                if columns != .left, libraryShowsCreatedPlaylists,
+                   !qqCreatedLists.isEmpty || (hasOtherAccountRows && !otherAccountRowsInNeteaseSection) {
                     Section {
-                        ForEach(qqCreatedLists) { playlist in
-                            NavigationLink {
-                                QQPlaylistDetailView(playlist: playlist)
-                            } label: {
-                                HStack(spacing: 10) {
-                                    CachedAsyncImage(url: URL(string: playlist.coverURL), animated: false)
-                                        .frame(width: 32, height: 32)
-                                        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                                    VStack(alignment: .leading, spacing: 1) {
-                                        Text(playlist.name)
-                                            .font(.system(size: 14))
-                                            .lineLimit(1)
-                                        Text("\(playlist.trackCount) 首")
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                    }
-                                }
-                            }
+                        ForEach(orderedCreatedRows(isQQ: true)) { row in
+                            libraryCreatedRow(row)
                         }
                     } header: {
                         HStack {
                             Text("创建的歌单")
                             Spacer()
+                            Button {
+                                showQQPlaylistSort = true
+                            } label: {
+                                Image(systemName: "arrow.up.arrow.down")
+                                    .font(.system(size: 13, weight: .semibold))
+                            }
+                            .accessibilityLabel("歌单排序")
                             Button {
                                 showNewPlaylist = true
                             } label: {
@@ -1843,30 +2087,22 @@ struct IOSLibraryView: View {
                 }
 
                 if columns != .left, libraryShowsCreatedPlaylists {
-                    if !account.createdPlaylists.isEmpty || extraAuth.isLoggedIn {
+                    if !account.createdPlaylists.isEmpty || extraAuth.isLoggedIn || hasOtherAccountRows {
                         Section {
-                            ForEach(account.createdPlaylists) { playlist in
-                                NavigationLink(value: Destination.playlist(playlist.id)) {
-                                    HStack(spacing: 10) {
-                                        CachedAsyncImage(url: playlist.coverURL?.resizedImageURL(80), animated: false)
-                                        .task(id: playlist.coverURL) { await ImageCache.shared.prefetch(playlist.coverURL?.resizedImageURL(512)) }
-                                            .frame(width: 32, height: 32)
-                                            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                                        VStack(alignment: .leading, spacing: 1) {
-                                            Text(playlist.name)
-                                                .font(.system(size: 14))
-                                                .lineLimit(1)
-                                            Text("\(playlist.trackCount) 首")
-                                                .font(.caption)
-                                                .foregroundStyle(.secondary)
-                                        }
-                                    }
-                                }
+                            ForEach(orderedCreatedRows(isQQ: false)) { row in
+                                libraryCreatedRow(row)
                             }
                         } header: {
                             HStack {
                                 Text("创建的歌单")
                                 Spacer()
+                                Button {
+                                    showPlaylistSort = true
+                                } label: {
+                                    Image(systemName: "arrow.up.arrow.down")
+                                        .font(.system(size: 13, weight: .semibold))
+                                }
+                                .accessibilityLabel("歌单排序")
                                 Button {
                                     showNewPlaylist = true
                                 } label: {

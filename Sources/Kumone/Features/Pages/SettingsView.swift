@@ -43,11 +43,12 @@ struct SettingsSheet: View {
 
 struct SettingsView: View {
     @ObservedObject private var playbackSources = PlaybackSources.shared
+    @ObservedObject private var customSources = CustomSourceStore.shared
     private var playbackSourceMode: Binding<String> {
         Binding(
             get: { playbackSources.mode.rawValue },
             set: { newValue in
-                let next = PlaybackSources.Mode(rawValue: newValue) ?? .automatic
+                let next = PlaybackSources.Mode(stored: newValue)
                 guard playbackSources.mode != next else { return }
                 playbackSources.setMode(next)
                 PlayerService.shared.reloadCurrentTrackForSourceChange()
@@ -66,8 +67,75 @@ struct SettingsView: View {
     @AppStorage("startTab") private var startTab = "library"
     @AppStorage(HomeFeed.hiddenSectionsKey) private var hiddenHomeSections = ""
     @AppStorage("libraryOrder") private var libraryOrder = "liked,daily,recents,collections,downloads,cloud,rank"
+    @AppStorage(HomeFeedBlock.blocksKey) private var homeFeedBlocks = ""
+    @AppStorage("homePlatformHeaderBar") private var homePlatformHeaderBar = true
+    @AppStorage(HomeFeedBlock.orderKey) private var homeFeedOrder = HomeFeedBlock.defaultOrder
     @AppStorage("libraryShowsCreatedPlaylists") private var libraryShowsCreatedPlaylists = true
     @AppStorage("libraryShowsCollectedPlaylists") private var libraryShowsCollectedPlaylists = true
+    @AppStorage("libraryShowsOtherAccountsPlaylists") private var libraryShowsOtherAccountsPlaylists = false
+    @AppStorage("libraryHiddenOtherAccountScopes") private var libraryHiddenOtherAccountScopes = ""
+
+    private struct OtherAccountEntry: Identifiable {
+        let platform: MusicPlatform
+        let accountID: String
+        let accountLabel: String
+        var key: String { OtherAccountPlaylistsModel.scopeKey(platform: platform, accountID: accountID) }
+        var id: String { key }
+    }
+
+    /// 「展示其他已登录账号的歌单」下的逐账号开关列表。
+    /// 当前正在使用的账号键：只排除它本人，同平台的其他账号仍然可单独开关。
+    private var activeAccountKey: String? {
+        let platform = account.activePlatform
+        let accountID: String?
+        switch platform {
+        case .netease: accountID = account.authenticatedAccountID.map(String.init)
+        case .qq: accountID = QQMusicAuth.shared.isLoggedIn ? QQMusicAuth.shared.uin : nil
+        case .kugou, .qishui, .bodian: accountID = ExtraPlatformAuthStore.shared.activeAccountID
+        }
+        return OtherAccountPlaylistsModel.activeAccountKey(platform: platform, accountID: accountID)
+    }
+
+    private var otherAccountsForPlaylists: [OtherAccountEntry] {
+        PlaybackSources.shared.savedAccounts().compactMap { saved in
+            let platform = saved.platform.platform
+            guard !saved.id.isEmpty, saved.key != activeAccountKey else { return nil }
+            return OtherAccountEntry(platform: platform,
+                                     accountID: saved.id,
+                                     accountLabel: Self.nickname(platform: platform, accountID: saved.id) ?? saved.id)
+        }
+        .sorted { $0.key < $1.key }
+    }
+
+    /// 账号显示名：从各平台已保存列表里取昵称，取不到就用 id。
+    private static func nickname(platform: MusicPlatform, accountID: String) -> String? {
+        switch platform {
+        case .netease:
+            guard let uid = Int(accountID) else { return nil }
+            let name = AccountStore.shared.savedAccounts.first { $0.id == uid }?.nickname ?? ""
+            return name.isEmpty ? nil : name
+        case .qq:
+            let name = QQMusicAuth.shared.savedAccounts.first { $0.id == accountID }?.nickname ?? ""
+            return name.isEmpty ? nil : name
+        case .kugou, .qishui, .bodian:
+            let name = ExtraPlatformAuthStore.shared.savedAccounts
+                .first { $0.platform == platform && $0.userID == accountID }?.nickname ?? ""
+            return name.isEmpty ? nil : name
+        }
+    }
+
+    private func otherAccountToggle(_ entry: OtherAccountEntry) -> Binding<Bool> {
+        Binding(
+            get: {
+                !OtherAccountPlaylistsModel.hiddenScopes(from: libraryHiddenOtherAccountScopes).contains(entry.key)
+            },
+            set: { isOn in
+                var hidden = OtherAccountPlaylistsModel.hiddenScopes(from: libraryHiddenOtherAccountScopes)
+                if isOn { hidden.remove(entry.key) } else { hidden.insert(entry.key) }
+                libraryHiddenOtherAccountScopes = hidden.sorted().joined(separator: ",")
+            }
+        )
+    }
     @AppStorage("libraryShowsLiked") private var libraryShowsLiked = true
     @AppStorage("libraryShowsDaily") private var libraryShowsDaily = true
     @AppStorage("libraryShowsRecents") private var libraryShowsRecents = true
@@ -351,6 +419,67 @@ struct SettingsView: View {
         }
     }
 
+    private var feedStore: ReorderStore {
+        ReorderStore(order: orderedHomeFeedBlocks) { keys in
+            homeFeedOrder = keys.joined(separator: ",")
+        }
+    }
+
+    private var orderedHomeFeedBlocks: [String] {
+        HomeFeedBlock.order(homeFeedOrder).map(\.rawValue)
+    }
+
+    /// 与推荐页同一套自愈规则：至少保留一个平台，缺省是「我的音乐 + 当前主平台」。
+    private var enabledHomeFeedBlocks: Set<HomeFeedBlock> {
+        HomeFeedBlock.sanitized(homeFeedBlocks, active: account.activePlatform)
+    }
+
+    private func homeFeedBinding(for block: HomeFeedBlock) -> Binding<Bool> {
+        Binding(
+            get: { enabledHomeFeedBlocks.contains(block) },
+            set: { isOn in
+                var set = enabledHomeFeedBlocks
+                if isOn {
+                    set.insert(block)
+                } else {
+                    set.remove(block)
+                }
+                // 关掉最后一个平台板块会让推荐页彻底没有平台内容，直接拒绝并保持原状。
+                if set.intersection(HomeFeedBlock.platformBlocks).isEmpty {
+                    let current = HomeFeedBlock.block(for: account.activePlatform) ?? .netease
+                    set.insert(current)
+                }
+                homeFeedBlocks = HomeFeedBlock.serialized(set, order: HomeFeedBlock.order(homeFeedOrder))
+            }
+        )
+    }
+
+    /// 「我的音乐」可以随意开关；平台板块在只剩它一个时强制开启（开关变灰，不可关闭）。
+    private func homeFeedRow(_ block: HomeFeedBlock) -> some View {
+        let forced = HomeFeedBlock.isLastEnabledPlatform(block, in: enabledHomeFeedBlocks)
+        return reorderRow(block.rawValue, title: block.title,
+                          isOn: homeFeedBinding(for: block), store: { feedStore })
+            .disabled(forced)
+            .opacity(forced ? 0.45 : 1)
+    }
+
+    private var orderedPlatformFeedRows: [HomeFeedBlock] {
+        HomeFeedBlock.order(homeFeedOrder)
+    }
+
+    @ViewBuilder
+    private var multiPlatformFeedSection: some View {
+        DisclosureGroup("多平台推荐页") {
+            Toggle("平台标题收纳条（关闭后显示大号平台名）", isOn: $homePlatformHeaderBar)
+            ForEach(orderedPlatformFeedRows) { block in
+                homeFeedRow(block)
+            }
+            Text("默认打开当前平台，其余四个平台关闭；打开后推荐页会出现该平台推荐页的整块内容（网易云为推荐歌单）。只剩一个平台时无法关闭，需要先打开别的平台。点右侧三个点可调整板块在推荐页里从上到下的顺序。")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+        }
+    }
+
     /// 三点按钮的圆底：iOS 26 起用 `glassEffect`，旧系统退回材质圆。
     @ViewBuilder
     private var dragHandleSurface: some View {
@@ -406,6 +535,84 @@ struct SettingsView: View {
         reorderRow(key, title: libraryRowTitle(key), isOn: libraryRowBinding(for: key), store: { libraryStore })
     }
 
+    #if os(iOS)
+    @ObservedObject private var qualityPlayer = PlayerService.shared
+    @State private var confirmedMemberPlatforms: [MusicPlatform] = []
+    #endif
+
+    private var qualityPlatform: MusicPlatform? {
+        let active = account.activePlatform
+        guard playbackSources.mode == .accounts else { return active }
+        let saved = playbackSources.savedAccounts(excluding: active.source).filter { $0.isMember == true }.map { $0.platform.platform }
+        #if os(iOS)
+        let members = (confirmedMemberPlatforms + saved).filter { $0 != active }
+        if let tag = qualityPlayer.borrowedPlatform,
+           qualityPlayer.customSourcePlatform == nil,
+           let actual = members.first(where: { $0.source.displayTag == tag }) { return actual }
+        return members.first
+        #else
+        return saved.first
+        #endif
+    }
+
+    /// 自定义音源背后接的平台（聆澜同时接网易云 / QQ / 酷狗），决定音质叫法。
+    private var customSourcePlatforms: [MusicPlatform] {
+        var platforms: [MusicPlatform] = []
+        for source in customSources.enabledSources {
+            for key in (source.capabilities ?? [:]).keys {
+                guard let platform = MusicPlatform(lxKey: key), !platforms.contains(platform) else { continue }
+                platforms.append(platform)
+            }
+        }
+        return platforms
+    }
+
+    /// 这个模式下音质可能来自哪些平台：决定列表里收哪些档位、每档怎么叫。
+    private var qualityPlatforms: [MusicPlatform?] {
+        if playbackSources.mode == .custom {
+            let platforms = customSourcePlatforms
+            return platforms.isEmpty ? [nil] : platforms.map { Optional($0) }
+        }
+        var list: [MusicPlatform?] = [qualityPlatform]
+        guard playbackSources.mode != .official else { return list }
+        let members = playbackSources.savedAccounts(excluding: account.activePlatform.source).map(\.platform.platform)
+        for platform in members where !list.contains(platform) { list.append(platform) }
+        for platform in customSourcePlatforms where !list.contains(platform) { list.append(platform) }
+        return list
+    }
+
+    private var qualityOptions: [AudioQuality] {
+        if playbackSources.mode == .custom { return customSources.selectableQualities }
+        return AudioQuality.choices(for: qualityPlatforms)
+    }
+
+    /// 档位名跟随来源平台的官方叫法；多平台候选时并列显示，例如「超清母带 / 臻品母带 2.0」。
+    private func qualityLabel(_ quality: AudioQuality) -> String {
+        AudioQuality.label(for: quality, platforms: qualityPlatforms)
+    }
+
+    private func clamped(_ quality: AudioQuality) -> AudioQuality? {
+        qualityOptions.last { $0.qualityRank <= quality.qualityRank }
+    }
+
+    private var audioQualityBinding: Binding<AudioQuality?> {
+        Binding(
+            get: { clamped(settings.audioQuality) },
+            set: { newValue in
+                guard let newValue, settings.audioQuality != newValue else { return }
+                settings.audioQuality = newValue
+                PlayerService.shared.reloadCurrentTrackForQualityChange()
+            }
+        )
+    }
+
+    private var downloadQualityBinding: Binding<AudioQuality?> {
+        Binding(
+            get: { clamped(settings.downloadQuality) },
+            set: { if let value = $0 { settings.downloadQuality = value } }
+        )
+    }
+
     private var settingsForm: some View {
         Form {
             Section {
@@ -414,28 +621,22 @@ struct SettingsView: View {
                         Text(mode.title).tag(mode.rawValue)
                     }
                 }
-                Picker("音质", selection: Binding(
-                    get: { settings.audioQuality.normalized },
-                    set: { newValue in
-                        guard settings.audioQuality.normalized != newValue else { return }
-                        settings.audioQuality = newValue
-                        PlayerService.shared.reloadCurrentTrackForQualityChange()
-                    }
-                )) {
-                    ForEach(AudioQuality.selectable) { quality in
-                        Text(quality.displayName).tag(quality)
-                    }
+                if qualityOptions.isEmpty {
+                    let message = playbackSources.mode == .custom
+                        ? (customSources.hasEnabledSources ? "未检测到可用音质" : "未启用自定义音源")
+                        : "无可用会员平台"
+                    LabeledContent("音质", value: message)
+                    LabeledContent("下载音质", value: message)
+                } else {
+                    Picker("音质", selection: audioQualityBinding) {
+                        ForEach(qualityOptions) { quality in Text(qualityLabel(quality)).tag(Optional(quality)) }
+                        if clamped(settings.audioQuality) == nil { Text("请选择").tag(nil as AudioQuality?) }
+                    }.accessibilityIdentifier("settingsAudioQuality")
+                    Picker("下载音质", selection: downloadQualityBinding) {
+                        ForEach(qualityOptions) { quality in Text(qualityLabel(quality)).tag(Optional(quality)) }
+                        if clamped(settings.downloadQuality) == nil { Text("请选择").tag(nil as AudioQuality?) }
+                    }.accessibilityIdentifier("settingsDownloadQuality")
                 }
-                    .accessibilityIdentifier("settingsAudioQuality")
-                Picker("下载音质", selection: Binding(
-                    get: { settings.downloadQuality.normalized },
-                    set: { settings.downloadQuality = $0 }
-                )) {
-                    ForEach(AudioQuality.selectable) { quality in
-                        Text(quality.displayName).tag(quality)
-                    }
-                }
-                .accessibilityIdentifier("settingsDownloadQuality")
                 #if os(iOS)
                 NavigationLink(value: SettingsPage.soundEffects) {
                     HStack {
@@ -447,6 +648,14 @@ struct SettingsView: View {
                 }
                 .accessibilityValue(settings.soundEffectPreset.displayName)
                 .accessibilityIdentifier("settingsSoundEffectsButton")
+                SleepTimerMenu(player: PlayerService.shared)
+                Toggle("自动续播", isOn: $settings.autoResumeOnLaunch)
+                if settings.autoResumeOnLaunch {
+                    Toggle("主动暂停时不续播", isOn: $settings.autoResumeSkipsUserPause)
+                    Text("上一次退出是主动暂停就不出声；被系统终止或崩溃时才接着上次的进度继续播。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
                 #endif
             } header: {
                 #if os(iOS)
@@ -454,25 +663,39 @@ struct SettingsView: View {
                 #else
                 Text("播放")
                 #endif
+            } footer: {
+                if playbackSources.mode == .custom {
+                    Text("选项来自已启用音源。所选档位不可用时逐档降低；播放与下载显示已确认的实际音质。")
+                } else if !qualityPlatforms.isEmpty {
+                    Text("音质选项：\(qualityPlatforms.compactMap { $0?.displayName }.joined(separator: "、"))。所选档位不可用时逐档降低。")
+                } else {
+                    Text("所选档位不可用时逐档降低。")
+                }
             }
+            #if os(iOS)
+            .task(id: "\(account.activePlatform.rawValue)|\(playbackSources.mode.rawValue)") {
+                confirmedMemberPlatforms = []
+                guard playbackSources.mode == .accounts else { return }
+                let members = await playbackSources.rankedAccounts(excluding: account.activePlatform.source)
+                guard !Task.isCancelled else { return }
+                confirmedMemberPlatforms = members.filter { $0.isMember == true }.map { $0.platform.platform }
+            }
+            #endif
+            #if os(iOS)
+            // 与安卓一致：「冷启动板块」单独成组，紧跟在「播放与音效」之后。
+            Section("启动") {
+                Picker("冷启动板块", selection: $startTab) {
+                    Text("自动（第一个板块）").tag("auto")
+                    ForEach(orderedTabs, id: \.self) { tab in
+                        Text(tabTitle(tab)).tag(tab)
+                    }
+                }
+            }
+            #endif
             CustomSourcesSection(presentation: customSourcesPresentation)
             #if os(iOS)
             Section("板块管理") {
                 DisclosureGroup("主页板块") {
-                    Toggle("底栏歌词", isOn: $bottomBarLyrics)
-                    Picker("底栏歌词对齐", selection: $lyricBarAlignment) {
-                        Text("居左").tag("left")
-                        Text("居中").tag("center")
-                        Text("居右").tag("right")
-                    }
-                    Toggle("底栏文字", isOn: $showsTabBarLabels)
-                    Toggle("我的页搜索按钮", isOn: $librarySearchButton)
-                    Picker("冷启动板块", selection: $startTab) {
-                        Text("自动（第一个板块）").tag("auto")
-                        ForEach(orderedTabs, id: \.self) { tab in
-                            Text(tabTitle(tab)).tag(tab)
-                        }
-                    }
                     ForEach(orderedTabs, id: \.self) { tab in
                         sectionRow(tab)
                     }
@@ -490,11 +713,27 @@ struct SettingsView: View {
                         .foregroundStyle(.secondary)
                 }
 
+                multiPlatformFeedSection
+
                 DisclosureGroup("主页歌单展示") {
                     Toggle("展示创建的歌单", isOn: $libraryShowsCreatedPlaylists)
                     Toggle("展示收藏的歌单", isOn: $libraryShowsCollectedPlaylists)
                     Toggle("我喜欢的音乐显示在创建的歌单", isOn: $settings.showLikedInCreated)
-                    Text("关掉后“我的”页不再显示对应的歌单分组，歌单本身不会被删除。")
+                    Toggle("展示其他已登录账号的歌单", isOn: $libraryShowsOtherAccountsPlaylists)
+                    if libraryShowsOtherAccountsPlaylists {
+                        ForEach(otherAccountsForPlaylists, id: \.key) { entry in
+                            Toggle(isOn: otherAccountToggle(entry)) {
+                                Text("\(entry.platform.displayName) · \(entry.accountLabel)")
+                                    .font(.system(size: 14))
+                            }
+                        }
+                        if otherAccountsForPlaylists.isEmpty {
+                            Text("没有其他已保存账号。")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    Text("关掉后“我的”页不再显示对应的歌单分组，歌单本身不会被删除。打开“展示其他已登录账号的歌单”后，其他已保存账号创建的歌单也会出现在“创建的歌单”里（用各自账号的凭证实时读取，不会切换当前账号）。")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
@@ -517,10 +756,20 @@ struct SettingsView: View {
                         librarySectionRow(key)
                     }
                 }
+                multiPlatformFeedSection
                 DisclosureGroup("主页歌单展示") {
                     Toggle("展示创建的歌单", isOn: $libraryShowsCreatedPlaylists)
                     Toggle("展示收藏的歌单", isOn: $libraryShowsCollectedPlaylists)
                     Toggle("我喜欢的音乐显示在创建的歌单", isOn: $settings.showLikedInCreated)
+                    Toggle("展示其他已登录账号的歌单", isOn: $libraryShowsOtherAccountsPlaylists)
+                    if libraryShowsOtherAccountsPlaylists {
+                        ForEach(otherAccountsForPlaylists, id: \.key) { entry in
+                            Toggle(isOn: otherAccountToggle(entry)) {
+                                Text("\(entry.platform.displayName) · \(entry.accountLabel)")
+                                    .font(.system(size: 14))
+                            }
+                        }
+                    }
                 }
                 recommendedSectionControls
             }
@@ -532,6 +781,7 @@ struct SettingsView: View {
                     collectionCoverOptions
                 }
                 Picker("横屏歌单封面风格", selection: coverPreference.landscapeSelection) {
+                    Text("Cover Flow").tag("coverFlow")
                     collectionCoverOptions
                     Text("渐变封面流光").tag("gradientFlow")
                 }
@@ -541,9 +791,22 @@ struct SettingsView: View {
                         Text(appearance.displayName).tag(appearance)
                     }
                 }
+                #if os(iOS)
+                // 与安卓「外观」分组同一顺序：底栏歌词 → 对齐 → 底栏文字 → 我的页搜索按钮。
+                Toggle("底栏歌词", isOn: $bottomBarLyrics)
+                Picker("底栏歌词对齐", selection: $lyricBarAlignment) {
+                    Text("居左").tag("left")
+                    Text("居中").tag("center")
+                    Text("居右").tag("right")
+                }
+                Toggle("底栏文字", isOn: $showsTabBarLabels)
+                Toggle("我的页搜索按钮", isOn: $librarySearchButton)
+                #endif
+                #if os(macOS)
                 Toggle("点击封面打开专辑", isOn: $settings.openAlbumOnArtworkClick)
                 Toggle("显示歌词翻译", isOn: $settings.showLyricsTranslation)
                 Toggle("逐字歌词（卡拉OK）", isOn: $settings.verbatimLyrics)
+                #endif
                 Picker("日文歌词读音", selection: $settings.lyricsAnnotation) {
                     ForEach(LyricsAnnotation.allCases) { annotation in
                         Text(annotation.displayName).tag(annotation)
@@ -608,6 +871,9 @@ struct SettingsView: View {
                     HStack(spacing: 10) {
                         accountRowAvatar(URL(string: extraAuth.avatarURL))
                         Text(extraAuth.nickname.isEmpty ? "\(platform.displayName)用户" : extraAuth.nickname)
+                        if AccountSessionHealth.isExpired(platform: platform, id: extraAuth.userID) {
+                            Text("（登录过期，请重新登录）").font(.caption).foregroundStyle(.orange)
+                        }
                         Text("当前账号")
                             .font(.caption)
                             .foregroundStyle(.secondary)
@@ -637,6 +903,9 @@ struct SettingsView: View {
                     HStack(spacing: 10) {
                         accountRowAvatar(profile.avatarUrl?.resizedImageURL(64))
                         Text(profile.nickname)
+                        if AccountSessionHealth.isExpired(platform: .netease, id: String(profile.userId)) {
+                            Text("（登录过期，请重新登录）").font(.caption).foregroundStyle(.orange)
+                        }
                         Text("当前账号")
                             .font(.caption)
                             .foregroundStyle(.secondary)
@@ -666,6 +935,9 @@ struct SettingsView: View {
                     HStack(spacing: 10) {
                         accountRowAvatar(URL(string: qqAuth.avatarURL))
                         Text(qqAuth.nickname.isEmpty ? "QQ音乐用户" : qqAuth.nickname)
+                        if AccountSessionHealth.isExpired(platform: .qq, id: qqAuth.uin) {
+                            Text("（登录过期，请重新登录）").font(.caption).foregroundStyle(.orange)
+                        }
                         Text("当前账号")
                             .font(.caption)
                             .foregroundStyle(.secondary)
@@ -713,6 +985,9 @@ struct SettingsView: View {
                             HStack(spacing: 10) {
                                 accountRowAvatar(saved.avatarUrl?.resizedImageURL(64))
                                 Text(saved.nickname.isEmpty ? String(localized: "网易云账号") : saved.nickname)
+                                if AccountSessionHealth.isExpired(platform: .netease, id: String(saved.id)) {
+                                    Text("（登录过期，请重新登录）").font(.caption).foregroundStyle(.orange)
+                                }
                                 Spacer()
                                 Text("网易云")
                                     .font(.caption)
@@ -751,6 +1026,9 @@ struct SettingsView: View {
                             HStack(spacing: 10) {
                                 accountRowAvatar(URL(string: saved.avatarURL))
                                 Text(saved.nickname.isEmpty ? "QQ音乐用户" : saved.nickname)
+                                if AccountSessionHealth.isExpired(platform: .qq, id: saved.id) {
+                                    Text("（登录过期，请重新登录）").font(.caption).foregroundStyle(.orange)
+                                }
                                 Spacer()
                                 Text("QQ 音乐")
                                     .font(.caption)
@@ -789,6 +1067,9 @@ struct SettingsView: View {
                             HStack(spacing: 10) {
                                 accountRowAvatar(URL(string: saved.avatarURL))
                                 Text(saved.nickname.isEmpty ? "\(saved.platform.displayName)用户" : saved.nickname)
+                                if AccountSessionHealth.isExpired(platform: saved.platform, id: saved.userID) {
+                                    Text("（登录过期，请重新登录）").font(.caption).foregroundStyle(.orange)
+                                }
                                 Spacer()
                                 Text(saved.platform.shortBadge)
                                     .font(.caption)
@@ -838,6 +1119,30 @@ struct SettingsView: View {
                     .disabled(switchingAccount != nil)
                     #endif
                 }
+                // 登录数据搬运：与 Coda 同一套「剪贴板 JSON」思路，格式见 LoginTransferService。
+                Button {
+                    do {
+                        Platform.copyToPasteboard(string: try LoginTransferService.exportText())
+                        toasts.show("登录数据已复制到剪贴板")
+                    } catch {
+                        toasts.show(error.localizedDescription)
+                    }
+                } label: {
+                    Label("导出登录数据到剪贴板", systemImage: "square.and.arrow.up")
+                }
+                .disabled(switchingAccount != nil)
+
+                Button {
+                    do {
+                        let count = try LoginTransferService.importText(Platform.pasteboardString ?? "")
+                        toasts.show(count > 0 ? "已导入 \(count) 个账号，可在列表中启用" : "当前账号均已在本机，无需重复导入")
+                    } catch {
+                        toasts.show(error.localizedDescription)
+                    }
+                } label: {
+                    Label("从剪贴板导入登录数据", systemImage: "square.and.arrow.down")
+                }
+                .disabled(switchingAccount != nil)
             }
 
             Section {

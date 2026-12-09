@@ -162,7 +162,10 @@ struct DailySongsView: View {
             isLoading = false
             return
         }
-        guard account.isLoggedIn else {
+        // 激活的是别的平台时，网易云会话是空的；改用保存的网易云账号取每日推荐，
+        // 这样多平台推荐页里那块「每日推荐」点进来也有内容（与安卓一致）。
+        let savedNetease = SavedNeteaseSession.shared.client()
+        guard account.isLoggedIn || savedNetease != nil else {
             isLoading = false
             errorMessage = String(localized: "登录后才能查看每日推荐")
             return
@@ -170,7 +173,7 @@ struct DailySongsView: View {
         isLoading = true
         errorMessage = nil
         do {
-            tracks = try await MusicAPI.dailyRecommendSongs()
+            tracks = try await MusicAPI.dailyRecommendSongs(using: savedNetease)
             isLoading = false
         } catch {
             isLoading = false

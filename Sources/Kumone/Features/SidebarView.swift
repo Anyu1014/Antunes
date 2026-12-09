@@ -134,7 +134,7 @@ struct SidebarView: View {
                 if !account.createdPlaylists.isEmpty && showsCreatedPlaylists {
                     Section {
                         ForEach(account.createdPlaylists) { playlist in
-                            playlistRow(playlist)
+                            playlistRow(playlist, created: true)
                         }
                     } header: {
                         HStack {
@@ -209,17 +209,22 @@ struct SidebarView: View {
         )
     }
 
-    private func playlistRow(_ playlist: PlaylistSummary) -> some View {
-        SidebarPlaylistRow(
+    private func playlistRow(_ playlist: PlaylistSummary, created: Bool = false) -> some View {
+        #if os(iOS)
+        let item: SidebarItem = created ? .createdPlaylist(playlist.id) : .playlist(playlist.id)
+        #else
+        let item: SidebarItem = .playlist(playlist.id)
+        #endif
+        return SidebarPlaylistRow(
             playlist: playlist,
-            isSelected: selection == .playlist(playlist.id),
-            action: { selection = .playlist(playlist.id) }
+            isSelected: selection == item,
+            action: { selection = item }
         )
         .contextMenu {
             Button("播放") {
                 Task {
                     if let detail = try? await MusicAPI.playlistDetail(id: playlist.id) {
-                        await playPlaylist(detail)
+                        await playPlaylist(detail, created: created)
                     }
                 }
             }
@@ -242,7 +247,7 @@ struct SidebarView: View {
         }
     }
 
-    private func playPlaylist(_ detail: MusicAPI.PlaylistDetailResponse) async {
+    private func playPlaylist(_ detail: MusicAPI.PlaylistDetailResponse, created: Bool) async {
         var tracks = detail.playlist.tracks
         if tracks.count < detail.playlist.trackCount {
             let ids = detail.playlist.trackIds.map(\.id)
@@ -250,7 +255,11 @@ struct SidebarView: View {
                 tracks = full.songs
             }
         }
+        #if os(iOS)
+        PlayerService.shared.play(tracks: tracks, source: .playlist(detail.playlist.id), preferCurrentOfficial: created)
+        #else
         PlayerService.shared.play(tracks: tracks, source: .playlist(detail.playlist.id))
+        #endif
     }
 
     @ViewBuilder

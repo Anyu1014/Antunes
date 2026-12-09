@@ -86,6 +86,7 @@ final class ExtraPlatformAuthStore: ObservableObject {
     }
 
     private var records: [SavedRecord] = []
+    private var lastMembershipRefresh = Date.distantPast
     private let defaults = UserDefaults.standard
 
     private init() {
@@ -336,6 +337,18 @@ final class ExtraPlatformAuthStore: ObservableObject {
         }
     }
 
+    /// 按需刷新所有已保存账号的会员状态（酷狗/汽水/波点）。
+    /// 只在登录、激活、切换时刷一次的话，第一次若失败（网络抖动、token 还没落盘）
+    /// 徽章会一直停在空值——打开「我的 / 账号」时再补一次，和 Coda 的 refreshMemberships() 对齐。
+    func refreshMemberships(minInterval: TimeInterval = 300) async {
+        let now = Date()
+        guard now.timeIntervalSince(lastMembershipRefresh) >= minInterval else { return }
+        lastMembershipRefresh = now
+        for rec in records where rec.platform == .kugou || rec.platform == .qishui || rec.platform == .bodian {
+            await refreshMembership(for: rec.id)
+        }
+    }
+
     private func refreshMembership(for id: String) async {
         guard let idx = records.firstIndex(where: { $0.id == id }) else { return }
         let rec = records[idx]
@@ -370,6 +383,14 @@ final class ExtraPlatformAuthStore: ObservableObject {
     }
 
     private func publishState() {
+        // 凭证被清掉的账号就是「已经被自动退出」的那批：标记后列表上提示重新登录。
+        for record in records {
+            if record.credentials.isEmpty {
+                AccountSessionHealth.markExpired(platform: record.platform, id: record.userID)
+            } else {
+                AccountSessionHealth.clearExpired(platform: record.platform, id: record.userID)
+            }
+        }
         savedAccounts = records.map {
             SavedAccountSummary(
                 id: $0.id,
@@ -395,7 +416,7 @@ final class ExtraPlatformAuthStore: ObservableObject {
         }
     }
 
-    private static func extractUserID(platform: MusicPlatform, credentials: [String: String]) -> String {
+    nonisolated static func extractUserID(platform: MusicPlatform, credentials: [String: String]) -> String {
         switch platform {
         case .kugou:
             return (credentials["userid"] ?? credentials["user_id"] ?? "").filter(\.isNumber)
@@ -556,5 +577,57 @@ final class ExtraPlatformAuthStore: ObservableObject {
             return placeholder.absoluteString
         }
         return ""
+    }
+}
+
+// MARK: - 登录数据搬运
+
+extension ExtraPlatformAuthStore {
+    /// 供登录数据导入校验：凭证里解析出的账号标识。
+    nonisolated static func transferUserID(platform: MusicPlatform, credentials: [String: String]) -> String {
+        extractUserID(platform: platform, credentials: credentials)
+    }
+}
+
+@MainActor
+extension ExtraPlatformAuthStore {
+    /// 登录数据导出：本机保存的全部酷狗 / 汽水 / 波点账号。
+    func loginTransferRecords() -> [LoginTransferAccount] {
+        records
+            .filter { $0.platform.isExtraPlatform }
+            .map { record in
+                LoginTransferAccount(platform: record.platform, userID: record.userID,
+                                     nickname: record.nickname,
+                                     avatarURL: record.avatarURL.isEmpty ? nil : record.avatarURL,
+                                     vipBadge: record.vipBadge, credentials: record.credentials)
+            }
+    }
+
+    /// 登录数据导入：只补新账号，不切换当前会话；返回新增数量。
+    @discardableResult
+    func importLoginTransfer(_ incoming: [LoginTransferAccount]) throws -> Int {
+        guard !incoming.isEmpty else { return 0 }
+        var next = records
+        let existing = Set(next.map(\.id))
+        var added = 0
+        for item in incoming where item.platform.isExtraPlatform {
+            let accountID = "\(item.platform.scopePrefix):\(item.userID)"
+            guard !item.userID.isEmpty,
+                  !existing.contains(accountID),
+                  Self.transferUserID(platform: item.platform, credentials: item.credentials) == item.userID
+            else { continue }
+            let otherCount = next.count + AccountStore.shared.savedAccounts.count + QQMusicAuth.shared.savedAccounts.count
+            guard otherCount < AccountSlotPolicy.maxAccounts else { throw LoginTransferService.Failure.limit }
+            next.append(SavedRecord(id: accountID, platform: item.platform, userID: item.userID,
+                                    nickname: item.nickname, vipBadge: item.vipBadge ?? "",
+                                    avatarURL: item.avatarURL ?? "", credentials: item.credentials))
+            added += 1
+        }
+        if added > 0 {
+            guard Self.saveRecordsToKeychain(next) else { throw AuthError.saveFailed }
+            records = next
+            publishState()
+        }
+        return added
     }
 }

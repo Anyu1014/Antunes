@@ -95,8 +95,10 @@ struct PlaylistDetailView: View {
         model.detail?.specialType == 5 && isOwnPlaylist
     }
 
+    /// 心动模式只属于网易云的喜欢歌单；其他平台还原进来的歌单同样带 specialType 5，得按平台排除。
     private var isNeteaseLikedPlaylist: Bool {
-        isLikedList || isOwnLikedSongs
+        if isLikedList { return true }
+        return account.activePlatform == .netease && isOwnLikedSongs
     }
 
     /// iOS reveals the in-list search for every playlist (macOS keeps its
@@ -358,6 +360,19 @@ struct PlaylistDetailView: View {
             width: width, landscapeLeftWidth: landscapeLeftWidth, coverURL: detail.coverImgUrl?.resizedImageURL(1200),
             style: style,
             portraitSquareCover: true,
+            coverFlowItems: style == .coverFlow ? playable.enumerated().map { index, track in
+                CoverFlowStripItem(id: String(track.id),
+                                   coverURL: track.album.picUrl?.resizedImageURL(768),
+                                   title: track.name,
+                                   subtitle: track.artistNames)
+            } : [],
+            coverFlowOpen: { index in
+                let tracks = playable
+                guard tracks.indices.contains(index) else { return }
+                player.play(tracks: tracks, source: .playlist(playlistID),
+                            startAt: tracks[index],
+                            context: .playlist(id: playlistID, name: detail.name))
+            },
             title: isLikedList ? String(localized: "我喜欢的音乐") : detail.name,
             author: detail.creator?.nickname,
             description: detail.description,
@@ -387,13 +402,17 @@ struct PlaylistDetailView: View {
             playlistBody.id("playlistTop")
         }
         .overlay {
-            GeometryReader { geo in
-                let clearance = miniPlayerFrame.map { max(0, geo.frame(in: .global).maxY - $0.minY) }
-                    ?? floatingChromeClearance ?? Theme.Layout.playerChromeClearance
-                currentTrackLocator
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
-                    .padding(.trailing, 16)
-                    .padding(.bottom, clearance + 24)
+            // 横屏 Cover Flow 只保留导航栏右上角那颗定位键，右下角这颗旧的收起来，
+            // 免得同一页出现两个入口。
+            if !(style == .coverFlow && landscapeLeftWidth != nil) {
+                GeometryReader { geo in
+                    let clearance = miniPlayerFrame.map { max(0, geo.frame(in: .global).maxY - $0.minY) }
+                        ?? floatingChromeClearance ?? Theme.Layout.playerChromeClearance
+                    currentTrackLocator
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+                        .padding(.trailing, 16)
+                        .padding(.bottom, clearance + 24)
+                }
             }
         }
     }
@@ -997,6 +1016,7 @@ struct PlaylistDetailView: View {
             .disabled(playable.isEmpty)
 
             #if os(iOS)
+            shuffleButton(detail)
             selectToggleButton()
             #endif
 
@@ -1042,7 +1062,6 @@ struct PlaylistDetailView: View {
 
     private var playable: [Track] {
         let tracks = model.orderedTracks
-        if SettingsManager.shared.canResolveUnblockedTracks { return tracks }
         return tracks.filter { track in
             downloads.offlineTracksByID[track.id] != nil || track.playability(privilege: model.privileges[track.id],
                            isLoggedIn: account.isLoggedIn,
@@ -1096,6 +1115,27 @@ struct PlaylistDetailView: View {
         .disabled(playable.isEmpty)
         .accessibilityLabel("心动模式")
         .accessibilityIdentifier("playlist-heartbeat-button")
+    }
+
+    /// 随机播放整张歌单：从随机一首开始，队列保持随机顺序。
+    private func shuffleButton(_ detail: PlaylistDetail) -> some View {
+        Button {
+            guard !playable.isEmpty else { return }
+            if !player.shuffleEnabled { player.toggleShuffle() }
+            player.play(tracks: playable, source: .playlist(playlistID), startAt: playable.randomElement(),
+                        context: .playlist(id: playlistID, name: detail.name))
+        } label: {
+            Image(systemName: "shuffle")
+                .font(.system(size: 18, weight: .medium))
+                .symbolRenderingMode(.monochrome)
+                .foregroundStyle(player.shuffleEnabled ? Theme.accent : Color.primary)
+                .frame(width: 38, height: 38)
+                .background(.primary.opacity(0.06), in: Circle())
+        }
+        .buttonStyle(.pressable)
+        .disabled(playable.isEmpty)
+        .accessibilityLabel("随机播放")
+        .accessibilityIdentifier("playlist-shuffle")
     }
 
     private func selectToggleButton() -> some View {

@@ -20,6 +20,7 @@ final class MusicApi {
     private static final SecureRandom RANDOM = new SecureRandom();
     private static MusicApi shared;
     static synchronized MusicApi shared(Context context) throws Exception { if(shared==null)shared=new MusicApi(context.getApplicationContext());return shared; }
+    private final Context appContext;
     private final SharedPreferences prefs;
     private JSONObject cookies;
     private long activeAccountId;
@@ -43,6 +44,7 @@ final class MusicApi {
         "/v1/radio/get", "/radio/trash/add", "/v1/play/record", "/msg/private/users", "/msg/private/history", "/msg/private/send",
         "/v1/comment/like", "/v1/comment/unlike", "/radio/like", "/like", "/cloud/get", "/cloud/del", "/play-record/song/list", "/feedback/weblog");
     MusicApi(Context context) throws Exception {
+        appContext = context.getApplicationContext();
         prefs = context.getSharedPreferences("api", Context.MODE_PRIVATE);
         String device = prefs.getString("device", "");
         if (device.isEmpty()) { byte[] b = new byte[26]; new SecureRandom().nextBytes(b); prefs.edit().putString("device", RequestCrypto.hex(b).toUpperCase(Locale.ROOT)).commit(); }
@@ -145,6 +147,92 @@ final class MusicApi {
         return result;
     }
 
+    /**
+     * 其他已登录网易云账号创建的歌单：用该账号自己的 cookies 请求，generation=-1 表示不读也不写全局会话。
+     * QQ 音乐不在本方法范围内（歌单接口需要 QQ 客户端签名，iOS 侧同样跳过）。
+     */
+    synchronized JSONArray otherAccountPlaylists(long skipUid) {
+        return otherAccountPlaylists(skipUid, null);
+    }
+
+    /** 可参与「展示其他已登录账号的歌单」的网易云账号清单（不含当前 uid）。 */
+    synchronized JSONArray otherAccountScopes(long skipUid) {
+        JSONArray out = new JSONArray();
+        JSONArray accounts;
+        try { accounts = readAccounts(); } catch (Exception e) { return out; }
+        for (int i = 0; i < accounts.length(); i++) {
+            JSONObject entry = accounts.optJSONObject(i);
+            if (entry == null) continue;
+            long uid = entry.optLong("id", 0);
+            JSONObject auth = entry.optJSONObject("auth");
+            if (uid <= 0 || uid == skipUid || auth == null || auth.optString("MUSIC_U").isEmpty()) continue;
+            try {
+                out.put(new JSONObject().put("platform", "netease").put("accountId", String.valueOf(uid))
+                    .put("scope", "netease:" + uid)
+                    .put("nickname", entry.optString("nickname", "")));
+            } catch (Exception ignored) {}
+        }
+        return out;
+    }
+
+    /**
+     * 只读借用另一个已登录网易云账号的凭证发请求。
+     * 多平台推荐页里当前平台可能是 QQ/酷狗，但网易云那一块仍应该用网易云账号自己的会话
+     * 取它自己的推荐内容；借来的凭证只用于这次请求，不改变当前激活账号。
+     */
+    synchronized JSONObject requestAs(long uid, String path, JSONObject payload) throws Exception {
+        if (uid <= 0) throw new IOException("账号无效");
+        if (!allowedPath(path)) throw new IOException("未识别的接口: " + path);
+        JSONArray accounts = readAccounts();
+        for (int i = 0; i < accounts.length(); i++) {
+            JSONObject entry = accounts.optJSONObject(i);
+            if (entry == null || entry.optLong("id", 0) != uid) continue;
+            JSONObject auth = entry.optJSONObject("auth");
+            if (auth == null || auth.optString("MUSIC_U").isEmpty()) break;
+            return transport(path, payload == null ? new JSONObject() : payload,
+                new JSONObject(auth.toString()), -1, false, false);
+        }
+        throw new IOException("该网易云账号未登录");
+    }
+
+    /** @param exclude 形如 netease:599449991 的账号作用域，命中的账号直接不发请求。 */
+    synchronized JSONArray otherAccountPlaylists(long skipUid, JSONArray exclude) {
+        java.util.Set<String> skip = new java.util.HashSet<>();
+        if (exclude != null) for (int i = 0; i < exclude.length(); i++) skip.add(exclude.optString(i, ""));
+        JSONArray out = new JSONArray();
+        JSONArray accounts;
+        try { accounts = readAccounts(); } catch (Exception e) { return out; }
+        for (int i = 0; i < accounts.length(); i++) {
+            JSONObject entry = accounts.optJSONObject(i);
+            if (entry == null) continue;
+            long uid = entry.optLong("id", 0);
+            JSONObject auth = entry.optJSONObject("auth");
+            if (uid <= 0 || uid == skipUid || auth == null || auth.optString("MUSIC_U").isEmpty()) continue;
+            if (skip.contains("netease:" + uid)) continue;
+            try {
+                JSONObject resp = transport("/user/playlist",
+                    new JSONObject().put("uid", uid).put("limit", 500).put("offset", 0),
+                    new JSONObject(auth.toString()), -1, false, false);
+                JSONArray rows = resp.optJSONArray("playlist");
+                if (rows == null) continue;
+                for (int j = 0; j < rows.length(); j++) {
+                    JSONObject pl = rows.optJSONObject(j);
+                    if (pl == null) continue;
+                    JSONObject creator = pl.optJSONObject("creator");
+                    if (creator == null || creator.optLong("userId") != uid) continue;
+                    out.put(new JSONObject()
+                        .put("platform", "netease")
+                        .put("accountId", String.valueOf(uid))
+                        .put("name", pl.optString("name", ""))
+                        .put("trackCount", pl.optInt("trackCount", 0))
+                        .put("coverUrl", pl.optString("coverImgUrl", ""))
+                        .put("playlistId", String.valueOf(pl.optLong("id", 0))));
+                }
+            } catch (Exception ignored) {}
+        }
+        return out;
+    }
+
     JSONObject savedPlaybackRequest(PlaybackSources.Account account, String path, JSONObject payload) throws Exception {
         if (!"netease".equals(account.platform()) || !Set.of("/nuser/account/get","/cloudsearch/pc","/song/enhance/player/url/v1").contains(path))
             throw new IOException("无效的播放账号请求");
@@ -153,6 +241,39 @@ final class MusicApi {
 
     synchronized int savedAccountCount() {
         try { return readAccounts().length(); } catch (Exception e) { return 0; }
+    }
+
+    /** 登录数据搬运：已保存账号的原始记录，不读取也不改动激活账号。 */
+    synchronized JSONArray savedLoginRecords() throws Exception {
+        return new JSONArray(readAccounts().toString());
+    }
+
+    /** 只补新账号，写回时沿用当前生效的凭证与激活账号。 */
+    synchronized int importLoginRecords(JSONArray incoming) throws Exception {
+        if (incoming == null || incoming.length() == 0) return 0;
+        JSONArray accounts = readAccounts();
+        Set<Long> existing = new HashSet<>();
+        for (int i = 0; i < accounts.length(); i++) {
+            JSONObject entry = accounts.optJSONObject(i);
+            if (entry != null) existing.add(entry.optLong("id"));
+        }
+        int added = 0;
+        for (int i = 0; i < incoming.length(); i++) {
+            JSONObject row = incoming.optJSONObject(i);
+            if (row == null) continue;
+            JSONObject auth = row.optJSONObject("auth");
+            long id = row.optLong("id");
+            if (id <= 0 || auth == null || auth.optString("MUSIC_U").isEmpty() || !existing.add(id)) continue;
+            JSONObject record = new JSONObject().put("id", id)
+                .put("nickname", row.optString("nickname"))
+                .put("avatarUrl", row.optString("avatarUrl", ""))
+                .put("auth", auth);
+            if (row.has("vipType")) record.put("vipType", row.optInt("vipType"));
+            accounts.put(record);
+            added++;
+        }
+        if (added > 0) commitAccounts(accounts, cookies == null ? new JSONObject() : cookies, activeAccountId);
+        return added;
     }
 
     synchronized long activeAccountId() {
@@ -192,11 +313,17 @@ final class MusicApi {
         for (int i = 0; i < saved.length(); i++) {
             JSONObject entry = saved.getJSONObject(i);
             long id = entry.getLong("id");
+            // 保存的 cookies 里没有 MUSIC_U 就是凭证已经失效，只能在列表里提示，账号本身仍可切换。
+            boolean expired = entry.optJSONObject("auth") == null
+                || entry.optJSONObject("auth").optString("MUSIC_U").isEmpty();
+            if (expired) AccountSessionHealth.markExpired(appContext, "netease", String.valueOf(id));
+            else AccountSessionHealth.clearExpired(appContext, "netease", String.valueOf(id));
             result.put(new JSONObject()
                 .put("id", id)
                 .put("nickname", entry.optString("nickname"))
                 .put("avatarUrl", entry.optString("avatarUrl", ""))
                 .put("active", loggedIn() && id == activeAccountId)
+                .put("sessionExpired", expired)
                 .put("platform", "netease"));
         }
         return result;
@@ -234,17 +361,31 @@ final class MusicApi {
     }
 
     JSONObject switchAccount(long id, long submittedSession) throws Exception {
-        JSONObject candidate = null;
-        synchronized (this) {
-            requireSession(submittedSession);
-            JSONArray accounts = readAccounts();
-            for (int i = 0; i < accounts.length(); i++) {
-                JSONObject entry = accounts.getJSONObject(i);
-                if (entry.getLong("id") == id) candidate = entry.getJSONObject("auth");
+        JSONObject result;
+        try {
+            JSONObject candidate = null;
+            synchronized (this) {
+                requireSession(submittedSession);
+                JSONArray accounts = readAccounts();
+                for (int i = 0; i < accounts.length(); i++) {
+                    JSONObject entry = accounts.getJSONObject(i);
+                    if (entry.getLong("id") == id) candidate = entry.getJSONObject("auth");
+                }
             }
+            if (candidate == null) throw new IOException("未找到已保存的账号");
+            result = verifyAndInstall(candidate, id, submittedSession, null, 0);
+        } catch (IOException e) {
+            if (isAuthFailure(e.getMessage())) AccountSessionHealth.markExpired(appContext, "netease", String.valueOf(id));
+            throw e;
         }
-        if (candidate == null) throw new IOException("未找到已保存的账号");
-        return verifyAndInstall(candidate, id, submittedSession, null, 0);
+        AccountSessionHealth.clearExpired(appContext, "netease", String.valueOf(id));
+        return result;
+    }
+
+    // 只有「需要重新登录」这一类失败才算凭证失效；网络错误、会话变更、找不到账号都不算。
+    private static boolean isAuthFailure(String message) {
+        return message != null && (message.contains("需要登录")
+            || message.contains("登录已失效") || message.contains("登录尚未确认"));
     }
 
     private JSONObject verifyAndInstall(JSONObject candidate, long expectedId, long submittedSession, String attempt, int otherPlatformCount) throws Exception {
@@ -607,36 +748,62 @@ final class MusicApi {
     }
 
     String audioURL(long id, String requestedQuality, long submittedSession) throws Exception {
+        return audioURLFromLevels(id, qualityFallbacks(requestedQuality), submittedSession, true);
+    }
+
+    String downloadAudioURL(long id, String quality, long submittedSession) throws Exception {
+        return audioURLFromLevels(id, qualityFallbacks(quality), submittedSession, false);
+    }
+
+    /// 音质优先：只请求这一档，且不允许退回试听——拿不到就抛，交给外层降档。
+    String audioURLAtLevel(long id, String level, long submittedSession) throws Exception {
+        return audioURLFromLevels(id, java.util.List.of(normalizeQuality(level)), submittedSession, false);
+    }
+
+    private String audioURLFromLevels(long id, java.util.List<String> levels, long submittedSession, boolean allowPreview) throws Exception {
         lastResolvedLevel.set("");
         lastResolvedType.set("");
         lastResolvedPreview.set(false);
-        // 该档拿不到地址时逐档下降；只对「没有 url」降档，拿到地址就用。
-        for (String quality : qualityFallbacks(requestedQuality)) {
+        JSONObject preview = null, best = null;
+        String previewTier = "", bestTier = "";
+        IOException firstError = null;
+        for (String quality : levels) {
+            if (submittedSession != sessionEpoch()) throw new IOException("账号已切换");
+            if (best != null && qualityTierRank(quality) <= qualityTierRank(bestTier)) break;
             JSONObject payload = new JSONObject()
                     .put("ids", "["+id+"]").put("level", quality).put("encodeType", "flac");
             if ("sky".equals(quality)) payload.put("immerseType", "c51");
-            JSONObject result = request("/song/enhance/player/url/v1", payload, submittedSession);
-            JSONObject found = result.getJSONArray("data").getJSONObject(0);
+            JSONObject found;
+            try {
+                JSONArray entries = request("/song/enhance/player/url/v1", payload, submittedSession).optJSONArray("data");
+                found = entries == null ? null : entries.optJSONObject(0);
+            } catch (IOException e) { if (firstError == null) firstError = e; continue; }
+            if (found == null) continue;
             String url = found.optString("url", "");
-            if (!url.isEmpty() && !url.equals("null")) {
-                // 结合请求档位、服务端 level 与码率推断真实档位，且不超过用户所选档位上限。
-                lastResolvedLevel.set(servedLevel(found.optInt("br",0), found.optString("type",""), found.optString("level",""), requestedQuality));
-                lastResolvedType.set(found.optString("type",""));
-                lastResolvedPreview.set(!found.isNull("freeTrialInfo"));
-                return checkedMediaURL(url);
+            if (url.isEmpty() || "null".equals(url)) continue;
+            String tier = servedLevel(found.optInt("br", 0), found.optString("type", ""), found.optString("level", ""), quality);
+            if (!found.isNull("freeTrialInfo")) {
+                if (preview == null) { preview = found; previewTier = tier; }
+                continue;
             }
+            if (best == null || qualityTierRank(tier) > qualityTierRank(bestTier)) { best = found; bestTier = tier; }
         }
-        {
-            JSONObject legacy = request("/song/enhance/player/url", new JSONObject().put("ids", "["+id+"]").put("br", 320000), submittedSession);
-            JSONObject found = legacy.getJSONArray("data").getJSONObject(0);
-            String url = found.optString("url", "");
-            if (!url.isEmpty() && !url.equals("null")) {
-                lastResolvedLevel.set("exhigh");
-                lastResolvedPreview.set(!found.isNull("freeTrialInfo"));
-                return checkedMediaURL(url);
-            }
+        if (best == null && allowPreview && preview != null) { best = preview; bestTier = previewTier; }
+        if (best == null && allowPreview) {
+            String legacyTier = "standard".equals(levels.get(0)) ? "standard" : "exhigh";
+            int bitrate = "standard".equals(legacyTier) ? 128000 : 320000;
+            JSONObject legacy = request("/song/enhance/player/url", new JSONObject().put("ids", "["+id+"]").put("br", bitrate), submittedSession);
+            best = legacy.getJSONArray("data").optJSONObject(0);
+            if (best != null) bestTier = servedLevel(best.optInt("br", 0), best.optString("type", ""), best.optString("level", ""), legacyTier);
         }
-        throw new IOException("当前歌曲暂无可播放音源");
+        if (best == null || best.isNull("url") || best.optString("url").isEmpty()) {
+            if (firstError != null) throw firstError;
+            throw new IOException("当前歌曲暂无完整音源");
+        }
+        lastResolvedLevel.set(bestTier);
+        lastResolvedType.set(best.optString("type", ""));
+        lastResolvedPreview.set(!best.isNull("freeTrialInfo"));
+        return checkedMediaURL(best.getString("url"));
     }
 
     static int qualityTierRank(String q) {

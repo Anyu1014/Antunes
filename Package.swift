@@ -72,6 +72,7 @@ let package = Package(
             exclude: ["Resources/PrivacyInfo.xcprivacy", "Resources/en.lproj", "Resources/zh-Hans.lproj"],
             resources: [
                 .copy("Resources/QishuiVerificationAssets"),
+                .copy("Resources/QishuiModeIcons"),
             ],
             swiftSettings: [
                 .swiftLanguageMode(.v5),

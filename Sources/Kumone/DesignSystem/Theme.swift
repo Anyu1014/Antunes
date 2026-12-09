@@ -156,6 +156,40 @@ enum Theme {
         }
     }
 
+    /// 某个平台自己的主题色（浅 → 深），用于「多平台推荐」板块标题的渐变。
+    /// 与安卓 `app.css` 里 `:root[data-platform=…]` 的 `--accent-light/--accent-deep` 同源。
+    static func brandColors(_ platform: MusicPlatform) -> [Color] {
+        switch platform {
+        case .netease: return [neteaseAccent, neteaseAccentDeep]
+        case .qq: return [qqAccentLight, qqAccentDeep]
+        case .kugou: return [kugouAccentLight, kugouAccentDeep]
+        case .qishui: return [qishuiAccentLight, qishuiAccentDeep]
+        case .bodian: return [bodianAccentLight, bodianAccentDeep]
+        }
+    }
+
+    /// 折叠板块标题卡片的三段渐变（浅 → 主题色 → 收尾第二色相）。
+    /// 与安卓 `app.css` 里 `.home-feed-head[data-platform=…]` 的 `--c1/--c2/--c3` 同一套值。
+    static func brandCardColors(_ platform: MusicPlatform) -> [Color] {
+        switch platform {
+        case .netease: return [hex(0xFF7A6A), hex(0xEC4949), hex(0xC21F2A)]
+        case .qq: return [hex(0x5BE08A), hex(0x2FB86A), hex(0xBFDC4F)]
+        case .kugou: return [hex(0x5AAEFF), hex(0x2C7BE5), hex(0x7B6CF6)]
+        case .qishui: return [hex(0x3FD6A2), hex(0x1FA862), hex(0x0E8A55)]
+        case .bodian: return [hex(0xFFD75E), hex(0xF5B81D), hex(0xC78800)]
+        }
+    }
+
+    private static func hex(_ value: UInt32) -> Color {
+        Color(red: Double((value >> 16) & 0xFF) / 255,
+              green: Double((value >> 8) & 0xFF) / 255,
+              blue: Double(value & 0xFF) / 255)
+    }
+
+    static func brandGradient(_ platform: MusicPlatform) -> LinearGradient {
+        LinearGradient(colors: brandColors(platform), startPoint: .top, endPoint: .bottom)
+    }
+
     static var accentGradient: LinearGradient {
         switch activePlatform {
         case .qq:

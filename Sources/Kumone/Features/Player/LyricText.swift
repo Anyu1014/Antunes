@@ -13,12 +13,23 @@ struct LyricText: View {
     let size: CGFloat
     var weight: Font.Weight = .regular
     var color: Color = .primary
+    /// 是否让设置里的「歌词颜色」接管这一行的主色。
+    /// 播放页默认传 `.white`（深色底），桌面歌词也传 `.white`，只有调用方明确
+    /// 声明要接管时才用自定义色，避免把桌面歌词一起改掉。
+    var usesSettingsInk = false
     var alignment: NSTextAlignment = .left
     var rounded: Bool = false
     /// Per-character opacity for the karaoke wipe, when there is one.
     var alphas: [Double]?
 
     @EnvironmentObject private var settings: SettingsManager
+    @Environment(\.colorScheme) private var scheme
+
+    /// 主色歌词用设置里的自定义颜色；卡拉 OK 高亮等显式传色的地方保持原样。
+    private var resolvedColor: Color {
+        guard usesSettingsInk, let custom = settings.lyricInk else { return color }
+        return custom
+    }
 
     var body: some View {
         if settings.lyricsAnnotation == .furigana, let furigana = line.furigana {
@@ -26,8 +37,8 @@ struct LyricText: View {
                 segments: furigana,
                 size: size,
                 weight: weight,
-                color: color,
-                rubyColor: color.opacity(0.72),
+                color: resolvedColor,
+                rubyColor: resolvedColor.opacity(0.72),
                 alignment: alignment,
                 rounded: rounded,
                 alphas: alphas
@@ -54,7 +65,7 @@ struct LyricText: View {
                 segments: [RubySegment(line.text)],
                 size: size,
                 weight: weight,
-                color: color.opacity(0.28),
+                color: resolvedColor.opacity(0.28),
                 alignment: alignment,
                 rounded: rounded
             )
@@ -63,7 +74,7 @@ struct LyricText: View {
                     segments: [RubySegment(line.text)],
                     size: size,
                     weight: weight,
-                    color: color,
+                    color: resolvedColor,
                     alignment: alignment,
                     rounded: rounded,
                     alphas: alphas.map { max(0, ($0 - 0.28) / 0.72) }
@@ -78,8 +89,8 @@ struct LyricText: View {
             .accessibilityRepresentation { Text(line.text.isEmpty ? "♪" : line.text) }
         } else {
             Text(line.text.isEmpty ? "♪" : line.text)
-                .font(.system(size: size, weight: weight, design: rounded ? .rounded : .default))
-                .foregroundStyle(color)
+                .font(LyricFont.swiftUIFont(size: size, weight: weight, rounded: rounded))
+                .foregroundStyle(resolvedColor)
         }
     }
 }

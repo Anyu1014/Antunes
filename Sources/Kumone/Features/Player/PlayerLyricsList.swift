@@ -2,6 +2,13 @@ import SwiftUI
 
 /// 歌词列表的唯一实现：播放页与漫游横屏都挂这一份，后者只换容器与配色。
 /// 当前行滚动后始终落在容器竖直中点（`scrollTo(anchor: .center)`）。
+private struct PlayerLyricRowTopKey: PreferenceKey {
+    static var defaultValue: [Int: CGFloat] = [:]
+    static func reduce(value: inout [Int: CGFloat], nextValue: () -> [Int: CGFloat]) {
+        value.merge(nextValue()) { _, new in new }
+    }
+}
+
 struct PlayerLyricsList: View {
     @EnvironmentObject private var player: PlayerService
     @EnvironmentObject private var settings: SettingsManager
@@ -22,6 +29,9 @@ struct PlayerLyricsList: View {
     /// 非当前行整行的额外淡出（播放页 0.72；漫游传 1，避免和 0.28 叠加后更淡）。
     var idleRowOpacity: Double = 0.72
 
+    @State private var rowTops: [Int: CGFloat] = [:]
+    @Namespace private var flowViewport
+    @State private var viewportHeight: CGFloat = 0
     @State private var activeIndex: Int?
     @State private var isUserScrolling = false
     private static var lastScrollAt = Date.distantPast
@@ -35,11 +45,24 @@ struct PlayerLyricsList: View {
                         ForEach(lyrics.lines) { line in
                             lyricLine(line, isActive: line.id == activeIndex)
                                 .id(line.id)
+                                .background {
+                                    if settings.lyricsFlowEnabled {
+                                        GeometryReader { geo in
+                                            Color.clear.preference(
+                                                key: PlayerLyricRowTopKey.self,
+                                                value: [line.id: geo.frame(in: .named(flowViewport)).minY]
+                                            )
+                                        }
+                                    }
+                                }
                         }
                         Color.clear.frame(height: bottomInset)
                     }
                     .padding(.horizontal, horizontalPadding)
                 }
+                .coordinateSpace(name: flowViewport)
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { viewportHeight = $0 }
+                .onPreferenceChange(PlayerLyricRowTopKey.self) { rowTops = $0 }
                 .lyricsScrollTracking(isUserScrolling: $isUserScrolling)
                 .id(player.currentTrack?.id)
                 .mask(
@@ -110,6 +133,12 @@ struct PlayerLyricsList: View {
         }
     }
 
+    /// 颜色固定在视口上下两端，未测到位置时不按整首歌词的行号猜测。
+    private func flowColor(for id: Int) -> Color? {
+        guard let top = rowTops[id], viewportHeight > 0 else { return nil }
+        return settings.flowColor(at: Double(min(max(top / viewportHeight, 0), 1)))
+    }
+
     private func lyricLine(_ line: LyricLine, isActive: Bool) -> some View {
         Button {
             player.seek(to: line.time)
@@ -125,7 +154,8 @@ struct PlayerLyricsList: View {
                     size: isActive ? activeSize : idleSize, weight: isActive ? .bold : .semibold,
                     verbatim: settings.verbatimLyrics,
                     inactiveOpacity: inactiveOpacity,
-                    highlightColor: highlightColor
+                    highlightColor: highlightColor,
+                    flowColor: settings.lyricsFlowEnabled ? flowColor(for: line.id) : nil
                 )
                 if settings.showLyricsTranslation, let translation = line.translation {
                     Text(translation)

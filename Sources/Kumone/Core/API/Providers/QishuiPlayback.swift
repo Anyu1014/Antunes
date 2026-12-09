@@ -206,9 +206,7 @@ extension QishuiMusicAPI {
         var lastError: Error = QishuiError.unavailable
         let verifiesPremium = limit.map { $0 >= (AudioQuality.allCases.firstIndex(of: .lossless) ?? 0) } ?? true
         let candidates: [PlaybackResource]
-        if matching.isEmpty {
-            candidates = Array(ordered.reversed())
-        } else if verifiesPremium {
+        if verifiesPremium {
             // Read each uncertain encrypted stream's real tier from its header
             // first, so only the stream that is actually best is downloaded in full.
             let checked = await Self.headerVerified(matching, session: session, agent: Self.browserAgent)
@@ -218,18 +216,14 @@ extension QishuiMusicAPI {
             candidates = matching
         }
         var best: PlaybackResource?
-        var aboveLimit: PlaybackResource?
         for stream in candidates {
             if let best, stream.potentialRank < best.rank { break }
             do {
                 let prepared = try await prepare(stream, trackID: trackID)
                 try Task.checkCancellation()
                 guard isCurrentSession(account) else { throw CancellationError() }
-                if !verifiesPremium || matching.isEmpty { return prepared }
-                if let limit, prepared.rank > limit {
-                    if aboveLimit.map({ prepared.rank < $0.rank }) ?? true { aboveLimit = prepared }
-                    continue
-                }
+                if let limit, prepared.rank > limit { continue }
+                if !verifiesPremium { return prepared }
                 if best.map({ ($0.rank, $0.bitrate ?? 0, $0.size) < (prepared.rank, prepared.bitrate ?? 0, prepared.size) }) ?? true {
                     best = prepared
                 }
@@ -240,7 +234,7 @@ extension QishuiMusicAPI {
                 lastError = error
             }
         }
-        if let result = best ?? aboveLimit { return result }
+        if let result = best { return result }
         throw lastError
     }
 
@@ -277,11 +271,25 @@ extension QishuiMusicAPI {
         let seo = body["seo_track"] as? [String: Any]
         guard let player = (body["track_player"] ?? seo?["track_player"]) as? [String: Any] else { return nil }
         let offered = try Self.playbackResources(track: Self.track(in: body), player: player)
-        // 优先挑用户所选档位；没有就退回第一个可直接播放的。
-        if let quality, let exact = offered.first(where: { $0.playAuth.isEmpty && $0.level == quality }) {
-            return exact
+        guard !offered.isEmpty else { return nil }
+        // 借号路径也要能吃下付费档：真实响应里极高/无损/Hi-Res 全部带 play_auth（加密），
+        // 只挑 playAuth 为空的明文流会恒返回 nil，上层随即退回别的平台（标准档）。
+        let ordered = offered.sorted { ($0.rank, $0.bitrate ?? 0, $0.size) > ($1.rank, $1.bitrate ?? 0, $1.size) }
+        let limit = quality.flatMap { AudioQuality.allCases.firstIndex(of: $0) }
+        let matching = ordered.filter { stream in limit.map { $0 >= stream.rank } ?? true }
+        var lastError: Error = QishuiError.unavailable
+        for stream in matching {
+            do {
+                let prepared = try await prepare(stream, trackID: id)
+                if let limit, prepared.rank > limit { continue }
+                return prepared
+            } catch is CancellationError {
+                return nil
+            } catch {
+                lastError = error
+            }
         }
-        return offered.first { $0.playAuth.isEmpty }
+        throw lastError
     }
 
 

@@ -41,11 +41,38 @@ build_android() {
   echo "APK: $LATEST/Antunes-$VERSION.apk"
 }
 
+ios_version() {
+  sed -n 's/^MARKETING_VERSION = //p' "$SRC/ios/Config/Shared.xcconfig" | tr -d '[:space:]'
+}
+
+# 构建号按版本锁定：同一个版本号第一次打包时定下 build number，
+# 之后不管 Shared.xcconfig 里写的是多少，重打包都沿用这个数（避免同版本多个包号）。
+ios_build_number() {
+  local version="$1" lock="$SRC/ios/Config/BuildNumber-$1"
+  if [ -f "$lock" ]; then
+    tr -d '[:space:]' < "$lock"
+  else
+    local n
+    n="$(sed -n 's/^CURRENT_PROJECT_VERSION = //p' "$SRC/ios/Config/Shared.xcconfig" | tr -d '[:space:]')"
+    [ -n "$n" ] || { echo "读不到 iOS CURRENT_PROJECT_VERSION" >&2; exit 1; }
+    printf '%s\n' "$n" > "$lock"
+    printf '%s' "$n"
+  fi
+}
+
 build_ios() {
   : "${KUMONE_TEAM_ID:?请设置 KUMONE_TEAM_ID，以本机开发签名生成可装机 IPA}"
+  local version; version="$(ios_version)"
+  [ -n "$version" ] || { echo "读不到 iOS MARKETING_VERSION" >&2; exit 1; }
+  local build; build="$(ios_build_number "$version")"
+  # 同一版本只认锁文件里的号；Shared.xcconfig 只在新版本第一次打包时当种子，见 AGENTS.md。
+  local seed; seed="$(sed -n 's/^CURRENT_PROJECT_VERSION = //p' ios/Config/Shared.xcconfig | tr -d '[:space:]')"
+  [ -n "$seed" ] && [ "$seed" != "$build" ] && echo "提示：Shared.xcconfig 的构建号是 $seed，本版沿用锁文件 $build"
+  echo "iOS $version (build $build)"
   local dd="$SRC/ios/DerivedData"
   ( cd "$SRC" && /Users/y/toolchains/bin/xcodebuild -project ios/Antunes.xcodeproj -scheme Antunes -configuration Release \
       -sdk iphoneos -destination 'generic/platform=iOS' \
+      CURRENT_PROJECT_VERSION="$build" \
       DEVELOPMENT_TEAM="$KUMONE_TEAM_ID" CODE_SIGN_STYLE=Automatic -allowProvisioningUpdates \
       -derivedDataPath "$dd" -quiet build )
   local app="$dd/Build/Products/Release-iphoneos/Antunes.app"
@@ -54,17 +81,17 @@ build_ios() {
   local stage; stage="$(mktemp -d "$ROOT/.cache/package-ios-XXXXXX")"
   mkdir -p "$stage/Payload"
   cp -R "$app" "$stage/Payload/"
-  local ipa="$stage/Antunes-$VERSION.ipa"
+  local ipa="$stage/Antunes-$version.ipa"
   ( cd "$stage" && zip -qry "$ipa" Payload )
   archive_old ipa
-  mv "$ipa" "$LATEST/Antunes-$VERSION.ipa"
+  mv "$ipa" "$LATEST/Antunes-$version.ipa"
   rm -rf "$stage"
-  echo "IPA: $LATEST/Antunes-$VERSION.ipa"
+  echo "IPA: $LATEST/Antunes-$version.ipa"
 }
 
 # 发布快照：把本版安装包同步进 git 仓库的 dist/（分支里带上安装包，见 ~/.dsh/AGENTS.md）
 sync_dist() {
-  local version; version="$(sed -n 's/^MARKETING_VERSION = //p' "$SRC/ios/Config/Shared.xcconfig" | tr -d '[:space:]')"
+  local version; version="$(ios_version)"
   mkdir -p "$SRC/dist"
   local f
   for f in "$LATEST"/Antunes-"$version".apk "$LATEST"/Antunes-"$version".ipa; do

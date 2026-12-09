@@ -15,6 +15,7 @@ enum MusicMembership: String, Codable {
     case kugouVIP = "VIP会员"
     case kugouDeluxe = "豪华VIP"
     case kugouSuper = "超级VIP"
+    case kugouConcept = "概念版会员"
 
     var isMember: Bool { self != .unknown && self != .none }
 
@@ -50,7 +51,12 @@ enum MusicMembership: String, Codable {
     static func kugou(_ response: [String: Any], now: Date = Date()) -> Self {
         guard integer(response["status"]) == 1,
               let data = response["data"] as? [String: Any], let type = integer(data["vip_type"]) else { return .unknown }
-        if type == 0 { return .none }
+        if type == 0 {
+            // 概念版会员不体现在顶层 vip_type：get_union_vip 把各业务线的会员态放在
+            // data.busi_vip[]，concept 那条才是概念版订阅。顶层恒为 0，不回落到这里
+            // 就会把概念版账号判成非会员。
+            return kugouBusiVip(data, now: now) ?? .none
+        }
         if let end = expiry(data["expire_time"] ?? data["vip_end_time"]), end <= now { return .none }
         if let name = data["vip_name"] as? String {
             if name == "超级VIP" { return .kugouSuper }
@@ -63,6 +69,26 @@ enum MusicMembership: String, Codable {
         case 11: return .kugouDeluxe
         default: return .kugouVIP
         }
+    }
+
+
+    /// busi_vip[] 里挑一条有效订阅：优先 concept（概念版），否则按 product_type 归到 VIP 档。
+    private static func kugouBusiVip(_ data: [String: Any], now: Date) -> MusicMembership? {
+        guard let list = data["busi_vip"] as? [[String: Any]] else { return nil }
+        var fallback: MusicMembership?
+        for item in list {
+            guard integer(item["is_vip"]) == 1 else { continue }
+            if let end = expiry(item["vip_end_time"] ?? item["expire_time"]), end <= now { continue }
+            if (item["busi_type"] as? String) == "concept" { return .kugouConcept }
+            if fallback == nil {
+                switch item["product_type"] as? String {
+                case "svip": fallback = .kugouSuper
+                case "tvip": fallback = .kugouVIP
+                default: fallback = .kugouVIP
+                }
+            }
+        }
+        return fallback
     }
 
     private static func integer(_ value: Any?) -> Int? {

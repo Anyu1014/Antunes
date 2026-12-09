@@ -20,7 +20,6 @@ final class KugouMusicAPI {
     private let qrSrcAppid = "2919"
     private let androidSignKey = "LnT6xpN3khm36zse0QzvmgTZ3waWdRSA"
     private let webSignKey = "NVPh5oo715z5DIWAeQlhMDsWXXQV4hwt"
-    private let playSalt = "kgcloudv2"
     private let androidUA = "Android15-1070-11440-46-0-DiscoveryDRADProtocol-wifi"
     private let rsaPublicKeyBase64 = "MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQDECi0Np2UR87scwrvTr72L6oO01rBbbBPriSDFPxr3Z5syug0O24QyQO8bg27+0+4kBzTBTBOZ/WWU0WryL1JSXRTXLgFVxtzIY41Pe7lPOgsfTCn5kZcvKhYKJesKnnJDNr5/abvTGf+rHG3YRwsCHcQ08/q6ifSioBszvb3QiwIDAQAB"
 
@@ -191,6 +190,34 @@ final class KugouMusicAPI {
         return raw.compactMap { item in
             guard let playlist = Self.mapPlaylist(item, accountUserID: auth.userId), !seen.contains(playlist.id) else { return nil }
             seen.insert(playlist.id)
+            return playlist
+        }
+    }
+
+    /// Reads one saved account's created playlists with that account's own credentials.
+    func createdPlaylists(credentials: [String: String], limit: Int = 200) async -> [ProviderPlaylist] {
+        let uid = credentials["userid"] ?? ""
+        let token = credentials["token"] ?? ""
+        guard !uid.isEmpty, !token.isEmpty else { return [] }
+        let dataBody: [String: Any] = [
+            "total_ver": 979, "type": 2, "page": 1, "pagesize": limit,
+            "userid": Int(uid) ?? 0, "token": token,
+        ]
+        guard let response = try? await gatewayRequest(
+            "/v7/get_all_list",
+            method: "POST",
+            params: [
+                "total_ver": "979", "type": "2", "page": "1", "pagesize": String(limit),
+                "userid": uid, "token": token,
+            ],
+            data: dataBody,
+            headers: ["x-router": "cloudlist.service.kugou.com"]
+        ) else { return [] }
+        let raw = Self.deepArrays(response.json, names: ["lists", "list", "info", "data", "listinfo", "collection_list", "playlist"])
+        var seen = Set<Int>()
+        return raw.compactMap { item in
+            guard var playlist = Self.mapPlaylist(item, accountUserID: uid), seen.insert(playlist.id).inserted else { return nil }
+            playlist.isOwned = true
             return playlist
         }
     }
@@ -1475,6 +1502,15 @@ final class KugouMusicAPI {
         let url: String
         let quality: ProviderAudioQuality?
         var title: String? = nil
+        var isPreview = false
+
+        var rank: Int { quality.flatMap { ProviderAudioQuality.allCases.firstIndex(of: $0) } ?? -1 }
+
+        func outranks(_ other: SongURLResult?) -> Bool {
+            guard let other else { return true }
+            if isPreview != other.isPreview { return !isPreview }
+            return rank > other.rank
+        }
     }
 
     func songURL(song: ProviderSong, quality: ProviderAudioQuality? = nil) async throws -> String? {
@@ -1518,13 +1554,13 @@ final class KugouMusicAPI {
     }
 
     /// Like `songURLResult`, with KuGou's reason when it hands out no address.
-    func playback(song: ProviderSong, quality: ProviderAudioQuality? = nil) async throws -> (result: SongURLResult?, refusal: Error?) {
+    func playback(song: ProviderSong, quality: ProviderAudioQuality? = nil, allowPreview: Bool = false) async throws -> (result: SongURLResult?, refusal: Error?) {
         var refusal: Error?
-        let result = try await resolvePlayback(song: song, quality: quality, refusal: &refusal)
+        let result = try await resolvePlayback(song: song, quality: quality, allowPreview: allowPreview, refusal: &refusal)
         return (result, result == nil ? refusal : nil)
     }
 
-    private func resolvePlayback(song: ProviderSong, quality: ProviderAudioQuality?, refusal: inout Error?) async throws -> SongURLResult? {
+    private func resolvePlayback(song: ProviderSong, quality: ProviderAudioQuality?, allowPreview: Bool, refusal: inout Error?) async throws -> SongURLResult? {
         let requestedQuality = quality ?? ProviderAudioQuality.current
         var primary = song.kugouHash
         var qualityHashes = song.kugouQualityHashes
@@ -1544,88 +1580,90 @@ final class KugouMusicAPI {
             refusal = KugouPlaybackError.missingHash
             return nil
         }
-        if let result = try await resolveSongURLWithQualityFallback(hashes: hashes, albumAudioId: albumAudioId, albumId: albumId, quality: requestedQuality, refusal: &refusal) { return result }
+        let result = try await resolveSongURLWithQualityFallback(hashes: hashes, albumAudioId: albumAudioId, albumId: albumId,
+                                                                 quality: requestedQuality, allowPreview: allowPreview, refusal: &refusal)
+        if let result, !result.isPreview { return result }
         // Saved playlists can retain obsolete hashes. Only retry a verified recording.
-        guard let completed = try? await completePlaybackMetadata(for: song) else { return nil }
+        guard let completed = try? await completePlaybackMetadata(for: song) else { return result }
         let refreshed = Self.qualityHashCandidates(primary: completed.kugouHash, qualityHashes: completed.kugouQualityHashes, quality: requestedQuality)
-        guard refreshed != hashes || completed.kugouAlbumAudioId != albumAudioId else { return nil }
-        return try await resolveSongURLWithQualityFallback(hashes: refreshed, albumAudioId: completed.kugouAlbumAudioId, albumId: completed.kugouAlbumId, quality: requestedQuality, refusal: &refusal)
+        guard refreshed != hashes || completed.kugouAlbumAudioId != albumAudioId || completed.kugouAlbumId != albumId else { return result }
+        let retry = try await resolveSongURLWithQualityFallback(hashes: refreshed, albumAudioId: completed.kugouAlbumAudioId, albumId: completed.kugouAlbumId,
+                                                                quality: requestedQuality, allowPreview: allowPreview, refusal: &refusal)
+        if let retry, retry.outranks(result) { return retry }
+        return result
     }
 
     func songURL(hash: String, albumAudioId: String?, albumId: String?) async throws -> String? {
         var refusal: Error?
-        return try await resolveSongURL(hashes: [hash], albumAudioId: albumAudioId, albumId: albumId, quality: ProviderAudioQuality.current, refusal: &refusal)?.url
+        return try await resolveSongURL(hashes: [hash], albumAudioId: albumAudioId, albumId: albumId,
+                                        quality: ProviderAudioQuality.current, allowPreview: false, refusal: &refusal)?.url
     }
 
-    private func resolveSongURLWithQualityFallback(hashes: [String], albumAudioId: String?, albumId: String?, quality: ProviderAudioQuality, refusal: inout Error?) async throws -> SongURLResult? {
+    private func resolveSongURLWithQualityFallback(hashes: [String], albumAudioId: String?, albumId: String?, quality: ProviderAudioQuality,
+                                                    allowPreview: Bool, refusal: inout Error?) async throws -> SongURLResult? {
         let ranks = ProviderAudioQuality.allCases
-        let requestedRank = ranks.firstIndex(of: quality) ?? 0
+        let requestedRank = ranks.firstIndex(of: quality == .higher ? .exhigh : quality) ?? 0
         let candidates: [ProviderAudioQuality] = [.hires, .lossless, .exhigh, .standard].filter {
             (ranks.firstIndex(of: $0) ?? 0) <= requestedRank
         }
         var best: SongURLResult?
         for candidate in candidates {
-            guard let result = try await resolveSongURL(hashes: hashes, albumAudioId: albumAudioId, albumId: albumId, quality: candidate, refusal: &refusal) else { continue }
-            let rank = result.quality.flatMap { ranks.firstIndex(of: $0) } ?? -1
-            let previous = best?.quality.flatMap { ranks.firstIndex(of: $0) } ?? -1
-            if best == nil || rank > previous { best = result }
-            if rank >= (ranks.firstIndex(of: candidate) ?? 0) { return best }
+            guard let result = try await resolveSongURL(hashes: hashes, albumAudioId: albumAudioId, albumId: albumId,
+                                                         quality: candidate, allowPreview: allowPreview, refusal: &refusal) else { continue }
+            if result.outranks(best) { best = result }
+            if !result.isPreview, result.rank >= (ranks.firstIndex(of: candidate) ?? 0) { return best }
         }
         return best
     }
 
-    private func resolveSongURL(hashes: [String], albumAudioId: String?, albumId: String?, quality: ProviderAudioQuality, refusal: inout Error?) async throws -> SongURLResult? {
-        let auth = KugouMusicAuth.shared
-        let vipTypes = Self.vipTypeCandidates(auth.vipType)
-        let ranks = ProviderAudioQuality.allCases
-        let requestedRank = ranks.firstIndex(of: quality) ?? 0
+    private func resolveSongURL(hashes: [String], albumAudioId: String?, albumId: String?, quality: ProviderAudioQuality,
+                                allowPreview: Bool, refusal: inout Error?) async throws -> SongURLResult? {
+        let rank = ProviderAudioQuality.allCases.firstIndex(of: quality) ?? 0
         var best: SongURLResult?
-        func consider(_ result: SongURLResult) -> Bool {
-            let rank = result.quality.flatMap { ranks.firstIndex(of: $0) } ?? -1
-            let previous = best?.quality.flatMap { ranks.firstIndex(of: $0) } ?? -1
-            if best == nil || rank > previous { best = result }
-            return rank >= requestedRank
-        }
         for hash in hashes {
-            do {
-                let latest = try await upstreamSongURLOnce(hash: hash, albumAudioId: albumAudioId, albumId: albumId, quality: quality)
-                if let url = latest.url, !url.isEmpty {
-                    if consider(SongURLResult(url: url, quality: latest.quality, title: latest.title)) { return best }
-                } else if let reason = latest.refusal {
-                    // The signed-in gateway knows the account; its answer explains the refusal best.
-                    refusal = reason
-                }
-            } catch is CancellationError { throw CancellationError() }
-            catch { refusal = refusal ?? error }
-            for vipType in vipTypes {
-                try Task.checkCancellation()
-                guard let result = try? await songURLOnce(hash: hash, albumAudioId: albumAudioId, albumId: albumId, vipType: vipType) else {
-                    continue
-                }
-                if let url = result.url, !url.isEmpty {
-                    if consider(SongURLResult(url: url, quality: result.quality)) { return best }
-                }
-            }
-            try Task.checkCancellation()
-            guard let web = try? await songURLWebOnce(hash: hash, albumAudioId: albumAudioId, albumId: albumId) else { continue }
-            if let url = web.url, !url.isEmpty {
-                if consider(SongURLResult(url: url, quality: web.quality)) { return best }
+            let reply = try await upstreamSongURLOnce(hash: hash, albumAudioId: albumAudioId, albumId: albumId,
+                                                       quality: quality, allowPreview: allowPreview)
+            if let result = reply.result {
+                if result.outranks(best) { best = result }
+                if !result.isPreview, result.rank >= rank { return best }
+            } else if let reason = reply.refusal, refusal == nil || !(refusal is KugouPlaybackError) {
+                refusal = reason
             }
         }
         return best
     }
 
     static func playbackURL(in response: [String: Any]) -> String {
+        func firstURL(_ value: Any?) -> String? {
+            let values = (value as? [Any]) ?? [value].compactMap { $0 }
+            return values.lazy.map { string($0) }.first {
+                guard let url = URL(string: $0), url.host != nil else { return false }
+                return ["http", "https"].contains(url.scheme?.lowercased() ?? "")
+            }
+        }
+        if let root = firstURL(response["url"]) { return root }
         let file = response["data"] as? [String: Any] ?? response
-        for key in ["play_url", "url", "src", "play_backup_url", "backup_url"] {
-            let values = (file[key] as? [String]) ?? [string(file[key])]
-            for value in values {
-                guard let url = URL(string: value),
-                      ["http", "https"].contains(url.scheme?.lowercased() ?? ""), url.host != nil else { continue }
-                return value
+        for record in [file, response] {
+            for key in ["url", "play_url", "src", "play_backup_url", "backup_url"] {
+                if let address = firstURL(record[key]) { return address }
             }
         }
         return ""
+    }
+
+    static func isAuthorizedPlayback(_ response: [String: Any]) -> Bool {
+        let data = response["data"] as? [String: Any] ?? [:]
+        return int(response["status"] ?? data["status"]) == 1
+            && [response, data].allSatisfy { int($0["error_code"]) == 0 && int($0["errcode"]) == 0 }
+    }
+
+    static func isPreviewPlayback(_ response: [String: Any]) -> Bool {
+        let nested = response["data"] as? [String: Any] ?? [:]
+        return [response, nested].contains { data in
+            let trial = data["freeTrialInfo"]
+            return ["is_free_part", "IsFreePart", "isFreePart", "free_part"].contains { int(data[$0]) != 0 }
+                || data["free_part"] is [String: Any] || (trial != nil && !(trial is NSNull))
+        }
     }
 
     private func verifiedPlaybackQuality(url: String, reported: ProviderAudioQuality?, bitrate: Double? = nil,
@@ -1642,7 +1680,7 @@ final class KugouMusicAPI {
     /// Read the returned file's encoding, never the requested preference: the
     /// tracker may return a lower quality for this recording or account.
     static func playbackQuality(in response: [String: Any]) -> ProviderAudioQuality? {
-        let file = response["data"] as? [String: Any] ?? response
+        let file = response.merging(response["data"] as? [String: Any] ?? [:]) { root, _ in root }
         let format = string(file["extName"] ?? file["extname"] ?? file["format"] ?? file["audio_format"] ?? file["type"]).lowercased()
         let rate = double(file["bitRate"] ?? file["bitrate"] ?? file["bit_rate"])
         let bitrate = AudioQualityCheck.bitrateBPS(rate)
@@ -1675,8 +1713,9 @@ final class KugouMusicAPI {
         hash: String,
         albumAudioId: String?,
         albumId: String?,
-        quality requestedQuality: ProviderAudioQuality
-    ) async throws -> (url: String?, quality: ProviderAudioQuality?, title: String?, refusal: Error?) {
+        quality requestedQuality: ProviderAudioQuality,
+        allowPreview: Bool
+    ) async throws -> (result: SongURLResult?, refusal: Error?) {
         let credentials: [String: String]
         if let playbackCredentials { credentials = playbackCredentials }
         else {
@@ -1685,32 +1724,42 @@ final class KugouMusicAPI {
             credentials = auth.exportedCredentials
         }
         let profiles = credentials["token"]?.isEmpty == false ? ["3116", "1005"] : ["1005"]
-        var fallback: (url: String?, quality: ProviderAudioQuality?, title: String?, refusal: Error?)?
+        var fallback: SongURLResult?
         let ranks = ProviderAudioQuality.allCases
         var refusal: Error?
         for profile in profiles {
             try Task.checkCancellation()
             let params = Self.playbackParameters(hash: hash, albumAudioId: albumAudioId, albumId: albumId,
                 quality: requestedQuality, credentials: credentials, timestamp: Int(Date().timeIntervalSince1970), clientAppID: profile)
+            var headers = ["x-router": "trackercdn.kugou.com", "User-Agent": androidUA,
+                           "mid": params["mid"] ?? "-", "dfid": params["dfid"] ?? "-",
+                           "clienttime": params["clienttime"] ?? "", "kg-rc": "1", "kg-thash": "5d816a0"]
+            if let token = params["token"], let uid = params["userid"] {
+                headers["Cookie"] = "userid=\(uid); token=\(token); KUGOU_API_MID=\(params["mid"] ?? "-"); dfid=\(params["dfid"] ?? "-")"
+            }
             let response: RawResponse
             do { response = try await request(
                 "/v5/url", baseURL: gateway, method: "GET", params: params, body: nil,
-                headers: ["x-router": "trackercdn.kugou.com", "User-Agent": androidUA,
-                          "mid": params["mid"] ?? "-", "dfid": params["dfid"] ?? "-",
-                          "clienttime": params["clienttime"] ?? "", "kg-rc": "1", "kg-thash": "5d816a0"]
-            ) } catch {
+                headers: headers
+            ) } catch is CancellationError { throw CancellationError() }
+            catch {
                 refusal = refusal ?? error
                 continue
             }
             let raw = Self.playbackURL(in: response.json)
-            guard !raw.isEmpty else {
+            guard Self.isAuthorizedPlayback(response.json), !raw.isEmpty else {
                 // The first profile carries the signed-in client identity.
                 if !(refusal is KugouPlaybackError) {
                     refusal = KugouPlaybackError.from(response.json, signedIn: credentials["token"]?.isEmpty == false)
                 }
                 continue
             }
-            let file = response.json["data"] as? [String: Any] ?? response.json
+            let isPreview = Self.isPreviewPlayback(response.json)
+            guard allowPreview || !isPreview else {
+                refusal = refusal ?? KugouPlaybackError.needsMembership
+                continue
+            }
+            let file = response.json.merging(response.json["data"] as? [String: Any] ?? [:]) { root, _ in root }
             let rawRate = Self.double(file["bitRate"] ?? file["bitrate"] ?? file["bit_rate"])
             let direct = AudioQualityCheck.bitrateBPS(rawRate)
             let reported = Self.playbackQuality(in: response.json)
@@ -1722,13 +1771,11 @@ final class KugouMusicAPI {
                     byteCount: Self.double(file["fileSize"] ?? file["filesize"] ?? file["file_size"]),
                     durationSeconds: Self.double(file["timeLength"] ?? file["timelength"] ?? file["time_length"]))
             }
-            let candidate = (url: Optional(raw), quality: served, title: title, refusal: Error?.none)
-            let rank = served.flatMap { ranks.firstIndex(of: $0) } ?? -1
-            if rank >= (ranks.firstIndex(of: requestedQuality) ?? 0) { return candidate }
-            let previousRank = fallback?.quality.flatMap { ranks.firstIndex(of: $0) } ?? -1
-            if fallback == nil || rank > previousRank { fallback = candidate }
+            let candidate = SongURLResult(url: raw, quality: served, title: title, isPreview: isPreview)
+            if !isPreview, candidate.rank >= (ranks.firstIndex(of: requestedQuality) ?? 0) { return (candidate, nil) }
+            if candidate.outranks(fallback) { fallback = candidate }
         }
-        return fallback ?? (nil, nil, nil, refusal)
+        return (fallback, fallback == nil ? refusal : nil)
     }
 
     static func playbackParameters(hash: String, albumAudioId: String?, albumId: String?, quality: ProviderAudioQuality,
@@ -1758,12 +1805,12 @@ final class KugouMusicAPI {
             "mid": mid, "dfid": credentials["dfid"] ?? credentials["DFID"] ?? "-",
             "uuid": "-", "clienttime": String(timestamp),
         ]
-        if !userID.isEmpty && !token.isEmpty {
+        if !userID.isEmpty && userID != "0" && !token.isEmpty {
             params["userid"] = userID
             params["token"] = token
         }
         params["appid"] = playbackAppID
-        params["album_id"] = albumId ?? "0"
+        params["album_id"] = albumId.flatMap { $0.isEmpty ? nil : $0 } ?? "0"
         params["area_code"] = "1"
         params["hash"] = fileHash
         params["ssa_flag"] = "is_fromtrack"
@@ -1780,7 +1827,7 @@ final class KugouMusicAPI {
         params["module"] = ""
         params["clientver"] = "11430"
         params["key"] = "\(fileHash)\(keySalt)\(playbackAppID)\(mid)\(userID.isEmpty ? "0" : userID)".kgMD5Hex
-        params["album_audio_id"] = albumAudioId.flatMap { Int64($0) }.map(String.init) ?? "0"
+        params["album_audio_id"] = albumAudioId.flatMap { $0.isEmpty ? nil : $0 } ?? "0"
 
         // The reference's `notSign` is not `notSignature`: v5 needs both
         // the per-file key and the Android request signature.
@@ -1788,37 +1835,6 @@ final class KugouMusicAPI {
         let signingText = params.keys.sorted().map { "\($0)=\(params[$0] ?? "")" }.joined()
         params["signature"] = "\(salt)\(signingText)\(salt)".kgMD5Hex
         return params
-    }
-
-    /// 网页播放通道。部分帐号登录态在移动端 tracker 返回 20006 时，网页接口仍会返回授权后的播放地址。
-    private func songURLWebOnce(hash: String, albumAudioId: String?, albumId: String?) async throws -> (url: String?, status: Int, code: Int, quality: ProviderAudioQuality?) {
-        let auth = KugouMusicAuth.shared
-        var components = URLComponents(string: "https://wwwapi.kugou.com/yy/index.php")!
-        var params: [String: String] = [
-            "r": "play/getdata",
-            "hash": hash.uppercased(),
-            "appid": "1014",
-            "platid": "4",
-            "mid": auth.mid,
-            "dfid": auth.dfid,
-            "userid": auth.userId.isEmpty ? "0" : auth.userId,
-            "token": auth.token,
-        ]
-        if let albumId, !albumId.isEmpty { params["album_id"] = albumId }
-        if let albumAudioId, !albumAudioId.isEmpty { params["album_audio_id"] = albumAudioId }
-        components.queryItems = params.map { URLQueryItem(name: $0.key, value: $0.value) }
-        var request = URLRequest(url: components.url!)
-        request.setValue(Self.browserUA, forHTTPHeaderField: "User-Agent")
-        request.setValue("https://www.kugou.com/", forHTTPHeaderField: "Referer")
-        request.setValue(auth.cookieHeader, forHTTPHeaderField: "Cookie")
-        let (data, response) = try await session.data(for: request)
-        guard (response as? HTTPURLResponse)?.statusCode == 200 else { return (nil, 0, -1, nil) }
-        let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
-        let status = Self.deepInt(json, names: ["status", "result"])
-        let code = Self.deepInt(json, names: ["error_code", "errcode", "code"])
-        let raw = Self.playbackURL(in: json)
-        let quality = raw.isEmpty ? nil : await verifiedPlaybackQuality(url: raw, reported: Self.playbackQuality(in: json))
-        return (raw.isEmpty ? nil : raw, status, code, quality)
     }
 
     private func completePlaybackMetadata(for song: ProviderSong) async throws -> ProviderSong? {
@@ -1851,41 +1867,6 @@ final class KugouMusicAPI {
         }
         let expectedNames = names(expected)
         return expectedNames.isEmpty || expectedNames == names(actual)
-    }
-
-    private func songURLOnce(hash: String, albumAudioId: String?, albumId: String?, vipType: Int) async throws -> (url: String?, status: Int, code: Int, quality: ProviderAudioQuality?) {
-        let auth = KugouMusicAuth.shared
-        let h = hash.uppercased()
-        var comps = URLComponents(string: "https://trackercdn.kugou.com/i/v2/")!
-        var params: [String: String] = [
-            "cmd": "26",
-            "hash": h,
-            "behavior": "play",
-            "appid": appid,
-            "pid": "2",
-            "mid": auth.mid,
-            "userid": auth.userId.isEmpty ? "0" : auth.userId,
-            "version": clientver,
-            "vipType": "\(vipType)",
-            "token": auth.token.isEmpty ? "0" : auth.token,
-            "key": "\(h)\(playSalt)\(appid)\(auth.mid)\(auth.userId.isEmpty ? "0" : auth.userId)".kgMD5Hex,
-        ]
-        if let albumAudioId, !albumAudioId.isEmpty { params["album_audio_id"] = albumAudioId }
-        if let albumId, !albumId.isEmpty { params["album_id"] = albumId }
-        comps.queryItems = params.map { URLQueryItem(name: $0.key, value: $0.value) }
-        var request = URLRequest(url: comps.url!)
-        request.setValue(androidUA, forHTTPHeaderField: "User-Agent")
-        request.setValue(auth.cookieHeader, forHTTPHeaderField: "Cookie")
-        let (data, response) = try await session.data(for: request)
-        guard (response as? HTTPURLResponse)?.statusCode == 200 else { return (nil, 0, -1, nil) }
-        var text = String(data: data, encoding: .utf8) ?? ""
-        text = text.replacingOccurrences(of: "<!--KG_TAG_RES_START-->", with: "").replacingOccurrences(of: "<!--KG_TAG_RES_END-->", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let json = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any] else { return (nil, 0, -2, nil) }
-        let status = Self.deepInt(json, names: ["status"])
-        let code = Self.deepInt(json, names: ["error_code", "errcode", "code"])
-        let raw = Self.playbackURL(in: json)
-        let quality = raw.isEmpty ? nil : await verifiedPlaybackQuality(url: raw, reported: Self.playbackQuality(in: json))
-        return (raw.isEmpty ? nil : raw, status, code, quality)
     }
 
     func lyric(song: ProviderSong) async -> String {
@@ -2493,7 +2474,7 @@ final class KugouMusicAPI {
 
     func downloadResource(song: ProviderSong, track: Track, level: String, accountScope: String) async throws -> OfflineAudioResource {
         let identity = try libraryIdentity()
-        guard song.kugouCloud == nil else { throw OfflineAudioError.unavailable }
+        guard song.kugouCloud == nil else { throw OfflineAudioError.cloudUnsupported }
         let requested = ProviderAudioQuality(rawValue: level) ?? .exhigh
         let metadata = Self.metadataQualities(song).contains(requested) && !Self.hasAliasedQualityHashes(song.kugouQualityHashes)
             ? song : await playbackMetadata(for: song)
@@ -2514,9 +2495,7 @@ final class KugouMusicAPI {
 
     static func downloadResource(json: [String: Any], track: Track, accountScope: String) throws -> OfflineAudioResource {
         let data = json["data"] as? [String: Any] ?? json
-        guard int(json["status"] ?? data["status"]) == 1, int(json["error_code"] ?? 0) == 0,
-              int(data["is_free_part"] ?? data["isFreePart"] ?? data["IsFreePart"] ?? 0) == 0,
-              data["free_part"] == nil, data["freeTrialInfo"] == nil,
+        guard isAuthorizedPlayback(json), !isPreviewPlayback(json),
               let format = OfflineAudioFormat(rawValue: string(data["extName"] ?? data["extname"]).lowercased()),
               let quality = playbackQuality(in: json), track.platformSong?.source == .kugou,
               track.platformSong?.kugouCloud == nil,
@@ -2659,10 +2638,18 @@ final class KugouMusicAPI {
         return headers
     }
 
-    private func request(_ path: String, baseURL: String, method: String, params: [String: String], body: Data?, headers: [String: String]) async throws -> RawResponse {
-        guard var comps = URLComponents(string: baseURL + path) else { throw ProviderRequestError.network }
+    static func requestURL(baseURL: String, path: String, params: [String: String]) -> URL? {
+        guard var comps = URLComponents(string: baseURL + path) else { return nil }
         comps.queryItems = params.map { URLQueryItem(name: $0.key, value: $0.value) }
-        guard let url = comps.url else { throw ProviderRequestError.network }
+        // The gateway form-decodes the signed query; a raw + would change the token.
+        if path == "/v5/url" {
+            comps.percentEncodedQuery = comps.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
+        }
+        return comps.url
+    }
+
+    private func request(_ path: String, baseURL: String, method: String, params: [String: String], body: Data?, headers: [String: String]) async throws -> RawResponse {
+        guard let url = Self.requestURL(baseURL: baseURL, path: path, params: params) else { throw ProviderRequestError.network }
         var request = URLRequest(url: url)
         request.httpMethod = method
         headers.forEach { request.setValue($0.value, forHTTPHeaderField: $0.key) }
@@ -3047,12 +3034,6 @@ final class KugouMusicAPI {
         append(primary)
         ["hires", "lossless", "exhigh", "standard"].forEach { append(qualityHashes?[$0]) }
         return result
-    }
-
-    private static func vipTypeCandidates(_ vipType: Int) -> [Int] {
-        let values = vipType > 0 ? [vipType, 0] : [0]
-        var seen = Set<Int>()
-        return values.filter { seen.insert($0).inserted }
     }
 
     private static func clean(_ value: String) -> String {

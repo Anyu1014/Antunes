@@ -266,6 +266,8 @@ final class QQMusicAuth: ObservableObject {
             throw AuthError.accountNotFound
         }
         guard !Self.extractIdentity(from: existing.cookies).isEmpty, Self.hasCredential(in: existing.cookies) else {
+            // 这份保存的登录已经没有可用凭证：列表上要提示重新登录。
+            AccountSessionHealth.markExpired(platform: .qq, id: targetUin)
             throw AuthError.missingCredential(fromWeb: false)
         }
         let header = Self.buildCookieHeader(existing.cookies)
@@ -420,9 +422,14 @@ final class QQMusicAuth: ObservableObject {
         savedAccounts = records.map {
             SavedAccountSummary(id: $0.uin, nickname: $0.nickname, vipBadge: $0.vipBadge, avatarURL: $0.avatarURL)
         }
+        // 凭证被清掉的账号就是「已经被自动退出」的那批：标记后列表上提示重新登录。
+        for record in records where !Self.hasCredential(in: record.cookies) {
+            AccountSessionHealth.markExpired(platform: .qq, id: record.uin)
+        }
         if let active = records.first(where: { $0.uin == activeUin }),
            !Self.extractIdentity(from: active.cookies).isEmpty,
            Self.hasCredential(in: active.cookies) {
+            AccountSessionHealth.clearExpired(platform: .qq, id: active.uin)
             let switchedAccount = uin != active.uin
             isLoggedIn = true
             uin = active.uin
@@ -1083,7 +1090,7 @@ final class QQMusicAuth: ObservableObject {
             let spatialLevel = preferredQuality == "jyeffect" ? "jyeffect" : "sky"
             tiers = [("Q000", "flac", spatialLevel), ("RS01", "flac", "hires"), ("F000", "flac", "lossless"), ("M800", "mp3", "exhigh"), ("M500", "mp3", "standard"), ("C400", "m4a", "standard")]
         case "jymaster":
-            tiers = [("AI00", "flac", "jymaster"), ("RS01", "flac", "hires"), ("F000", "flac", "lossless"), ("M800", "mp3", "exhigh"), ("M500", "mp3", "standard"), ("C400", "m4a", "standard")]
+            tiers = [("AI00", "flac", "jymaster"), ("Q000", "flac", "sky"), ("RS01", "flac", "hires"), ("F000", "flac", "lossless"), ("M800", "mp3", "exhigh"), ("M500", "mp3", "standard"), ("C400", "m4a", "standard")]
         default:
             tiers = [("F000", "flac", "lossless"), ("M800", "mp3", "exhigh"), ("M500", "mp3", "standard"), ("C400", "m4a", "standard")]
         }
@@ -1113,15 +1120,17 @@ final class QQMusicAuth: ObservableObject {
               let resolved = await resolveAudio(songmid: meta.mid, mediaMid: meta.mediaMid, preferredQuality: level) else {
             throw OfflineAudioError.unavailable
         }
+        guard !resolved.url.path.lowercased().contains("trial") else { throw OfflineAudioError.previewOnly }
         let ext = resolved.fileType.lowercased()
         let format = OfflineAudioFormat(rawValue: ext) ?? (ext == "flac" ? .flac : (ext == "m4a" || ext == "aac" ? .m4a : .mp3))
         var byteCount: Int64 = 1
         var headReq = URLRequest(url: resolved.url, timeoutInterval: 8)
         headReq.httpMethod = "HEAD"
         headReq.setValue("https://y.qq.com/", forHTTPHeaderField: "Referer")
+        headReq.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
         if let (_, resp) = try? await URLSession.shared.data(for: headReq),
            let http = resp as? HTTPURLResponse,
-           http.expectedContentLength > 0 {
+           http.statusCode == 200, http.expectedContentLength > 0 {
             byteCount = http.expectedContentLength
         }
         let md5 = Data("qq:\(track.id):\(meta.mid):\(level)".utf8).md5Hex().lowercased()
@@ -3584,5 +3593,183 @@ final class QQMusicAuth: ObservableObject {
 private final class QQNoRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
         completionHandler(nil)
+    }
+}
+
+// MARK: - 登录数据搬运
+
+@MainActor
+extension QQMusicAuth {
+    /// 登录数据导出：本机保存的全部 QQ 音乐账号。
+    func loginTransferRecords() -> [LoginTransferAccount] {
+        records.map { record in
+            LoginTransferAccount(platform: .qq, userID: record.uin, nickname: record.nickname,
+                                 avatarURL: record.avatarURL.isEmpty ? nil : record.avatarURL,
+                                 vipBadge: record.vipBadge, credentials: record.cookies)
+        }
+    }
+
+    /// 登录数据导入：只补新账号，不切换当前会话；返回新增数量。
+    @discardableResult
+    func importLoginTransfer(_ incoming: [LoginTransferAccount]) throws -> Int {
+        guard !incoming.isEmpty else { return 0 }
+        var next = records
+        let existing = Set(next.map(\.uin))
+        var added = 0
+        for item in incoming where item.platform == .qq {
+            guard !item.userID.isEmpty, !existing.contains(item.userID),
+                  Self.hasCredential(in: item.credentials) else { continue }
+            let otherCount = next.count + AccountStore.shared.savedAccounts.count + ExtraPlatformAuthStore.shared.savedAccounts.count
+            guard otherCount < AccountSlotPolicy.maxAccounts else { throw LoginTransferService.Failure.limit }
+            next.append(SavedRecord(uin: item.userID,
+                                    nickname: item.nickname.isEmpty ? "QQ音乐用户" : item.nickname,
+                                    vipBadge: item.vipBadge ?? "",
+                                    avatarURL: item.avatarURL ?? "",
+                                    cookies: item.credentials))
+            added += 1
+        }
+        if added > 0 {
+            guard Self.saveRecordsToKeychain(next) else { throw AuthError.saveFailed }
+            records = next
+            publishState()
+        }
+        return added
+    }
+}
+
+// MARK: - 其他已保存账号的歌单（跨账号，只读）
+
+extension QQMusicAuth {
+    /// 「创建的歌单」里跨账号展示用的轻量行。
+    struct SavedPlaylistRow: Identifiable, Hashable {
+        let id: String
+        let name: String
+        let coverURL: String
+        let trackCount: Int
+    }
+
+    /// 用某个已保存账号自己的 cookie 读它创建的歌单，不切会话、不依赖 isLoggedIn。
+    func createdPlaylists(credentials: [String: String], uin: String, limit: Int = 100) async -> [SavedPlaylistRow] {
+        guard !uin.isEmpty, !credentials.isEmpty else { return [] }
+        let lk = Self.loginKey(from: credentials)
+        let lt = Self.loginType(from: credentials)
+        var comm: [String: Any] = [
+            "ct": 24, "cv": 0,
+            "uin": Int64(uin) ?? 0, "qq": uin,
+            "platform": "yqq", "tmeLoginType": lt, "format": "json",
+        ]
+        if !lk.isEmpty { comm["authst"] = lk }
+        let payload: [String: Any] = [
+            "comm": comm,
+            "req_1": [
+                "module": "music.musichallSong.PlayListDataServer",
+                "method": "GetUserPlaylist",
+                "param": ["uin": Int64(uin) ?? 0, "sin": 0, "size": limit, "order": 1],
+            ],
+        ]
+        let header = Self.playlistCookieHeader(credentials)
+        // 主路径：Web 个人主页接口。用非激活账号自己的票据查 musicu GetUserPlaylist 会返回
+        // 500003/860100001（服务端限制），所以先走这里，musicu 只做兜底。
+        if let web = await Self.webCreatedPlaylists(uin: uin, cookieHeader: header, credentials: credentials),
+           !web.isEmpty {
+            return web
+        }
+        guard let json = await Self.postMusicuRaw(payload, cookieHeader: header),
+              let list = Self.extractPlaylistArray(from: json) else { return [] }
+        var seen = Set<String>()
+        return list.compactMap { item -> SavedPlaylistRow? in
+            let dissid = Self.string(item["dissid"] ?? item["dirId"] ?? item["tid"])
+            guard !dissid.isEmpty, seen.insert(dissid).inserted else { return nil }
+            let name = Self.string(item["dissname"] ?? item["title"]).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !name.isEmpty else { return nil }
+            let cover = Self.string(item["logo"] ?? item["picurl"])
+            return SavedPlaylistRow(id: dissid, name: name, coverURL: cover, trackCount: Self.trackCount(from: item))
+        }
+    }
+
+    /// 只读取曲目，用于跨账号歌单的详情页。
+    func playlistTracks(dissid: String, credentials: [String: String], uin: String) async -> [Track] {
+        guard !dissid.isEmpty, !credentials.isEmpty else { return [] }
+        let header = Self.playlistCookieHeader(credentials)
+        let bust = Int(Date().timeIntervalSince1970 * 1000)
+        let urlString = "https://c.y.qq.com/qzone/fcg-bin/fcg_ucc_getcdinfo_byids_cp.fcg?type=1&json=1&utf8=1&onlysong=0&new_format=1&disstid=\(dissid)&loginUin=\(uin)&hostUin=0&format=json&inCharset=utf8&outCharset=utf-8&notice=0&platform=yqq.json&needNewCode=0&_=\(bust)"
+        guard let root = await Self.httpGetJSON(urlString, cookieHeader: header, referer: "https://y.qq.com/n/yqq/playlist"),
+              let cdlist = root["cdlist"] as? [[String: Any]],
+              let cd = cdlist.first,
+              let songs = cd["songlist"] as? [[String: Any]] else { return [] }
+        return songs.enumerated().compactMap { decodeQQTrack($0.element, fallbackIndex: $0.offset, register: false) }
+    }
+
+    /// Web 端个人主页的「我创建的歌单」，只要 cookie 就能读，不看激活会话。
+    /// 参数与安卓侧 `createdPlaylistsFor` 对齐（g_tk / loginUin / hostUin）：缺这几个字段时
+    /// 服务端给的是另一份数据，`songnum` 缺失、曲目数只能从 subtitle 里猜，曾出现 0 首和 829682 首。
+    private static func webCreatedPlaylists(uin: String,
+                                            cookieHeader: String,
+                                            credentials: [String: String]) async -> [SavedPlaylistRow]? {
+        let bust = Int(Date().timeIntervalSince1970 * 1000)
+        let gtk = calcGtk(credentials)
+        let urls = [
+            "https://c.y.qq.com/rsc/fcgi-bin/fcg_get_profile_homepage.fcg?ct=24&cv=0&format=json&inCharset=utf8&outCharset=utf-8&notice=0&platform=yqq.json&needNewCode=0&cid=205360838&userid=\(uin)&reqfrom=1&reqtype=0&g_tk=\(gtk)&loginUin=\(uin)&hostUin=0&_=\(bust)",
+            "https://c.y.qq.com/rsc/fcgi-bin/fcg_user_created_diss?hostUin=0&hostuin=\(uin)&sin=0&size=200&g_tk=\(gtk)&loginUin=\(uin)&format=json&inCharset=utf8&outCharset=utf-8&notice=0&platform=yqq.json&needNewCode=0&_=\(bust)",
+        ]
+        for url in urls {
+            guard let root = await httpGetJSON(url, cookieHeader: cookieHeader, referer: "https://y.qq.com/"),
+                  let data = root["data"] as? [String: Any] else { continue }
+            let list = (data["mydiss"] as? [String: Any])?["list"] as? [[String: Any]]
+                ?? data["disslist"] as? [[String: Any]]
+                ?? []
+            let rows = playlistRows(from: list)
+            if !rows.isEmpty { return rows }
+        }
+        return nil
+    }
+
+    private static func playlistRows(from list: [[String: Any]]) -> [SavedPlaylistRow] {
+        var seen = Set<String>()
+        return list.compactMap { item -> SavedPlaylistRow? in
+            // `fcg_user_created_diss` 的字段是 tid / diss_name / diss_cover / song_cnt，
+            // `fcg_get_profile_homepage` 的 mydiss.list 才是 dissid / dissname / logo / songnum，
+            // 两套都要认，否则名字与封面为空、整行被丢掉。
+            let dirid = intValue(item["dirid"] ?? item["dirId"])
+            let dissid = nonZeroID(item["dissid"] ?? item["tid"] ?? item["diss_id"] ?? item["id"])
+            guard !dissid.isEmpty else { return nil }
+            let name = firstNonEmpty(
+                item["diss_name"], item["dissname"], item["dir_name"],
+                item["dirName"], item["name"], item["title"]
+            ).trimmingCharacters(in: .whitespacesAndNewlines)
+            // QZone 背景音乐不是歌单（web 端给的是 dirid=205、tid=0 的空条目）。
+            if dirid == 205 || name.contains("QZone") || name.contains("背景音乐") { return nil }
+            guard !name.isEmpty, seen.insert(dissid).inserted else { return nil }
+            let cover = firstNonEmpty(
+                item["diss_cover"], item["logo"], item["picurl"],
+                item["cover"], item["dir_pic_url"]
+            )
+            return SavedPlaylistRow(id: dissid, name: name, coverURL: cover, trackCount: trackCount(from: item))
+        }
+    }
+
+    /// 曲目数：优先 songnum / song_cnt / num0，全都缺失时才从「332首」这类 subtitle 兜底。
+    private static func trackCount(from item: [String: Any]) -> Int {
+        for key in ["songnum", "song_cnt", "num0"] {
+            if let value = item[key] as? Int, value > 0 { return value }
+            if let value = Int(string(item[key])), value > 0 { return value }
+        }
+        return trackCount(fromSubtitle: string(item["subtitle"]))
+    }
+
+    /// `subtitle` 形如「332首    1.5万次播放」，只取「N首」前面的数字，避免把播放次数等其它数字拼进去。
+    private static func trackCount(fromSubtitle text: String) -> Int {
+        guard let range = text.range(of: #"(\d+)\s*首"#, options: .regularExpression) else { return 0 }
+        let match = String(text[range])
+        let digits = match.prefix(while: { $0.isNumber })
+        return Int(digits) ?? 0
+    }
+
+    private static func string(_ value: Any?) -> String {
+        if let text = value as? String { return text }
+        if let number = value as? Int { return String(number) }
+        if let number = value as? Int64 { return String(number) }
+        if let number = value as? Double { return String(Int64(number)) }
+        return ""
     }
 }

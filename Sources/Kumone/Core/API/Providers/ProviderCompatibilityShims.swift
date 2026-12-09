@@ -88,8 +88,10 @@ struct AudioQualityOption: Identifiable, Equatable {
         case .standard: name = "标准"
         case .higher, .exhigh: name = "高品质"
         case .lossless: name = "无损"
-        case .hires: name = "高解析度无损"
-        default: return "音质"
+        case .hires: name = "Hi-Res"
+        case .jyeffect: name = "高清环绕声"
+        case .sky: name = "沉浸环绕声"
+        case .jymaster: name = "超清母带"
         }
         return titled(name, bitrate: bitrate, estimated: estimated)
     }

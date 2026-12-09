@@ -2,22 +2,9 @@
 
 本文件是本仓库的硬性约定，与 `~/.dsh/AGENTS.md` 并列生效；冲突时以本文件为准。
 
-## 音质锁定：极高（2026-11-19 用户指令）
+## 双端音质：跟随来源（2026-12-09 用户指令）
 
-**播放与下载的音质一律锁定为极高（`exhigh`），设置里不再提供任何档位选择。**
-
-- `Sources/Kumone/Core/Storage/SettingsManager.swift`：init 里 `audioQuality = .exhigh`、
-  `downloadQuality = .exhigh`，并把 `settings.quality` / `settings.downloadQuality` 写回 `exhigh`
-  （旧键保留只为兼容历史数据，值不再被读取）。
-- 取流点固定为常量：`PlayerServiceIOS.swift` 与 `PlayerService.swift` 里
-  `let quality = AudioQuality.exhigh.rawValue`，不得改回读偏好。
-- `SyncedPreferences` 忽略其它设备推来的档位；`SettingsView` 的「播放音质/下载音质」Picker
-  已删除，只留一行只读的「音质 · 极高」。
-- 安卓：`app.js` 设置页同样只留只读行；`MainActivity` 的 `quality`/`downloadQuality` 操作无视入参、
-  只写 `exhigh`；`MusicApi.audioURL` 与 `PlaybackService` 固定传 `exhigh`。
-- 实测事实（防止以后又凭猜改）：`/song/enhance/player/url/v1` 对同一首歌各档位返回的 `time` 一致
-  （213529ms）、无 `freeTrialInfo`；`hires` 实际回落到 `lossless`（同为 flac、862786bps）。
-- 要解除锁定必须先拿到「非极高文件为何音画不同步」的实证，并在真机逐档验收。
+自动和官方展示官方档位；其他已登录平台展示实际使用的会员平台（尚未取流时显示可用会员平台）；自定义音源展示已启用音源声明的可选档位。播放、下载独立保存偏好，取不到所选档位只向下回退。播放胶囊与下载记录显示实际档位。
 
 ## `.cache/`：项目私有、随时可删（2026-11-22 用户指令）
 
@@ -46,3 +33,17 @@
 - `Scripts/package.sh` 打完包后会自动把 `build/latest/` 里的本版安装包同步到 `dist/`（`sync_dist`），
   但**不自动提交**；需要上传时再建分支提交。
 - GitHub Release 的附件与 `dist/` 保持一致（1.7 起照此执行）。
+
+## 同一版本重打包：构建号不变（2026-12-10 用户指令）
+
+同一版本号重复打包，**iOS 构建号（CURRENT_PROJECT_VERSION）和 Android versionCode 一律不变**，只换包内容：
+
+- iOS：构建号按版本锁定在 `ios/Config/BuildNumber-<MARKETING_VERSION>`（如 `BuildNumber-3.4` 内容为 `38`）。
+  `Scripts/package.sh` 第一次打某版本时用 `Shared.xcconfig` 的 `CURRENT_PROJECT_VERSION` 写下这个文件，
+  之后重打包只读它、并用 `CURRENT_PROJECT_VERSION=<锁定值>` 传给 xcodebuild——所以改源码后重打包仍是同一个号。
+  **不要**手工改这个锁文件，也不要在重打包时顺手把 `Shared.xcconfig` 的构建号 +1。
+- Android：`versionCode` 写死在 `android/app/build.gradle`，`assembleRelease` 不会自增，重打包沿用即可。
+- 只有**发布新版本**时才动这两个号：先改 `MARKETING_VERSION` / `versionName`，新版本的 `BuildNumber-<新版本>` 不存在，
+  此时 `Shared.xcconfig` 里的 `CURRENT_PROJECT_VERSION` 就是新版本的初始构建号（通常是上一版 +1），
+  并在 `android/app/build.gradle` 同步 `versionCode +1`。
+- 同一版本号的包永远只有一个构建号；如果发现同版本出现两个号，说明锁文件被删/被改，按上面规则恢复，不要用新号覆盖。

@@ -6,7 +6,9 @@ import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
-import java.io.InputStream;
+import java.io.RandomAccessFile;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -90,15 +92,25 @@ final class QishuiAudio {
         return key;
     }
 
-    private static long readUInt(byte[] bytes, int offset, int count) {
+    private static long readUInt(ByteBuffer bytes, int offset, int count) {
         long v = 0;
         for (int i = 0; i < count; i++) {
-            v = (v << 8) | (bytes[offset + i] & 0xFFL);
+            v = (v << 8) | (bytes.get(offset + i) & 0xFFL);
         }
         return v;
     }
 
-    private static List<Box> parseBoxes(byte[] bytes, int start, int end) throws IOException {
+    private static byte[] slice(ByteBuffer bytes, int from, int to) {
+        int length = to - from;
+        if (length <= 0) return new byte[0];
+        byte[] out = new byte[length];
+        ByteBuffer view = bytes.duplicate();
+        view.position(from);
+        view.get(out, 0, length);
+        return out;
+    }
+
+    private static List<Box> parseBoxes(ByteBuffer bytes, int start, int end) throws IOException {
         List<Box> out = new ArrayList<>();
         int cursor = start;
         while (cursor < end) {
@@ -114,7 +126,7 @@ final class QishuiAudio {
             }
             if (size < header || size > remaining) throw new IOException("MP4 盒尺寸越界");
             int boxEnd = cursor + (int) size;
-            String type = new String(bytes, cursor + 4, 4, StandardCharsets.ISO_8859_1);
+            String type = new String(slice(bytes, cursor + 4, cursor + 8), StandardCharsets.ISO_8859_1);
             out.add(new Box(type, cursor, cursor + header, boxEnd));
             cursor = boxEnd;
         }
@@ -128,7 +140,7 @@ final class QishuiAudio {
         return null;
     }
 
-    private static Box sampleTable(byte[] bytes, Box movie) throws IOException {
+    private static Box sampleTable(ByteBuffer bytes, Box movie) throws IOException {
         Box current = movie;
         for (String t : new String[]{"trak", "mdia", "minf", "stbl"}) {
             Box next = findBox(parseBoxes(bytes, current.payloadStart, current.end), t);
@@ -138,11 +150,27 @@ final class QishuiAudio {
         return current;
     }
 
+    /** 直接映射源文件解密，避免把整条音轨读进堆（无损 flac 可达 40MB 以上）。 */
+    static void decryptToFile(File source, File destination, byte[] key) throws Exception {
+        try (RandomAccessFile handle = new RandomAccessFile(source, "r");
+             FileChannel channel = handle.getChannel()) {
+            long size = channel.size();
+            if (size < 16 || size > Integer.MAX_VALUE - 8) throw new IOException("汽水音轨文件尺寸异常");
+            decrypt(channel.map(FileChannel.MapMode.READ_ONLY, 0, size), destination, key);
+        }
+    }
+
     static void decryptBytesToFile(byte[] bytes, File destination, byte[] key) throws Exception {
-        if (bytes == null || bytes.length < 16 || key == null || key.length != 16) {
+        if (bytes == null) throw new IOException("汽水音轨解密输入无效");
+        decrypt(ByteBuffer.wrap(bytes), destination, key);
+    }
+
+    private static void decrypt(ByteBuffer bytes, File destination, byte[] key) throws Exception {
+        int total = bytes.limit();
+        if (total < 16 || key == null || key.length != 16) {
             throw new IOException("汽水音轨解密输入无效");
         }
-        List<Box> top = parseBoxes(bytes, 0, bytes.length);
+        List<Box> top = parseBoxes(bytes, 0, total);
         Box movie = findBox(top, "moov");
         Box media = findBox(top, "mdat");
         if (movie == null || media == null) throw new IOException("缺少 moov/mdat");
@@ -183,13 +211,13 @@ final class QishuiAudio {
         Box formatBox = findBox(protectionChildren, "frma");
         if (formatBox == null) formatBox = findBox(entryChildren, "frma");
         byte[] original = (formatBox != null && formatBox.payloadLength() >= 4)
-            ? Arrays.copyOfRange(bytes, formatBox.payloadStart, formatBox.payloadStart + 4)
+            ? slice(bytes, formatBox.payloadStart, formatBox.payloadStart + 4)
             : "mp4a".getBytes(StandardCharsets.ISO_8859_1);
         Box scheme = findBox(protectionChildren, "schi");
         Box trackEncryption = scheme != null
             ? findBox(parseBoxes(bytes, scheme.payloadStart, scheme.end), "tenc") : null;
         int ivLength = (trackEncryption != null && trackEncryption.payloadLength() >= 8)
-            ? (bytes[trackEncryption.payloadStart + 7] & 0xFF) : 8;
+            ? (bytes.get(trackEncryption.payloadStart + 7) & 0xFF) : 8;
         if ((ivLength != 8 && ivLength != 16) || sampleCount > (encryption.end - info) / ivLength) {
             throw new IOException("IV 长度异常");
         }
@@ -208,13 +236,13 @@ final class QishuiAudio {
                     throw new IOException("采样越界");
                 }
                 byte[] iv = new byte[16];
-                System.arraycopy(bytes, info, iv, 0, ivLength);
+                bytes.get(info, iv, 0, ivLength);
                 info += ivLength;
                 int sampleEnd = position + size;
 
                 cipher.init(Cipher.DECRYPT_MODE, secretKey, new IvParameterSpec(iv));
                 if ((flags & 2L) == 0) {
-                    byte[] plain = cipher.doFinal(bytes, position, size);
+                    byte[] plain = cipher.doFinal(slice(bytes, position, sampleEnd));
                     if (plain != null && plain.length > 0) out.write(plain);
                     position = sampleEnd;
                     continue;
@@ -230,23 +258,23 @@ final class QishuiAudio {
                     if (clear > sampleEnd - position || enc > sampleEnd - position - clear) {
                         throw new IOException("子采样长度越界");
                     }
-                    if (clear > 0) out.write(bytes, position, clear);
+                    if (clear > 0) out.write(slice(bytes, position, position + clear));
                     position += clear;
                     if (enc > 0) {
-                        byte[] plain = cipher.update(bytes, position, enc);
+                        byte[] plain = cipher.update(slice(bytes, position, position + enc));
                         if (plain != null && plain.length > 0) out.write(plain);
                         position += enc;
                     }
                 }
-                byte[] tail = cipher.doFinal();
-                if (tail != null && tail.length > 0) out.write(tail);
-                if (sampleEnd > position) out.write(bytes, position, sampleEnd - position);
+                byte[] rest = cipher.doFinal();
+                if (rest != null && rest.length > 0) out.write(rest);
+                if (sampleEnd > position) out.write(slice(bytes, position, sampleEnd));
                 position = sampleEnd;
             }
             if (position != media.end || info != encryption.end) {
                 throw new IOException("解密偏移未对齐");
             }
-            writeClear(out, bytes, media.end, bytes.length, entry.start + 4, original);
+            writeClear(out, bytes, media.end, total, entry.start + 4, original);
         } catch (Exception e) {
             tmp.delete();
             throw e;
@@ -258,22 +286,14 @@ final class QishuiAudio {
         }
     }
 
-    private static void writeClear(FileOutputStream out, byte[] bytes, int from, int to, int typeOffset, byte[] original) throws IOException {
+    private static void writeClear(FileOutputStream out, ByteBuffer bytes, int from, int to, int typeOffset, byte[] original) throws IOException {
         if (to <= from) return;
         if (typeOffset >= from && typeOffset + 4 <= to) {
-            if (typeOffset > from) out.write(bytes, from, typeOffset - from);
+            if (typeOffset > from) out.write(slice(bytes, from, typeOffset));
             out.write(original);
-            if (to > typeOffset + 4) out.write(bytes, typeOffset + 4, to - (typeOffset + 4));
+            if (to > typeOffset + 4) out.write(slice(bytes, typeOffset + 4, to));
         } else {
-            out.write(bytes, from, to - from);
+            out.write(slice(bytes, from, to));
         }
-    }
-
-    static byte[] readAllBytes(InputStream is) throws IOException {
-        ByteArrayOutputStream bos = new ByteArrayOutputStream();
-        byte[] buf = new byte[16384];
-        int n;
-        while ((n = is.read(buf)) >= 0) bos.write(buf, 0, n);
-        return bos.toByteArray();
     }
 }

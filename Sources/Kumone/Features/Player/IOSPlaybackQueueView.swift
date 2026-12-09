@@ -32,15 +32,30 @@ struct IOSPlaybackQueueView: View {
             .padding(.bottom, 10)
             .padding(.horizontal, 20)
 
+            // 数量和播放模式固定在顶部（在 ScrollView 之外），列表滚动时不跟着走。
             HStack {
                 Text("\(entries.count) 首歌曲")
                     .foregroundStyle(.secondary)
                     .monospacedDigit()
                 Spacer()
-                Button(action: player.cyclePlaybackMode) {
-                    Text(playbackMode)
+                Menu {
+                    modeOption("随机播放", .shuffle)
+                    modeOption("顺序播放", .sequential)
+                    modeOption("列表循环", .loopAll)
+                    modeOption("单曲循环", .loopOne)
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: playbackModeSymbol)
+                            .font(.system(size: 13, weight: .semibold))
+                        Text(playbackMode)
+                        Image(systemName: "chevron.up.chevron.down")
+                            .font(.system(size: 9, weight: .semibold))
+                    }
+                    .foregroundStyle(Theme.accent)
                 }
                 .disabled(player.isFMMode)
+                .accessibilityLabel("选择播放模式")
+                .accessibilityValue(Text(playbackMode))
             }
             .font(.subheadline)
             .padding(.horizontal, 20)
@@ -97,11 +112,42 @@ struct IOSPlaybackQueueView: View {
     }
 
     private var playbackMode: LocalizedStringKey {
-        if player.shuffleEnabled { return "随机播放" }
+        switch currentMode {
+        case .shuffle: return "随机播放"
+        case .sequential: return "顺序播放"
+        case .loopAll: return "列表循环"
+        case .loopOne: return "单曲循环"
+        }
+    }
+
+    private var playbackModeSymbol: String {
+        switch currentMode {
+        case .shuffle: return "shuffle"
+        case .sequential: return "arrow.right"
+        case .loopAll: return "repeat"
+        case .loopOne: return "repeat.1"
+        }
+    }
+
+    private var currentMode: PlayerService.PlaybackMode {
+        if player.shuffleEnabled { return .shuffle }
         switch player.repeatMode {
-        case .off: return "顺序播放"
-        case .all: return "列表循环"
-        case .one: return "单曲循环"
+        case .off: return .sequential
+        case .all: return .loopAll
+        case .one: return .loopOne
+        }
+    }
+
+    @ViewBuilder
+    private func modeOption(_ title: LocalizedStringKey, _ mode: PlayerService.PlaybackMode) -> some View {
+        Button {
+            player.applyPlaybackMode(mode)
+        } label: {
+            if currentMode == mode {
+                Label(title, systemImage: "checkmark")
+            } else {
+                Text(title)
+            }
         }
     }
 }

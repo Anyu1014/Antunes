@@ -332,6 +332,13 @@ struct MainWindow: View {
         .animation(.spring(duration: 0.3), value: toasts.current)
     }
 
+    #if os(iOS)
+    private var followsCurrentOfficial: Bool {
+        if path.isEmpty, case .createdPlaylist = selection { return true }
+        return path.prefersCurrentOfficial(onHome: selection == .home)
+    }
+    #endif
+
     private var detailStack: some View {
         NavigationStack(path: pathBinding) {
             rootView
@@ -339,6 +346,8 @@ struct MainWindow: View {
                 .appDestinations()
         }
         #if os(iOS)
+        .onAppear { player.startsWithCurrentOfficial = followsCurrentOfficial }
+        .onChange(of: followsCurrentOfficial) { player.startsWithCurrentOfficial = $0 }
         .environment(\.closeSearch, {
             if case .search = path.last {
                 path.removeLast()
@@ -408,8 +417,11 @@ struct MainWindow: View {
         case .cloud:
             CloudView()
         case .playlist(let id):
-            PlaylistDetailView(playlistID: id)
-                .id(id)
+            PlaylistDetailView(playlistID: id).id(id)
+        #if os(iOS)
+        case .createdPlaylist(let id):
+            PlaylistDetailView(playlistID: id).id(id)
+        #endif
         }
     }
 

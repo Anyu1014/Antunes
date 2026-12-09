@@ -10,6 +10,15 @@
 
 </div>
 
+## 本分支：3.4
+
+这是 Antunes 的 **3.4 发布分支**（仓库默认分支）。分支里放两样东西：
+
+- **完整源码**：`Sources/`（iOS 与共享逻辑，Swift）、`android/`（Android 壳与同一份 `app.js` / `app.css` 界面资源）、`ios/`（Xcode 工程与配置）、`Scripts/package.sh`（一条命令出双端安装包）。照着本文件「构建」一节即可重新出包。
+- **安装包**：`dist/Antunes-3.4.ipa`（iOS，`CFBundleVersion 41`）与 `dist/Antunes-3.4.apk`（Android，`versionCode 34`），与 Release 附件一致。
+
+3.4 的更新内容见 [Release 3.4](https://github.com/Anyu1014/Antunes/releases/tag/3.4)。上一个发布分支是 `3.1`。
+
 ## 简介
 
 Antunes 是一个**聚合音乐客户端**：五个平台的曲库收进同一个界面，一套源码同时产出 Android 与 iOS 两端。

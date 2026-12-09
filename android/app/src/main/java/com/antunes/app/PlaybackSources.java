@@ -26,10 +26,16 @@ final class PlaybackSources {
     private String scope() { return prefs.getString("scope", ""); }
 
     enum Mode {
-        AUTOMATIC, OFFICIAL, ACCOUNTS, CUSTOM;
-        boolean allowsOfficial() { return this == AUTOMATIC || this == OFFICIAL; }
-        boolean allowsAccounts() { return this == AUTOMATIC || this == ACCOUNTS; }
-        boolean allowsCustom() { return this == AUTOMATIC || this == CUSTOM; }
+        /** 路径优先：官方 → 其他已登录平台 → 自定义音源，每层各自从高到低降档。 */
+        PATH,
+        /** 音质优先：按档位外层循环，每档内官方 → 账号 → 自定义，只接受实际档位不低于该档的结果。 */
+        QUALITY,
+        OFFICIAL, ACCOUNTS, CUSTOM;
+        /** 两种「自动」模式：三层都允许，靠 load 里的顺序/档位策略区分。 */
+        boolean isAuto() { return this == PATH || this == QUALITY; }
+        boolean allowsOfficial() { return isAuto() || this == OFFICIAL; }
+        boolean allowsAccounts() { return isAuto() || this == ACCOUNTS; }
+        boolean allowsCustom() { return isAuto() || this == CUSTOM; }
     }
     record Account(String platform, String id, Boolean member, JSONObject credentials) {
         String key() { return platform + ":" + id; }
@@ -45,7 +51,7 @@ final class PlaybackSources {
 
     Mode mode() {
         String current = scope();
-        return parseMode(selection().optString(current.isEmpty() ? "default" : current, "automatic"));
+        return parseMode(selection().optString(current.isEmpty() ? "default" : current, "path"));
     }
     void setOptions(JSONObject input) throws Exception {
         JSONObject map = selection();
@@ -54,13 +60,134 @@ final class PlaybackSources {
         prefs.edit().putString("selection.v3", map.toString()).apply();
     }
 
+    /// 旧持久化值（automatic / auto / 空）表示「旧的自动模式」，迁移为路径优先；未知值也按路径优先。
     static Mode parseMode(String value) {
-        try { return Mode.valueOf(value.toUpperCase(Locale.ROOT)); }
-        catch (IllegalArgumentException error) { return Mode.AUTOMATIC; }
+        String key = value == null ? "" : value.trim().toUpperCase(Locale.ROOT);
+        if (key.isEmpty() || key.equals("AUTOMATIC") || key.equals("AUTO")) return Mode.PATH;
+        try { return Mode.valueOf(key); }
+        catch (IllegalArgumentException error) { return Mode.PATH; }
     }
 
     JSONObject settings() throws Exception {
         return new JSONObject().put("mode", mode().name().toLowerCase(Locale.ROOT)).put("scope", scope());
+    }
+
+    static java.util.List<Account> rankedAccounts(String excluded, MusicApi api, QQMusicAuth qqAuth, ExtraPlatformAuth extraAuth) {
+        var result = new ArrayList<Account>();
+        try { result.addAll(api.savedPlaybackAccounts()); } catch (Exception ignored) {}
+        try { result.addAll(qqAuth.savedPlaybackAccounts()); } catch (Exception ignored) {}
+        try { result.addAll(extraAuth.savedPlaybackAccounts()); } catch (Exception ignored) {}
+        result.removeIf(account -> account.platform().equals(excluded));
+        for (int i = 0; i < result.size(); i++) {
+            var account = result.get(i);
+            if (!"netease".equals(account.platform()) || account.member() != null) continue;
+            try {
+                JSONObject profile = api.savedPlaybackRequest(account, "/nuser/account/get", new JSONObject()).optJSONObject("profile");
+                if (profile != null && account.id().equals(profile.optString("userId")))
+                    result.set(i, new Account(account.platform(), account.id(), profile.optInt("vipType") > 0, account.credentials()));
+            } catch (Exception ignored) {}
+        }
+        result.sort((a, b) -> Integer.compare(memberRank(b), memberRank(a)));
+        return result;
+    }
+
+    private static int memberRank(Account account) {
+        return account.member() == null ? 1 : account.member() ? 2 : 0;
+    }
+
+    static String originalPlatform(JSONObject track) {
+        String platform = track.optString("platform");
+        return platform.isBlank() ? (track.optString("mid").isBlank() ? "netease" : "qq") : platform;
+    }
+
+    static boolean followsActiveOfficial(JSONObject track, Mode mode, boolean signedIn) {
+        return signedIn && mode.allowsOfficial() && track.optBoolean("preferActiveOfficial");
+    }
+
+    static JSONObject matchActiveOfficial(JSONObject track, String active, long session,
+                                          MusicApi api, QQMusicAuth qqAuth, ExtraPlatformAuth extraAuth) throws Exception {
+        var artists = artistNames(track);
+        if (track.has("pc") || track.has("kugouCloudAudioId") || artists.isEmpty() || durationMs(track) <= 0) return null;
+        String query = track.optString("name") + " " + artists.get(0);
+        JSONObject result = switch (active) {
+            case "netease" -> api.request("/cloudsearch/pc", new JSONObject().put("s", query)
+                    .put("type", 1).put("limit", 10).put("offset", 0).put("total", true), session).optJSONObject("result");
+            case "qq" -> qqAuth.search(query, 1, 10).optJSONObject("result");
+            default -> extraAuth.search(query, 1, 10, active);
+        };
+        JSONArray songs = result == null ? null : result.optJSONArray("songs");
+        String title = key(track.optString("name"));
+        for (int i = 0; songs != null && i < songs.length(); i++) {
+            JSONObject candidate = songs.optJSONObject(i);
+            if (candidate != null && candidate.optLong("id") > 0 && durationMs(candidate) > 0
+                    && !artistNames(candidate).isEmpty() && matches(track, candidate)) {
+                String candidateTitle = key(candidate.optString("name"));
+                if (!addsVersionTag(title, candidateTitle) && !addsVersionTag(candidateTitle, title)) return candidate;
+            }
+        }
+        return null;
+    }
+
+    record AccountStream(String url, String quality, String format, String platform, java.util.Map<String,String> headers, String playbackCookie) {}
+
+    static AccountStream resolveAccountAudio(JSONObject track, Mode mode, String active, String original, String quality,
+                                             long session, MusicApi api, QQMusicAuth qqAuth, ExtraPlatformAuth extraAuth) {
+        return resolveAccountAudio(track, mode, active, original, quality, session, api, qqAuth, extraAuth, false);
+    }
+
+    /// exactLevel=true 只请求 quality 这一档并原样返回实际档位（音质优先用），不做逐档下降。
+    static AccountStream resolveAccountAudio(JSONObject track, Mode mode, String active, String original, String quality,
+                                             long session, MusicApi api, QQMusicAuth qqAuth, ExtraPlatformAuth extraAuth,
+                                             boolean exactLevel) {
+        if (track.has("pc")) return null;
+        var artists = artistNames(track);
+        if (artists.isEmpty()) return null;
+        String query = track.optString("name") + " " + artists.get(0);
+        for (Account account : rankedAccounts(mode == Mode.ACCOUNTS ? active : original, api, qqAuth, extraAuth)) {
+            if (session != api.sessionEpoch()) return null;
+            if (mode == Mode.ACCOUNTS && !Boolean.TRUE.equals(account.member())) continue;
+            try {
+                JSONObject response = switch (account.platform()) {
+                    case "netease" -> api.savedPlaybackRequest(account, "/cloudsearch/pc", new JSONObject().put("s", query)
+                            .put("type", 1).put("limit", 10).put("offset", 0).put("total", true)).optJSONObject("result");
+                    case "qq" -> qqAuth.search(query, 1, 10, account).optJSONObject("result");
+                    default -> extraAuth.search(query, 1, 10, account);
+                };
+                JSONArray songs = response == null ? null : response.optJSONArray("songs");
+                for (int i = 0; songs != null && i < songs.length(); i++) {
+                    JSONObject candidate = songs.optJSONObject(i);
+                    if (candidate == null || !matches(track, candidate)) continue;
+                    if ("netease".equals(account.platform())) {
+                        for (String tier : exactLevel ? java.util.List.of(MusicApi.normalizeQuality(quality))
+                                : MusicApi.qualityFallbacks(quality)) {
+                            try {
+                                JSONObject params = new JSONObject().put("ids", "[" + candidate.getLong("id") + "]")
+                                        .put("level", tier).put("encodeType", "flac");
+                                if ("sky".equals(tier)) params.put("immerseType", "c51");
+                                JSONArray list = api.savedPlaybackRequest(account, "/song/enhance/player/url/v1", params).optJSONArray("data");
+                                JSONObject result = list == null ? null : list.optJSONObject(0);
+                                if (result == null || result.optInt("code") != 200 || !result.isNull("freeTrialInfo")) continue;
+                                String url = mediaURL(result.optString("url"));
+                                if (url != null) return new AccountStream(url, MusicApi.servedLevel(result.optInt("br", 0),
+                                        result.optString("type"), result.optString("level"), tier), result.optString("type"), "netease", java.util.Map.of(), null);
+                            } catch (Exception ignored) {}
+                        }
+                    } else if ("qq".equals(account.platform())) {
+                        var result = qqAuth.resolveAudio(candidate.optString("mid"), candidate.optString("mediaMid"), quality, account);
+                        String url = mediaURL(result.url);
+                        if (url != null && !URI.create(url).getPath().toLowerCase(Locale.ROOT).contains("trial"))
+                            return new AccountStream(url, result.level, result.type, "qq", java.util.Map.of("Referer", "https://y.qq.com/"), QQMusicAuth.cookieHeaderFor(account));
+                    } else {
+                        var result = extraAuth.resolveAudioDescending(candidate, quality, account, true);
+                        String url = "qishui".equals(account.platform()) && result.url.startsWith("file:")
+                                ? result.url : mediaURL(result.url);
+                        if (url != null) return new AccountStream(url, result.quality, result.format, account.platform(), result.headers, null);
+                    }
+                    break;
+                }
+            } catch (Exception ignored) {}
+        }
+        return null;
     }
 
     static String mediaURL(String value) {
@@ -139,6 +266,26 @@ final class PlaybackSources {
         if (!wanted.isEmpty() && !found.isEmpty() && !shareArtist(wanted, found)) return false;
         long a = durationMs(original), b = durationMs(candidate);
         return a <= 0 || b <= 0 || Math.abs((double) a - b) <= 10_000;
+    }
+
+    /**
+     * 「本地文件大于一切」认歌：与 iOS `PlaybackTrackMatch` 同一套规则（离线元数据里只有歌名/歌手/时长可依）。
+     * 歌名归一后整串相等，或短名（≥4）是长名子串且长名没有凭空多出 remix/dj/伴奏 这类版本标记；
+     * 歌手两端都有时必须相交；时长两端都已知时差值 ≤10s。
+     * 这里不剥括号后缀：`歌 (Remix)` 与 `歌` 不是同一首，避免借到别的版本。
+     */
+    static boolean sameSong(JSONObject original, JSONObject candidate) {
+        String a = key(original.optString("name")), b = key(candidate.optString("name"));
+        if (a.isEmpty() || b.isEmpty()) return false;
+        if (!a.equals(b)) {
+            String shorter = a.length() <= b.length() ? a : b, longer = a.length() <= b.length() ? b : a;
+            if (shorter.length() < 4 || !longer.contains(shorter) || addsVersionTag(shorter, longer)) return false;
+        }
+        var wanted = artistNames(original);
+        var found = artistNames(candidate);
+        if (!wanted.isEmpty() && !found.isEmpty() && !shareArtist(wanted, found)) return false;
+        long x = durationMs(original), y = durationMs(candidate);
+        return x <= 0 || y <= 0 || Math.abs((double) x - y) <= 10_000;
     }
 
     private static boolean shareArtist(java.util.List<String> a, java.util.List<String> b) {

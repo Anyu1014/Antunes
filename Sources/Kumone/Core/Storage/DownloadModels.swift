@@ -30,6 +30,8 @@ struct DownloadJob: Codable, Identifiable {
     let accountScope: String
     let track: Track
     let quality: String
+    var sourceMode: String? = nil
+    var fallbackQuality: String? = nil
     var owners: Set<String>
     var status: DownloadStatus = .queued
     var allowsMetered = false

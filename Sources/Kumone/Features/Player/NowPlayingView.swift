@@ -901,6 +901,16 @@ struct NowPlayingView: View {
                 if player.currentTrack?.fee == 1 {
                     VIPBadge()
                 }
+                // 切歌过渡：一个小胶囊说明「在换」，不再把整页拆掉重建。
+                if player.isSwitchingTrack {
+                    Text("加载中")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.65))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(Capsule().fill(.white.opacity(0.12)))
+                        .transition(.opacity)
+                }
             }
             #if os(macOS)
             if let track = player.currentTrack {
@@ -923,6 +933,7 @@ struct NowPlayingView: View {
                         .font(.caption)
                 }
                     .menuIndicator(.hidden)
+        .fixedSize()
                 }
             }
             #endif
@@ -1207,6 +1218,13 @@ struct NowPlayingView: View {
 ///
 /// Whether the line carries furigana is `LyricText`'s decision; the wipe is
 /// handed down as per-character opacity so it reads the same either way.
+private struct LyricRowTopKey: PreferenceKey {
+    static var defaultValue: [Int: CGFloat] = [:]
+    static func reduce(value: inout [Int: CGFloat], nextValue: () -> [Int: CGFloat]) {
+        value.merge(nextValue()) { _, new in new }
+    }
+}
+
 struct LyricMainText: View {
     let line: LyricLine
     let isActive: Bool
@@ -1218,9 +1236,17 @@ struct LyricMainText: View {
     var singleLine = false
     /// 擦亮（逐字跟随）那段文字的颜色；播放器白字，漫游浅底用黑字。
     var highlightColor: Color = .white
+    /// 流光字体给这一行算出的颜色；有值时压过单色歌词。
+    var flowColor: Color? = nil
 
     @EnvironmentObject private var player: PlayerService
+    @Environment(\.colorScheme) private var scheme
+    @EnvironmentObject private var settings: SettingsManager
     @ObservedObject private var windowVisibility = MainWindowVisibility.shared
+
+    /// 「歌词显示」的字号倍率作用在排版尺寸上（不是 scaleEffect），行高和换行一起变化，
+    /// 长句自然折行、不溢出屏幕。
+    private var scaledSize: CGFloat { max(9, size * CGFloat(settings.lyricsScale)) }
 
     var body: some View {
         if isActive, verbatim, let words = line.words, !words.isEmpty {
@@ -1231,9 +1257,9 @@ struct LyricMainText: View {
             KaraokeLyricLine(
                 line: line,
                 words: words,
-                size: size,
+                size: scaledSize,
                 weight: weight,
-                color: highlightColor,
+                color: flowColor ?? highlightColor,
                 alignment: alignment,
                 playing: player.isPlaying && windowVisibility.isVisible
             )
@@ -1244,23 +1270,25 @@ struct LyricMainText: View {
             )) { _ in
                 let alphas = Self.alphas(for: line, words: words, at: player.livePlaybackTime)
                 if singleLine {
-                    Text(Self.compactWipe(line.text, alphas: alphas, color: highlightColor))
-                        .font(.system(size: size, weight: weight))
+                    Text(Self.compactWipe(line.text, alphas: alphas,
+                                          color: flowColor ?? settings.lyricInk ?? highlightColor))
+                        .font(.system(size: scaledSize, weight: weight))
                         .lineLimit(1)
                         .multilineTextAlignment(.center)
                 } else {
                     LyricText(
-                        line: line, size: size, weight: weight, color: highlightColor,
-                        alignment: alignment, alphas: alphas
+                        line: line, size: scaledSize, weight: weight,
+                        color: flowColor ?? highlightColor,
+                        usesSettingsInk: flowColor == nil, alignment: alignment, alphas: alphas
                     )
                 }
             }
             #endif
         } else {
             LyricText(
-                line: line, size: size, weight: weight,
-                color: highlightColor.opacity(isActive ? 1 : inactiveOpacity),
-                alignment: alignment
+                line: line, size: scaledSize, weight: weight,
+                color: flowColor ?? highlightColor.opacity(isActive ? 1 : inactiveOpacity),
+                usesSettingsInk: flowColor == nil, alignment: alignment
             )
         }
     }
@@ -1321,24 +1349,43 @@ private struct IOSImmersiveLyricsColumn: View {
 
     @State private var activeIndex: Int?
     @State private var isUserScrolling = false
+    /// 流光字体要用：每一行在屏幕上的位置 + 歌词可视区的高度。
+    @State private var rowTops: [Int: CGFloat] = [:]
+    @State private var viewportTop: CGFloat = 0
+    @State private var viewportHeight: CGFloat = 1
 
     var body: some View {
         Group {
             if let lyrics = player.lyrics, !lyrics.isEmpty {
                 ScrollViewReader { proxy in
+                    GeometryReader { viewport in
                     ScrollView(showsIndicators: false) {
                         LazyVStack(alignment: .leading, spacing: 22) {
                             Color.clear.frame(height: 72)
                             ForEach(lyrics.lines) { line in
                                 lyricLine(
                                     line,
-                                    isActive: line.id == activeIndex
+                                    isActive: line.id == activeIndex,
+                                    flowColor: settings.lyricsFlowEnabled ? flowColor(for: line.id) : nil
                                 )
                                 .id(line.id)
+                                .background(GeometryReader { geo in
+                                    Color.clear.preference(key: LyricRowTopKey.self,
+                                                           value: [line.id: geo.frame(in: .global).minY])
+                                })
                             }
                             Color.clear.frame(height: 96)
                         }
                         .padding(.horizontal, 4)
+                    }
+                    .onPreferenceChange(LyricRowTopKey.self) { tops in rowTops = tops }
+                    .onAppear {
+                        viewportTop = viewport.frame(in: .global).minY
+                        viewportHeight = max(1, viewport.size.height)
+                    }
+                    .onChange(of: viewport.size.height) { height in
+                        viewportTop = viewport.frame(in: .global).minY
+                        viewportHeight = max(1, height)
                     }
                     .mask(edgeMask)
                     .accessibilityIdentifier("syncedLyricsScroll")
@@ -1362,6 +1409,8 @@ private struct IOSImmersiveLyricsColumn: View {
                             proxy.scrollTo(activeIndex, anchor: .center)
                         }
                     }
+                    }
+                    
                 }
             } else if player.lyrics?.isInstrumental == true {
                 VStack(spacing: 10) {
@@ -1416,7 +1465,19 @@ private struct IOSImmersiveLyricsColumn: View {
         )
     }
 
-    private func lyricLine(_ line: LyricLine, isActive: Bool) -> some View {
+    /// 只按「此刻看得见的那几句」铺色：第一句取起始色、最后一句取末尾色。
+    /// 整屏线性铺开时色差被拉平，这里改成按可见行的序号走，中段才真正融到一起。
+    private func flowColor(for id: Int) -> Color {
+        let visible = rowTops
+            .filter { $0.value >= viewportTop - 8 && $0.value <= viewportTop + viewportHeight }
+            .keys.sorted()
+        guard visible.count > 1, let index = visible.firstIndex(of: id) else {
+            return settings.flowColor(at: visible.isEmpty || id == visible.first ? 0 : 1)
+        }
+        return settings.flowColor(at: Double(index) / Double(visible.count - 1))
+    }
+
+    private func lyricLine(_ line: LyricLine, isActive: Bool, flowColor: Color? = nil) -> some View {
         Button {
             player.seek(to: line.time)
         } label: {
@@ -1432,7 +1493,8 @@ private struct IOSImmersiveLyricsColumn: View {
                     isActive: isActive,
                     size: isActive ? 26 : 21,
                     weight: isActive ? .bold : .semibold,
-                    verbatim: isVisible && settings.verbatimLyrics
+                    verbatim: isVisible && settings.verbatimLyrics,
+                    flowColor: flowColor
                 )
 
                 if settings.showLyricsTranslation, let translation = line.translation {
@@ -1492,6 +1554,7 @@ private struct CompactTrackHeader: View {
     @EnvironmentObject private var account: AccountStore
     @State private var showAddToPlaylist = false
     @State private var commentsTrack: Track?
+    @State private var showLyricSize = false
 
     let showsExpandedArtwork: Bool
     let onOpenDestination: (Destination) -> Void
@@ -1592,6 +1655,11 @@ private struct CompactTrackHeader: View {
                         } label: {
                             Label("歌词来源", systemImage: "text.quote")
                         }
+                        Button {
+                            showLyricSize = true
+                        } label: {
+                            Label("歌词显示", systemImage: "textformat.size")
+                        }
                         TrackDownloadActions(track: track, showsIcons: true)
                         Divider()
                         Button {
@@ -1689,6 +1757,9 @@ private struct CompactTrackHeader: View {
         .accessibilityElement(children: .contain)
         .addToPlaylistPicker(isPresented: $showAddToPlaylist) {
             player.currentTrack.map { AddToPlaylistSheet(track: $0) }
+        }
+        .sheet(isPresented: $showLyricSize) {
+            LyricSizeSheet()
         }
         .sheet(item: $commentsTrack) { track in
             SongCommentsView(track: track)
@@ -1882,6 +1953,8 @@ private struct Triangle: Shape {
 #endif
 
 private struct IOSMinimalLyricsColumn: View {
+    /// 右滑要退的是「整个播放页」，不是把歌词收起来，所以走播放器的 dismiss 动作。
+    @Environment(\.dismissNowPlayingAction) private var dismissNowPlaying
     @EnvironmentObject private var player: PlayerService
     @ObservedObject private var clock = PlayerService.shared.clock
     @EnvironmentObject private var settings: SettingsManager
@@ -1896,6 +1969,9 @@ private struct IOSMinimalLyricsColumn: View {
     @State private var suppressesAutoScroll = false
     @State private var scrollSettleTask: Task<Void, Never>?
     @State private var selectionTimeoutTask: Task<Void, Never>?
+    /// 横滑关闭：判定为横向后就不再滚歌词，阈值到了才真的退出播放页。
+    @State private var horizontalDismiss = false
+    @State private var dismissDrag: CGFloat = 0
 
     var body: some View {
         GeometryReader { geometry in
@@ -1910,7 +1986,10 @@ private struct IOSMinimalLyricsColumn: View {
                                         line,
                                         isActive: line.id == activeIndex,
                                         isSelected: line.id == selectedIndex,
-                                        availableWidth: geometry.size.width
+                                        availableWidth: geometry.size.width,
+                                        flowColor: settings.lyricsFlowEnabled
+                                            ? flowColor(for: line.id, height: geometry.size.height)
+                                            : nil
                                     ) {
                                         guard let selectedIndex else {
                                             closeLyrics()
@@ -1996,9 +2075,21 @@ private struct IOSMinimalLyricsColumn: View {
                             selectionTimeoutTask?.cancel()
                             selectionTimeoutTask = nil
                         }
+                        .scrollDisabled(horizontalDismiss)
                         .simultaneousGesture(
                             DragGesture()
-                                .onChanged { _ in
+                                .onChanged { value in
+                                    // 先判方向：横向（允许 ±35° 倾斜）就锁住纵向滚动，
+                                    // 否则用户在歌词上横滑会被当成上下翻歌词。
+                                    if !horizontalDismiss && !isDragging,
+                                       abs(value.translation.width) > 10,
+                                       abs(value.translation.width) > abs(value.translation.height) * 1.4 {
+                                        horizontalDismiss = true
+                                    }
+                                    if horizontalDismiss {
+                                        dismissDrag = max(0, value.translation.width)
+                                        return
+                                    }
                                     if !isDragging {
                                         scrollSettleTask?.cancel()
                                         scrollSettleTask = nil
@@ -2012,7 +2103,19 @@ private struct IOSMinimalLyricsColumn: View {
                                         in: lineCenters
                                     )
                                 }
-                                .onEnded { _ in
+                                .onEnded { value in
+                                    if horizontalDismiss {
+                                        // 安全范围：滑过屏宽 18% 或 90pt 才退出，避免误触。
+                                        let threshold = max(90, geometry.size.width * 0.18)
+                                        let shouldClose = value.translation.width >= threshold
+                                        horizontalDismiss = false
+                                        withAnimation(.easeOut(duration: 0.18)) { dismissDrag = 0 }
+                                        if shouldClose {
+                                            if let dismissNowPlaying { dismissNowPlaying() } else { onClose() }
+                                        }
+                                        isDragging = false
+                                        return
+                                    }
                                     isDragging = false
                                     scheduleScrollSelection(
                                         guideY: geometry.size.height / 2,
@@ -2020,6 +2123,7 @@ private struct IOSMinimalLyricsColumn: View {
                                     )
                                 }
                         )
+                        .offset(x: dismissDrag * 0.35)
                         .overlay {
                             selectionGuide(lyrics: lyrics)
                         }
@@ -2156,11 +2260,26 @@ private struct IOSMinimalLyricsColumn: View {
         )
     }
 
+    /// 流光：按「当前视口里的行」从起始色到末尾色铺开，
+    /// 横屏这套精简歌词以前没接这个开关，所以只有竖屏能看到渐变。
+    private func flowColor(for id: Int, height: CGFloat) -> Color {
+        let ordered = lineCenters.keys.sorted { (lineCenters[$0] ?? 0) < (lineCenters[$1] ?? 0) }
+        let visible = ordered.filter {
+            guard let center = lineCenters[$0] else { return false }
+            return center >= -24 && center <= height + 24
+        }
+        guard let index = visible.firstIndex(of: id), visible.count > 1 else {
+            return settings.flowColor(at: 0)
+        }
+        return settings.flowColor(at: Double(index) / Double(visible.count - 1))
+    }
+
     private func lyricLine(
         _ line: LyricLine,
         isActive: Bool,
         isSelected: Bool,
         availableWidth: CGFloat,
+        flowColor: Color?,
         action: @escaping () -> Void
     ) -> some View {
         Button(action: action) {
@@ -2176,7 +2295,8 @@ private struct IOSMinimalLyricsColumn: View {
                 LyricMainText(
                     line: line, isActive: isActive,
                     size: 17, weight: .bold,
-                    verbatim: settings.verbatimLyrics
+                    verbatim: settings.verbatimLyrics,
+                    flowColor: flowColor
                 )
                     .fixedSize(horizontal: false, vertical: true)
                     .scaleEffect(isActive ? 1.02 : 16.0 / 17.0, anchor: .leading)
@@ -2222,6 +2342,7 @@ private struct MinimalTrackInfoRow: View {
     @EnvironmentObject private var account: AccountStore
     @State private var showAddToPlaylist = false
     @State private var commentsTrack: Track?
+    @State private var showLyricSize = false
     @State private var airPlayRequest = 0
     let onOpenDestination: (Destination) -> Void
     let onOpenSoundEffects: () -> Void
@@ -2267,6 +2388,9 @@ private struct MinimalTrackInfoRow: View {
         }
         .addToPlaylistPicker(isPresented: $showAddToPlaylist) {
             player.currentTrack.map { AddToPlaylistSheet(track: $0) }
+        }
+        .sheet(isPresented: $showLyricSize) {
+            LyricSizeSheet()
         }
         .sheet(item: $commentsTrack) { track in
             SongCommentsView(track: track)
@@ -2338,6 +2462,11 @@ private struct MinimalTrackInfoRow: View {
                 }
             } label: {
                 Label("歌词来源", systemImage: "text.quote")
+            }
+            Button {
+                showLyricSize = true
+            } label: {
+                Label("歌词显示", systemImage: "textformat.size")
             }
             TrackDownloadActions(track: track, showsIcons: true)
             Divider()
@@ -2497,12 +2626,18 @@ private struct MinimalTransportControls: View {
 
 struct NowPlayingScrubber: View {
     @EnvironmentObject private var player: PlayerService
+    @ObservedObject private var account = AccountStore.shared
     @EnvironmentObject private var settings: SettingsManager
     @ObservedObject private var playbackSources = PlaybackSources.shared
     @ObservedObject private var customSourceStore = CustomSourceStore.shared
 
     @State private var isDragging = false
     @State private var dragProgress: Double = 0
+    @State private var showCustomQuality = false
+    @State private var customQualityLoading = false
+    @State private var customQualityRefreshFailed = false
+    @State private var customQualityResultKey: String?
+    @State private var availableCustomQualities: [CustomSourceResolver.MenuOption] = []
 
     var body: some View {
         VStack(spacing: 5) {
@@ -2520,59 +2655,69 @@ struct NowPlayingScrubber: View {
         }
     }
 
-    /// 实时显示「实际在播的档位」（`servedQuality`），解析中回落到设置里的档位：
-    /// - 本地下载：本地 + 实际音质
-    /// - 借源 / 跨平台在线：实际音源平台 + 实际音质
-    /// - 当前平台在线：实际音质
-    /// 仅当在线播放的实际档位**低于**所选档位（发生降质）时才附加「↓」。
-    private static func rawTierRank(_ q: AudioQuality) -> Int {
-        switch q {
-        case .standard: return 0
-        case .higher: return 1
-        case .exhigh: return 2
-        case .lossless: return 3
-        case .hires: return 4
-        case .jyeffect, .sky: return 5
-        case .jymaster: return 6
+    private static func musicPlatform(forLXKey key: String?) -> MusicPlatform? {
+        switch key?.lowercased() {
+        case "wy": return .netease
+        case "tx": return .qq
+        case "kg": return .kugou
+        case "kw": return .bodian
+        default: return nil
         }
+    }
+
+    private static func lxKey(for platform: MusicPlatform) -> String? {
+        switch platform {
+        case .netease: return "wy"
+        case .qq: return "tx"
+        case .kugou: return "kg"
+        case .bodian: return "kw"
+        case .qishui: return nil
+        }
+    }
+
+    /// 自定义音源能给的档位：QQ / 酷狗有母带级，其余按官方档位。
+    private static func customSourceAllOptions(for platform: MusicPlatform) -> [(quality: AudioQuality, label: String)] {
+        let tiers: [AudioQuality]
+        switch platform {
+        case .qq, .kugou: tiers = AudioQuality.allCases.filter { $0 != .higher }
+        default: tiers = AudioQuality.choices(for: platform)
+        }
+        return tiers.map { ($0, $0.title(for: platform)) }
     }
 
     private static func options(forPlatform platform: MusicPlatform) -> [(quality: AudioQuality, label: String)] {
-        switch platform {
-        case .netease:
-            return [
-                (.standard, "标准"), (.exhigh, "极高"), (.lossless, "无损"),
-                (.hires, "Hi-Res"), (.jyeffect, "高清环绕声"), (.sky, "沉浸环绕声"), (.jymaster, "超清母带")
-            ]
-        case .qq:
-            return [
-                (.standard, "标准"), (.exhigh, "HQ 高品质"), (.lossless, "SQ 无损"),
-                (.hires, "Hi-Res"), (.sky, "臻品全景声"), (.jymaster, "臻品母带 2.0")
-            ]
-        case .kugou, .qishui:
-            return [(.standard, "标准"), (.exhigh, "极高"), (.lossless, "无损"), (.hires, "Hi-Res")]
-        case .bodian:
-            return [(.standard, "标准"), (.exhigh, "极高"), (.lossless, "无损")]
-        }
+        AudioQuality.choices(for: platform).map { ($0, $0.title(for: platform)) }
     }
 
-    private func customSourceOptions(scriptName: String?) -> [(quality: AudioQuality, label: String)] {
+    private func customSourceOptions(scriptName: String?, platform: MusicPlatform) -> [(quality: AudioQuality, label: String)] {
         let enabled = customSourceStore.enabledSources
         let matched = scriptName.flatMap { name in
             let exact = enabled.filter { $0.name == name }
             return exact.isEmpty ? nil : exact
         } ?? enabled
+        let preferredKey = Self.lxKey(for: platform)
         var supported = Set<AudioQuality>()
         for source in matched {
             if let caps = source.capabilities {
-                for tokens in caps.values {
+                if let key = preferredKey, let tokens = caps[key], !tokens.isEmpty {
                     for tok in tokens {
                         supported.insert(CustomSourceResolver.quality(forToken: tok))
                     }
                 }
             }
         }
-        let all = Self.options(forPlatform: .netease)
+        if supported.isEmpty {
+            for source in matched {
+                if let caps = source.capabilities {
+                    for tokens in caps.values {
+                        for tok in tokens {
+                            supported.insert(CustomSourceResolver.quality(forToken: tok))
+                        }
+                    }
+                }
+            }
+        }
+        let all = Self.customSourceAllOptions(for: platform)
         if supported.isEmpty { return all }
         let filtered = all.filter { supported.contains($0.quality) }
         return filtered.isEmpty ? all : filtered
@@ -2591,112 +2736,255 @@ struct NowPlayingScrubber: View {
             case "酷狗": return ("播放来源：\(mode.title) · 酷狗音乐", Self.options(forPlatform: .kugou))
             case "汽水": return ("播放来源：\(mode.title) · 汽水音乐", Self.options(forPlatform: .qishui))
             case "波点": return ("播放来源：\(mode.title) · 波点音乐", Self.options(forPlatform: .bodian))
-            default: return ("播放来源：\(mode.title) · \(tag)", customSourceOptions(scriptName: tag))
+            default:
+                let effPlatform = Self.musicPlatform(forLXKey: player.customSourcePlatform) ?? Theme.activePlatform
+                return ("播放来源：\(mode.title) · \(tag)", customSourceOptions(scriptName: tag, platform: effPlatform))
             }
         }
         #endif
         if mode == .custom {
             let first = customSourceStore.enabledSources.first?.name
+            // 自定义音源背后接的平台优先，其次是激活平台：菜单里按那个平台的官方叫法取名。
+            let effPlatform = customSourceStore.enabledSources
+                .flatMap { ($0.capabilities ?? [:]).keys }
+                .compactMap { MusicPlatform(lxKey: $0) }
+                .first ?? Theme.activePlatform
             let header = first.map { "播放来源：自定义音源 · \($0)" } ?? "播放来源：自定义音源"
-            return (header, customSourceOptions(scriptName: nil))
+            return (header, customSourceOptions(scriptName: nil, platform: effPlatform))
         }
         return ("播放来源：\(mode.title) · \(Theme.activePlatform.displayName)", Self.options(forPlatform: Theme.activePlatform))
     }
 
     private var currentQualityName: String {
-        let rawSelected: AudioQuality = settings.audioQuality == .higher ? .exhigh : settings.audioQuality
-        let selected = settings.audioQuality.normalized
-        let servedRaw = player.servedQuality.flatMap(AudioQuality.init(rawValue:))
-        let served = servedRaw?.normalized
-        let effective = served ?? selected
+        let served = player.servedQuality.flatMap(AudioQuality.init(rawValue:))
+        // 标签跟随声音实际来源的平台：QQ 来的母带叫「臻品母带 2.0」，网易云来的叫「超清母带」。
+        let platform: MusicPlatform?
         #if os(iOS)
-        if player.playingOffline {
-            return "本地 " + effective.displayName
-        }
-        if let tag = player.borrowedPlatform {
-            let actual = servedRaw ?? rawSelected
-            let name = tag + " " + Self.platformQualityName(tag: tag, quality: actual)
-            if let servedRaw, Self.rawTierRank(servedRaw) < Self.rawTierRank(rawSelected) { return name + " ↓" }
-            return name
-        }
+        platform = player.qualityPlatform
+        #else
+        platform = Theme.activePlatform
         #endif
-        let name = effective.displayName
-        if let served, served.tierRank < selected.tierRank { return name + " ↓" }
-        return name
+        let title = served.map { $0.title(for: platform) }
+        #if os(iOS)
+        if player.playingOffline { return title.map { "本地 " + $0 } ?? "本地" }
+        #endif
+        if let title { return title }
+        return player.isBuffering ? "正在获取音质…" : "音质未知"
     }
 
-    /// 各平台对同一档位的叫法不同（QQ 的 exhigh 叫 HQ、lossless 叫 SQ 等）。
-    private static func platformQualityName(tag: String, quality: AudioQuality) -> String {
-        switch tag {
-        case "QQ音乐":
-            switch quality {
-            case .standard, .higher: return "标准"
-            case .exhigh: return "HQ"
-            case .lossless: return "SQ"
-            case .hires: return "Hi-Res"
-            case .jyeffect: return "臻品音质"
-            case .sky: return "臻品全景声"
-            case .jymaster: return "臻品母带"
-            }
-        case "酷狗":
-            switch quality {
-            case .standard, .higher: return "标准"
-            case .exhigh: return "高品"
-            case .lossless, .jyeffect, .sky: return "无损"
-            case .hires: return "Hi-Res"
-            case .jymaster: return "臻品母带"
-            }
-        case "波点":
-            switch quality {
-            case .standard, .higher: return "标准"
-            case .exhigh: return "高品"
-            case .lossless, .hires, .jyeffect, .sky, .jymaster: return "无损"
-            }
-        default:
-            return quality.displayName
+    private var usesCustomQuality: Bool {
+        #if os(iOS)
+        if player.playingOffline { return false }
+        if player.customSourcePlatform != nil { return true }
+        #endif
+        return playbackSources.mode == .custom
+    }
+
+    private var qualityBadge: some View {
+        HStack(spacing: 4) {
+            Image(systemName: "waveform").font(.system(size: 9, weight: .semibold))
+            Text(currentQualityName).font(.system(size: 10.5, weight: .medium))
         }
+        .foregroundStyle(.white.opacity(0.72))
+        .padding(.horizontal, 9)
+        .padding(.vertical, 3)
+        .background(.white.opacity(0.12), in: Capsule())
     }
 
+    private func customQualityCacheKey(_ track: Track) -> String {
+        let scope = account.offlineScope ?? "pending-account"
+        let platform = track.platformSong?.source.rawValue ?? (QQMusicAuth.shared.trackMeta(for: track.id) == nil ? "netease" : "qq")
+        let sources = customSourceStore.enabledSources.map { "\($0.id):\($0.importedAt.timeIntervalSince1970)" }
+        return Data(([scope, platform, String(track.id)] + sources).joined(separator: "\0").utf8).md5Hex()
+    }
+
+    @ViewBuilder
     private var qualityPicker: some View {
-        let ctx = activeQualityContext
-        let rawSelected: AudioQuality = settings.audioQuality == .higher ? .exhigh : settings.audioQuality
-        let checkedQuality = ctx.options.first(where: { $0.quality == rawSelected })?.quality
-            ?? ctx.options.last(where: { Self.rawTierRank($0.quality) <= Self.rawTierRank(rawSelected) })?.quality
-            ?? ctx.options.first?.quality
-        return Menu {
-            Section(ctx.header) {
-                ForEach(ctx.options, id: \.quality) { item in
-                    Button {
-                        guard settings.audioQuality != item.quality else { return }
-                        settings.audioQuality = item.quality
-                        player.reloadCurrentTrackForQualityChange()
-                    } label: {
-                        if checkedQuality == item.quality {
-                            Label(item.label, systemImage: "checkmark")
-                        } else {
-                            Text(item.label)
+        if usesCustomQuality {
+            Button { showCustomQuality = true } label: { qualityBadge }
+                .disabled(player.currentTrack == nil)
+                .accessibilityLabel("音质")
+                .accessibilityValue(currentQualityName)
+                .sheet(isPresented: $showCustomQuality) {
+                    let key = player.currentTrack.map(customQualityCacheKey)
+                    let cacheable = account.offlineScope != nil
+                    let cache = CustomSourceQualityMenuCache.shared
+                    let isCurrent = key != nil && customQualityResultKey == key
+                    let rows = isCurrent ? availableCustomQualities : (cacheable ? key.map { cache.rows(for: $0) } ?? [] : [])
+                    let refreshing = key != nil && (!isCurrent || customQualityLoading)
+                    let status = refreshing ? (rows.isEmpty ? "正在查询可用音质…" : "正在更新音质…")
+                        : rows.isEmpty ? "未查询到可用音质，请检查音源或稍后重试。"
+                        : customQualityRefreshFailed ? "未能更新，显示上次验证结果。"
+                        : "\(rows.count) 个可用音质"
+                    // 某个音源自身失败（常见是 API Key 当日配额用尽）时，行里只会“少几个档位”，
+                    // 所以把失败原因直接标在面板里，别让人误以为是歌或网络的问题。
+                    let problems = customSourceStore.enabledSources.compactMap { source -> (id: String, name: String, message: String)? in
+                        if let message = customSourceStore.playbackFailures[source.id] { return (source.id, source.name, message) }
+                        if case .failed(let message) = customSourceStore.latencies[source.id] { return (source.id, source.name, message) }
+                        if case .failed(let message) = customSourceStore.statuses[source.id] ?? .idle { return (source.id, source.name, message) }
+                        return nil
+                    }
+                    VStack(spacing: 0) {
+                        HStack {
+                            Text("音质").font(.headline).accessibilityAddTraits(.isHeader)
+                            Spacer()
+                            Button("完成") { showCustomQuality = false }
                         }
+                        .padding(.top, 22)
+                        .padding(.bottom, 10)
+                        .padding(.horizontal, 20)
+
+                        HStack(spacing: 8) {
+                            if refreshing { ProgressView().controlSize(.small).accessibilityHidden(true) }
+                            Text(status).font(.footnote).foregroundStyle(.secondary)
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.horizontal, 20)
+                        .padding(.bottom, 10)
+
+                        ScrollView {
+                            LazyVStack(alignment: .leading, spacing: 14) {
+                                Text(activeQualityContext.header)
+                                    .font(.footnote)
+                                    .foregroundStyle(.secondary)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                #if os(iOS)
+                                if !player.isBuffering, let source = player.customSourcePlatform,
+                                   let served = player.servedQuality.flatMap(AudioQuality.init(rawValue:)) {
+                                    let platform = ["wy": "网易云音乐", "tx": "QQ 音乐", "kg": "酷狗音乐", "kw": "酷我音乐", "mg": "咪咕音乐"][source] ?? source
+                                    Text("当前播放：\(platform) • \(AudioQualityOption.unifiedTitle(quality: served))")
+                                        .font(.footnote)
+                                        .foregroundStyle(.secondary)
+                                }
+                                #endif
+                                ForEach(rows) { item in
+                                    customQualityRow(item)
+                                }
+                                if !problems.isEmpty {
+                                    VStack(alignment: .leading, spacing: 8) {
+                                        ForEach(problems, id: \.id) { item in
+                                            VStack(alignment: .leading, spacing: 2) {
+                                                Text("\(item.name)：检测失败")
+                                                    .font(.caption.weight(.semibold))
+                                                    .foregroundStyle(.orange)
+                                                Text(item.message)
+                                                    .font(.caption)
+                                                    .foregroundStyle(.orange.opacity(0.9))
+                                                    .fixedSize(horizontal: false, vertical: true)
+                                            }
+                                        }
+                                    }
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(.top, 4)
+                                }
+                            }
+                            .padding(.horizontal, 20)
+                            .padding(.bottom, 28)
+                        }
+                        .scrollIndicators(.hidden)
+                    }
+                    .presentationDetents([.fraction(0.78), .large])
+                    .presentationDragIndicator(.visible)
+                    .task(id: key) {
+                        guard let track = player.currentTrack, let key else { return }
+                        let continuing = cacheable && customQualityResultKey == key && customQualityLoading
+                        customQualityResultKey = key
+                        customQualityRefreshFailed = false
+                        customQualityLoading = !cacheable || cache.needsRefresh(key)
+                        if !continuing || !customQualityLoading {
+                            availableCustomQualities = cacheable ? cache.rows(for: key) : []
+                            if customQualityLoading {
+                                for index in availableCustomQualities.indices { availableCustomQualities[index].previous = true }
+                            }
+                        }
+                        guard customQualityLoading else { return }
+                        let load: @MainActor () async -> [CustomSourceResolver.MenuOption] = {
+                            let found = await CustomSourceResolver.qualityMenu(track: track) { row in
+                                guard showCustomQuality, customQualityResultKey == key, player.currentTrack == track,
+                                      customQualityCacheKey(track) == key else { return }
+                                if let index = availableCustomQualities.firstIndex(where: {
+                                    $0.sourceID == row.sourceID && $0.platform == row.platform && $0.requestedTier == row.requestedTier
+                                }) {
+                                    let old = availableCustomQualities[index]
+                                    if old.previous == true || (row.quality == row.requestedTier && old.quality != old.requestedTier) {
+                                        availableCustomQualities[index] = row
+                                    }
+                                } else {
+                                    availableCustomQualities.append(row)
+                                }
+                            }
+                            guard customQualityCacheKey(track) == key else { return [] }
+                            return found
+                        }
+                        let refreshed = cacheable ? await cache.refresh(key, load: load) : await load()
+                        guard !Task.isCancelled, player.currentTrack == track, customQualityCacheKey(track) == key else { return }
+                        if !refreshed.isEmpty { availableCustomQualities = refreshed }
+                        customQualityRefreshFailed = availableCustomQualities.allSatisfy { $0.previous == true }
+                        customQualityLoading = false
                     }
                 }
-            }
-        } label: {
-            HStack(spacing: 4) {
-                Image(systemName: "waveform")
-                    .font(.system(size: 9, weight: .semibold))
-                Text(currentQualityName)
-                    .font(.system(size: 10.5, weight: .medium))
-            }
-            .foregroundStyle(.white.opacity(0.72))
-            .padding(.horizontal, 9)
-            .padding(.vertical, 3)
-            .background(.white.opacity(0.12), in: Capsule())
+        } else {
+            let ctx = activeQualityContext
+            let checked = player.servedQuality.flatMap(AudioQuality.init(rawValue:))
+            Menu {
+                Section(ctx.header) {
+                    ForEach(ctx.options, id: \.quality) { item in
+                        Button {
+                            #if os(iOS)
+                            player.reloadCurrentTrackForQualityChange(quality: item.quality)
+                            #else
+                            guard settings.audioQuality != item.quality else { return }
+                            settings.audioQuality = item.quality
+                            player.reloadCurrentTrackForQualityChange()
+                            #endif
+                        } label: {
+                            if checked == item.quality { Label(item.label, systemImage: "checkmark") }
+                            else { Text(item.label) }
+                        }
+                    }
+                    if player.servedQuality != nil { Text("实际播放：\(currentQualityName)") }
+                }
+            } label: { qualityBadge }
+            .menuIndicator(.hidden)
+            .disabled(player.currentTrack == nil)
+            .accessibilityLabel("音质")
+            .accessibilityValue(currentQualityName)
         }
-        .menuIndicator(.hidden)
-        .fixedSize()
-        .disabled(player.currentTrack == nil)
-        .accessibilityLabel("音质")
-        .accessibilityValue(currentQualityName)
     }
+
+    private func customQualityRow(_ item: CustomSourceResolver.MenuOption) -> some View {
+        let label = AudioQualityOption.unifiedTitle(quality: item.requestedTier)
+        let actual = AudioQualityOption.unifiedTitle(quality: item.quality)
+        let name = ["wy": "网易云音乐", "tx": "QQ 音乐", "kg": "酷狗音乐", "kw": "酷我音乐", "mg": "咪咕音乐"][item.platform] ?? item.platform
+        let detail = [actual == label ? nil : "实测：\(actual)",
+                      item.previous == true ? "上次验证" : nil].compactMap { $0 }.joined(separator: " · ")
+        return Button {
+            #if os(iOS)
+            player.switchToCustomSource(item)
+            #else
+            settings.audioQuality = item.requestedTier
+            player.reloadCurrentTrackForQualityChange()
+            #endif
+            showCustomQuality = false
+        } label: {
+            VStack(alignment: .leading, spacing: 3) {
+                Text("\(name) • \(label)")
+                    .font(.body.weight(.medium))
+                    .foregroundStyle(.primary)
+                if !item.sourceName.isEmpty {
+                    Text(item.sourceName).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                }
+                if !detail.isEmpty {
+                    Text(detail).font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(name) • \(label)")
+    }
+
 }
 
 private struct NowPlayingSeekControl: View {
@@ -2815,6 +3103,11 @@ struct MiniLyricsView: View {
         }
     }
 
+    /// 横屏精简歌词只有三行，流光就按「上一行起始色 / 当前 50% / 下一行末尾色」铺。
+    private var miniFlowColor: Color? {
+        settings.lyricsFlowEnabled ? settings.flowColor(at: 0.5) : nil
+    }
+
     private func line(_ line: LyricLine?, emphasized: Bool) -> some View {
         Group {
             #if os(iOS)
@@ -2822,7 +3115,8 @@ struct MiniLyricsView: View {
                settings.verbatimLyrics, line.words?.isEmpty == false {
                 LyricMainText(
                     line: line, isActive: true, size: 17, weight: .bold,
-                    verbatim: settings.verbatimLyrics, alignment: .center, singleLine: true
+                    verbatim: settings.verbatimLyrics, alignment: .center, singleLine: true,
+                    flowColor: miniFlowColor
                 )
             } else {
                 plainLine(line, emphasized: emphasized)

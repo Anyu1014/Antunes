@@ -16,7 +16,9 @@ enum CustomSourceResolver {
         let url: URL
         let quality: String
         let scriptName: String
+        let sourcePlatform: String
         let isFLAC: Bool
+        var format: OfflineAudioFormat? = nil
     }
 
     enum ResolveError: LocalizedError {
@@ -85,6 +87,418 @@ enum CustomSourceResolver {
         }
     }
 
+    struct Candidate: Identifiable, Sendable {
+        let sourceID: String
+        let sourceName: String
+        let platform: String
+        let token: String
+        let quality: AudioQuality
+        let selectionTier: AudioQuality
+        let stream: ResolvedStream
+        let format: OfflineAudioFormat
+        let byteCount: Int64
+        var id: String { "\(sourceID)|\(platform)|\(token)" }
+
+        var menuOption: MenuOption {
+            MenuOption(sourceID: sourceID, sourceName: sourceName, platform: platform, token: token, quality: quality)
+        }
+    }
+
+    struct MenuOption: Codable, Identifiable, Sendable {
+        let sourceID: String
+        let sourceName: String
+        let platform: String
+        let token: String
+        let quality: AudioQuality
+        var previous: Bool? = nil
+        var id: String { "\(sourceID)|\(platform)|\(token)" }
+        var requestedTier: AudioQuality {
+            CustomSourceResolver.queryTier(for: token) ?? (quality == .higher ? .exhigh : quality)
+        }
+    }
+
+    static func menuTier(for candidate: Candidate) -> AudioQuality {
+        candidate.menuOption.requestedTier
+    }
+
+    // Only merge aliases of the same requested tier. Different requests can
+    // share a measured tier without being the same menu option.
+    static func menuCandidates(_ candidates: [Candidate]) -> [Candidate] {
+        var rows: [Candidate] = []
+        var indices: [[String]: Int] = [:]
+        for candidate in candidates {
+            let tier = menuTier(for: candidate)
+            let key = [candidate.sourceID, candidate.platform, tier.rawValue]
+            if let index = indices[key] {
+                if candidate.quality.qualityRank == tier.qualityRank, rows[index].quality.qualityRank != tier.qualityRank {
+                    rows[index] = candidate
+                }
+            } else {
+                indices[key] = rows.count
+                rows.append(candidate)
+            }
+        }
+        return rows
+    }
+
+    static func queryTier(for token: String) -> AudioQuality? {
+        guard tokenOrder.contains(token.lowercased()) else { return nil }
+        return quality(forToken: token)
+    }
+
+    static func settingsTiers(capabilities: [LXScriptRuntime.Capabilities?]) -> [AudioQuality] {
+        let matchable = searchablePlatforms + ["kw"]
+        let tokens = capabilities.compactMap { $0 }.flatMap { declared in matchable.flatMap { declared[$0] ?? [] } }
+        let supported = Set(tokens.compactMap(queryTier(for:)))
+        if supported.isEmpty, capabilities.contains(where: { $0?.isEmpty != false }) {
+            return [.standard, .exhigh, .lossless, .hires]
+        }
+        return AudioQuality.allCases.filter { supported.contains($0) }
+    }
+
+    // Keep the source request separate from what the returned file can prove.
+    static func selectionTier(requested: AudioQuality, measured: AudioQuality, isMP4: Bool, bitrate: Double?) -> AudioQuality {
+        if requested == .jymaster, measured == .hires { return requested }
+        if (requested == .sky || requested == .jyeffect),
+           measured == .lossless || measured == .hires || (isMP4 && (bitrate ?? 0) >= 240_000) {
+            return requested
+        }
+        return measured
+    }
+
+    private struct LookupKey: Hashable, Sendable {
+        let scope: String
+        let origin: MusicPlatform
+        let trackID: Int
+        let scripts: [String]
+    }
+
+    private actor DiscoveryHistory {
+        struct MatchKey: Hashable { let track: LookupKey; let platform: String }
+        private var matches: [MatchKey: (ContinuousClock.Instant, Data)] = [:]
+        private var options: [LookupKey: [(ContinuousClock.Instant, MenuOption)]] = [:]
+        private let ttl = Duration.seconds(600)
+
+        func catalog(_ key: LookupKey, platform: String) -> Data? {
+            let known = matches[.init(track: key, platform: platform)]
+            return known.flatMap { $0.0.duration(to: .now) < ttl ? $0.1 : nil }
+        }
+
+        func keepCatalog(_ data: Data, for key: LookupKey, platform: String) {
+            matches[.init(track: key, platform: platform)] = (.now, data)
+            if matches.count > 240, let oldest = matches.min(by: { $0.value.0 < $1.value.0 })?.key { matches[oldest] = nil }
+        }
+
+        func keepOptions(_ rows: [MenuOption], for key: LookupKey) {
+            guard !rows.isEmpty else { return }
+            let now = ContinuousClock.now
+            let ids = Set(rows.map(\.id))
+            let old = options[key, default: []].filter { $0.0.duration(to: now) < ttl && !ids.contains($0.1.id) }
+            options[key] = rows.map { (now, $0) } + old
+            if options.count > 80, let oldest = options.min(by: {
+                ($0.value.first?.0 ?? now) < ($1.value.first?.0 ?? now)
+            })?.key { options[oldest] = nil }
+        }
+
+        func previousOptions(for key: LookupKey) -> [MenuOption] {
+            options[key, default: []].filter { $0.0.duration(to: .now) < ttl }.map { $0.1 }
+        }
+    }
+
+    private static let history = DiscoveryHistory()
+
+    @MainActor private static func lookupContext(_ track: Track) -> (MusicPlatform, LookupKey?) {
+        let origin = track.platformSong?.source.platform ?? (QQMusicAuth.shared.trackMeta(for: track.id) == nil ? .netease : .qq)
+        let key = AccountStore.shared.offlineScope.map { scope in
+            LookupKey(scope: scope, origin: origin, trackID: track.id,
+                      scripts: CustomSourceStore.shared.enabledSources.map { "\($0.id):\($0.importedAt.timeIntervalSinceReferenceDate)" })
+        }
+        return (origin, key)
+    }
+
+    private static func catalogMusicInfo(platform: String, track: Track, origin: MusicPlatform,
+                                         key: LookupKey?) async throws -> [String: Any]? {
+        if let key, let data = await history.catalog(key, platform: platform),
+           let cached = try JSONSerialization.jsonObject(with: data) as? [String: Any] { return cached }
+        let found = try await musicInfo(platform: platform, track: track, origin: origin)
+        if let key, let found, let data = try? JSONSerialization.data(withJSONObject: found),
+           await lookupContext(track).1 == key { await history.keepCatalog(data, for: key, platform: platform) }
+        return found
+    }
+
+    static func qualityMenu(track: Track, onVerified: (@MainActor @Sendable (MenuOption) -> Void)? = nil) async -> [MenuOption] {
+        let (_, key) = await lookupContext(track)
+        let fresh = menuCandidates(await scanCandidates(track: track, ceiling: nil, stopAtExact: false, onVerified: onVerified)).map(\.menuOption)
+        guard let key else { return fresh }
+        guard !Task.isCancelled, await lookupContext(track).1 == key else { return [] }
+        let previous = await history.previousOptions(for: key)
+        var seen = Set(fresh.map { [$0.sourceID, $0.platform, $0.requestedTier.rawValue] })
+        return fresh + previous.compactMap { row in
+            guard seen.insert([row.sourceID, row.platform, row.requestedTier.rawValue]).inserted else { return nil }
+            var cached = row
+            cached.previous = true
+            return cached
+        }
+    }
+
+    /// Query each declared tier without the normal playback quality fallback.
+    static func availableQualities(track: Track, ceiling: AudioQuality? = nil) async -> [Candidate] {
+        await scanCandidates(track: track, ceiling: ceiling, stopAtExact: ceiling != nil)
+    }
+
+    private static func scanCandidates(track: Track, ceiling: AudioQuality?, stopAtExact: Bool,
+                                       onVerified: (@MainActor @Sendable (MenuOption) -> Void)? = nil) async -> [Candidate] {
+        let scripts = await MainActor.run { CustomSourceStore.shared.enabledSources.map { (id: $0.id, name: $0.name) } }
+        let (origin, key) = await lookupContext(track)
+        let probeScript: @Sendable ((id: String, name: String)) async -> [Candidate] = { script in
+            guard !Task.isCancelled,
+                  let (runtime, capabilities) = try? await CustomSourceStore.shared.runtime(for: script.id) else { return [] }
+            let platforms = candidatePlatforms(for: origin, declared: capabilities)
+            return await orderedPlatformResults(platforms, stop: { row in
+                stopAtExact && row.selectionTier.qualityRank == ceiling?.qualityRank
+            }) { platform in
+                await probePlatform(platform, track: track, origin: origin, key: key, runtime: runtime,
+                                    declared: capabilities[platform] ?? [], sourceID: script.id, sourceName: script.name,
+                                    ceiling: ceiling, stopAtExact: stopAtExact, onVerified: onVerified)
+            }
+        }
+        var qualities: [Candidate] = []
+        if onVerified != nil {
+            qualities = await orderedPlatformResults(scripts, stop: { _ in false }, probe: probeScript)
+        } else {
+            for script in scripts {
+                let rows = await probeScript(script)
+                qualities.append(contentsOf: rows)
+                if stopAtExact, let ceiling, rows.last?.selectionTier.qualityRank == ceiling.qualityRank { break }
+            }
+        }
+        guard !Task.isCancelled else { return [] }
+        if let key {
+            guard await lookupContext(track).1 == key else { return [] }
+            await history.keepOptions(menuCandidates(qualities).map(\.menuOption), for: key)
+        }
+        return qualities
+    }
+
+    private static func orderedPlatformResults<Input: Sendable, Row: Sendable>(
+        _ inputs: [Input], stop: @Sendable (Row) -> Bool,
+        probe: @escaping @Sendable (Input) async -> [Row]
+    ) async -> [Row] {
+        await withTaskGroup(of: (Int, [Row]).self) { group in
+            for (index, input) in inputs.enumerated() {
+                group.addTask { (index, await probe(input)) }
+            }
+            // Return rows in configured order; each verified row can reach the picker sooner.
+            var ready: [Int: [Row]] = [:]
+            var next = 0
+            var result: [Row] = []
+            for await (index, rows) in group {
+                if Task.isCancelled { group.cancelAll(); break }
+                ready[index] = rows
+                while let batch = ready.removeValue(forKey: next) {
+                    result.append(contentsOf: batch)
+                    next += 1
+                    if let last = batch.last, stop(last) {
+                        group.cancelAll()
+                        return result
+                    }
+                }
+            }
+            return result
+        }
+    }
+
+    private static func probePlatform(_ platform: String, track: Track, origin: MusicPlatform, key: LookupKey?, runtime: LXScriptRuntime,
+                                      declared: [String], sourceID: String, sourceName: String, ceiling: AudioQuality?,
+                                      stopAtExact: Bool, onVerified: (@MainActor @Sendable (MenuOption) -> Void)?) async -> [Candidate] {
+        guard !Task.isCancelled, let info = try? await catalogMusicInfo(platform: platform, track: track, origin: origin, key: key) else { return [] }
+        let known = tokenOrder.reversed().compactMap { key in declared.first { $0.lowercased() == key } }
+        var rows: [Candidate] = []
+        for token in (known.isEmpty ? ["flac24bit", "flac", "320k", "128k"] : known) {
+            if Task.isCancelled { break }
+            if let ceiling, let requested = queryTier(for: token), requested.qualityRank > ceiling.qualityRank { continue }
+            let address: String
+            do {
+                address = try await runtime.musicURL(platform: platform, quality: token, musicInfo: info)
+            } catch {
+                // 脚本自报的失败（配额用尽、Key 失效…）记下来，进音质面板时能说明为什么缺档。
+                let message = error.localizedDescription
+                await MainActor.run { CustomSourceStore.shared.notePlaybackFailure(id: sourceID, message: message) }
+                continue
+            }
+            await MainActor.run { CustomSourceStore.shared.clearPlaybackFailure(id: sourceID) }
+            guard let url = LXScriptRuntime.url(address), url.host != nil,
+                  ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
+                  let (file, bitrate) = try? await audioFile(at: url, durationMS: track.durationMS),
+                  let quality = deliveredTier(file, bitrate: bitrate, token: token) else { continue }
+            let selection = selectionTier(requested: queryTier(for: token) ?? .standard, measured: quality,
+                                          isMP4: file.isMP4, bitrate: bitrate)
+            if let ceiling, quality.qualityRank > ceiling.qualityRank || selection.qualityRank > ceiling.qualityRank { continue }
+            let format: OfflineAudioFormat = file.isFLAC ? .flac : file.isMP4 ? .m4a : .mp3
+            let stream = ResolvedStream(url: url, quality: quality.rawValue, scriptName: sourceName,
+                                        sourcePlatform: platform, isFLAC: file.isFLAC, format: format)
+            let row = Candidate(sourceID: sourceID, sourceName: sourceName, platform: platform, token: token,
+                                quality: quality, selectionTier: selection, stream: stream, format: format,
+                                byteCount: Int64(file.byteCount ?? 0))
+            rows.append(row)
+            if let onVerified, !Task.isCancelled, await lookupContext(track).1 == key {
+                await onVerified(row.menuOption)
+            }
+            if stopAtExact, selection.qualityRank == ceiling?.qualityRank { break }
+        }
+        return rows
+    }
+
+    static func bestAvailable(track: Track, upTo quality: AudioQuality) async -> Candidate? {
+        let results = await availableQualities(track: track, ceiling: quality)
+        return results.max { $0.selectionTier.qualityRank < $1.selectionTier.qualityRank }
+    }
+
+    #if os(iOS)
+    static func sharedAudio(track: Track, quality: AudioQuality, accountScope: String,
+                            selected: ResolvedStream? = nil, createIfMissing: Bool = true,
+                            allowsMetered: Bool = true) async throws -> CustomSourceAudioFiles.Clip? {
+        guard !track.isCloud, track.platformSong?.kugouCloud == nil else { return nil }
+        let (origin, scripts) = await MainActor.run {
+            (track.platformSong?.source.rawValue ?? (QQMusicAuth.shared.trackMeta(for: track.id) == nil ? "netease" : "qq"),
+             CustomSourceStore.shared.enabledSources.map { "\($0.id):\($0.importedAt.timeIntervalSinceReferenceDate)" })
+        }
+        guard !scripts.isEmpty else { return nil }
+        let tier = quality == .higher ? AudioQuality.exhigh : quality
+        let key = CustomSourceAudioFiles.Key(scope: accountScope, platform: origin, trackID: track.id, quality: tier, scripts: scripts)
+        guard createIfMissing || selected != nil else {
+            return try await CustomSourceAudioFiles.shared.acquire(key, fetch: nil)
+        }
+        return try await CustomSourceAudioFiles.shared.acquire(key, replace: selected != nil) { directory in
+            func requireScope() async throws {
+                try Task.checkCancellation()
+                let isCurrent = await MainActor.run {
+                    (AccountStore.shared.offlineScope ?? AccountStore.guestScope) == accountScope &&
+                    CustomSourceStore.shared.enabledSources.map { "\($0.id):\($0.importedAt.timeIntervalSinceReferenceDate)" } == scripts
+                }
+                guard isCurrent else { throw CancellationError() }
+            }
+            try await requireScope()
+            let first: ResolvedStream?
+            if let selected { first = selected }
+            else { first = await bestAvailable(track: track, upTo: tier)?.stream }
+            guard let first else { throw OfflineAudioError.unavailable }
+            try await requireScope()
+            do {
+                return try await fetchSharedAudio(first, track: track, ceiling: tier, scope: accountScope,
+                                                  directory: directory, allowsMetered: allowsMetered)
+            } catch {
+                if selected != nil { throw error }
+                try await requireScope()
+                var attempted: Set<URL> = [first.url]
+                let alternatives = await scanCandidates(track: track, ceiling: tier, stopAtExact: false)
+                    .sorted { $0.selectionTier.qualityRank > $1.selectionTier.qualityRank }
+                for candidate in alternatives where attempted.insert(candidate.stream.url).inserted {
+                    try await requireScope()
+                    if let clip = try? await fetchSharedAudio(candidate.stream, track: track, ceiling: candidate.selectionTier,
+                                                               scope: accountScope, directory: directory, allowsMetered: allowsMetered) { return clip }
+                }
+                throw error
+            }
+        }
+    }
+
+    private static func fetchSharedAudio(_ stream: ResolvedStream, track: Track, ceiling: AudioQuality, scope: String,
+                                         directory: URL, allowsMetered: Bool) async throws -> CustomSourceAudioFiles.Clip {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.httpShouldSetCookies = false
+        configuration.httpCookieStorage = nil
+        configuration.allowsCellularAccess = allowsMetered
+        configuration.allowsExpensiveNetworkAccess = allowsMetered
+        configuration.timeoutIntervalForRequest = 30
+        let session = URLSession(configuration: configuration)
+        defer { session.finishTasksAndInvalidate() }
+        var request = URLRequest(url: stream.url)
+        request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        request.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
+        let (temporary, response) = try await session.download(for: request)
+        defer { try? FileManager.default.removeItem(at: temporary) }
+        guard let http = response as? HTTPURLResponse,
+              let size = try temporary.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+              (4096...(600 * 1024 * 1024)).contains(size) else { throw OfflineAudioError.incomplete }
+        let completeRange = http.statusCode == 206 &&
+            http.value(forHTTPHeaderField: "Content-Range")?.lowercased() == "bytes 0-\(size - 1)/\(size)"
+        guard http.statusCode == 200 || completeRange,
+              http.expectedContentLength <= 0 || http.expectedContentLength == Int64(size) else {
+            throw OfflineAudioError.incomplete
+        }
+        let format = stream.format ?? (stream.isFLAC ? .flac : .mp3)
+        let uuid = UUID()
+        let local = directory.appendingPathComponent(uuid.uuidString).appendingPathExtension(format.rawValue)
+        try FileManager.default.moveItem(at: temporary, to: local)
+        var keep = false
+        defer { if !keep { try? FileManager.default.removeItem(at: local) } }
+        let inspected = try await downloadResource(url: local, track: track, quality: ceiling, source: stream.sourcePlatform, accountScope: scope)
+        guard inspected.descriptor.identity.format == format,
+              let level = OfflineAudioValidator.measuredQuality(url: local, bytes: Int64(size)),
+              let actual = AudioQuality(rawValue: level), actual.qualityRank <= ceiling.qualityRank else { throw OfflineAudioError.invalidAudio }
+        let identity = OfflineAudioIdentity(accountScope: scope, trackID: track.id, source: Upstream.tag,
+                                             quality: actual.rawValue, format: format, contentMD5: Data(uuid.uuidString.utf8).md5Hex())
+        let descriptor = OfflineAudioDescriptor(identity: identity, byteCount: Int64(size), duration: track.duration)
+        try descriptor.validate()
+        try OfflineAudioValidator.validate(url: local, descriptor: descriptor)
+        keep = true
+        return CustomSourceAudioFiles.Clip(url: local, descriptor: descriptor, script: stream.scriptName, platform: stream.sourcePlatform)
+    }
+    #endif
+
+    static func downloadResource(url: URL, track: Track, quality: AudioQuality, source: String,
+                                 accountScope: String) async throws -> OfflineAudioResource {
+        let size: Int64
+        let header: [UInt8]
+        if url.isFileURL {
+            let file = try FileHandle(forReadingFrom: url)
+            defer { try? file.close() }
+            header = Array(try file.read(upToCount: 42) ?? Data())
+            size = Int64(try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0)
+        } else {
+            guard let (file, _) = try await audioFile(at: url, durationMS: track.durationMS),
+                  let count = file.byteCount, count > 0 else { throw OfflineAudioError.unavailable }
+            header = Array(file.header)
+            size = Int64(count)
+        }
+        let flac = header.starts(with: "fLaC".utf8)
+        let mp4 = header.count >= 8 && header[4..<8].elementsEqual("ftyp".utf8)
+        let mp3 = header.starts(with: "ID3".utf8) || (header.count >= 2 && header[0] == 0xff && header[1] & 0xe0 == 0xe0 && header[1] & 0x06 != 0)
+        guard size > 0, flac || mp4 || mp3 else { throw OfflineAudioError.invalidAudio }
+        let format: OfflineAudioFormat = flac ? .flac : mp4 ? .m4a : .mp3
+        let served = flac ? (AudioQualityCheck.flacTier(header: Data(header)) ?? .lossless) : quality
+        let key = Data("saved:\(source):\(track.id):\(served.rawValue):\(Int64(size))".utf8).md5Hex()
+        let identity = OfflineAudioIdentity(accountScope: accountScope, trackID: track.id, source: Upstream.tag,
+                                            quality: served.rawValue, format: format, contentMD5: key)
+        let descriptor = OfflineAudioDescriptor(identity: identity, byteCount: size, duration: track.duration)
+        try descriptor.validate()
+        return OfflineAudioResource(descriptor: descriptor, url: url)
+    }
+
+    static func resolve(track: Track, candidate: MenuOption) async -> ResolvedStream? {
+        let enabled = await MainActor.run { CustomSourceStore.shared.enabledSources.contains { $0.id == candidate.sourceID } }
+        guard enabled, let (runtime, capabilities) = try? await CustomSourceStore.shared.runtime(for: candidate.sourceID),
+              capabilities[candidate.platform] != nil else { return nil }
+        let (origin, key) = await lookupContext(track)
+        guard candidatePlatforms(for: origin, declared: capabilities).contains(candidate.platform),
+              let info = try? await catalogMusicInfo(platform: candidate.platform, track: track, origin: origin, key: key),
+              let address = try? await runtime.musicURL(platform: candidate.platform, quality: candidate.token, musicInfo: info) else { return nil }
+        guard let url = LXScriptRuntime.url(address), url.host != nil,
+              ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
+              let (file, bitrate) = try? await audioFile(at: url, durationMS: track.durationMS),
+              let quality = deliveredTier(file, bitrate: bitrate, token: candidate.token) else { return nil }
+        if let key {
+            guard await lookupContext(track).1 == key else { return nil }
+            let verified = MenuOption(sourceID: candidate.sourceID, sourceName: candidate.sourceName,
+                                      platform: candidate.platform, token: candidate.token, quality: quality)
+            await history.keepOptions([verified], for: key)
+        }
+        return ResolvedStream(url: url, quality: quality.rawValue, scriptName: candidate.sourceName,
+                              sourcePlatform: candidate.platform, isFLAC: file.isFLAC,
+                              format: file.isFLAC ? .flac : file.isMP4 ? .m4a : .mp3)
+    }
+
     private static func resolveSingle(track: Track, quality: AudioQuality, scriptName: String,
                                       runtime: LXScriptRuntime, capabilities: LXScriptRuntime.Capabilities) async throws -> ResolvedStream {
         let origin: MusicPlatform = await MainActor.run {
@@ -103,7 +517,7 @@ enum CustomSourceResolver {
                 do {
                     let address = try await runtime.musicURL(platform: platform, quality: token, musicInfo: info)
                     return try await verifyStream(address, durationMS: max(0, Int(track.duration * 1000)),
-                                                  requestedToken: token, scriptName: scriptName)
+                                                  requestedToken: token, scriptName: scriptName, sourcePlatform: platform)
                 } catch is CancellationError {
                     throw CancellationError()
                 } catch {
@@ -171,15 +585,25 @@ enum CustomSourceResolver {
     static func tokens(for quality: AudioQuality, declared: [String]) -> [String] {
         let ladder = tierLadder(for: quality)
         if !declared.isEmpty {
+            // 脚本声明的标记大小写不统一（`Master` / `Hires` / `JYMASTER` 都见过），
+            // 而 `quality(forToken:)` 是按小写判档的。这里也按小写比对，
+            // 否则母带档匹配不上、ladder 直接落到环绕声（表现为「超清母带被降为高清环绕声」）。
+            // 比对用小写，回传给脚本的仍是它自己声明的原样标记。
+            var canonical: [String: String] = [:]
+            for token in declared where canonical[token.lowercased()] == nil {
+                canonical[token.lowercased()] = token
+            }
             var out: [String] = []
             var seen = Set<String>()
             for tier in ladder {
-                for tok in tierTokens(for: tier) where declared.contains(tok) && seen.insert(tok).inserted {
-                    out.append(tok)
+                for tok in tierTokens(for: tier) where canonical[tok] != nil && seen.insert(tok).inserted {
+                    if let token = canonical[tok] { out.append(token) }
                 }
             }
             if !out.isEmpty { return out }
-            if let lowest = tokenOrder.first(where: declared.contains) { return [lowest] }
+            if let lowest = tokenOrder.first(where: { canonical[$0] != nil }), let token = canonical[lowest] {
+                return [token]
+            }
             return [declared[0]]
         }
         var out: [String] = []
@@ -287,7 +711,16 @@ enum CustomSourceResolver {
         var isFLAC: Bool { header.count >= 4 && header.prefix(4).elementsEqual(Data("fLaC".utf8)) }
     }
 
-    private static func verifyStream(_ address: String, durationMS: Int, requestedToken: String, scriptName: String) async throws -> ResolvedStream {
+    private static func deliveredTier(_ file: Probe, bitrate: Double?, token: String) -> AudioQuality? {
+        if file.isFLAC { return AudioQualityCheck.flacTier(header: file.header) ?? .lossless }
+        let head = Array(file.header.prefix(3))
+        let isMP3 = head.starts(with: "ID3".utf8) || (head.count >= 2 && head[0] == 0xff && head[1] & 0xe0 == 0xe0 && head[1] & 0x06 != 0)
+        guard file.isMP4 || isMP3 else { return nil }
+        return AudioQualityCheck.lossyTier(bitrate: bitrate) ?? (token.lowercased() == "320k" ? .exhigh : .standard)
+    }
+
+    private static func verifyStream(_ address: String, durationMS: Int, requestedToken: String,
+                                     scriptName: String, sourcePlatform: String) async throws -> ResolvedStream {
         guard let url = LXScriptRuntime.url(address), url.host != nil else {
             throw ResolveError.noStream("返回的播放地址无效")
         }
@@ -296,7 +729,7 @@ enum CustomSourceResolver {
         let highTiers: Set<AudioQuality> = [.lossless, .hires, .jyeffect, .sky, .jymaster]
         guard let (file, bitrate) = try await audioFile(at: url, durationMS: durationMS) else {
             let isFlac = url.pathExtension.lowercased() == "flac" || highTiers.contains(requestedQuality)
-            return ResolvedStream(url: url, quality: fallbackQuality, scriptName: scriptName, isFLAC: isFlac)
+            return ResolvedStream(url: url, quality: fallbackQuality, scriptName: scriptName, sourcePlatform: sourcePlatform, isFLAC: isFlac)
         }
         let served = AudioQualityCheck.flacTier(header: file.header)
             ?? AudioQualityCheck.lossyTier(bitrate: bitrate.map { $0 * 0.95 })
@@ -311,12 +744,14 @@ enum CustomSourceResolver {
         }
         let flacLevels: Set<String> = ["lossless", "hires", "jyeffect", "sky", "jymaster"]
         let isFlac = file.isFLAC || (!file.isMP4 && flacLevels.contains(level))
-        return ResolvedStream(url: url, quality: level, scriptName: scriptName, isFLAC: isFlac)
+        return ResolvedStream(url: url, quality: level, scriptName: scriptName, sourcePlatform: sourcePlatform, isFLAC: isFlac)
     }
 
     private static func audioFile(at url: URL, durationMS: Int) async throws -> (file: Probe, bitrate: Double?)? {
         var result = await probe(url, ranged: true)
         if case .refused = result { result = await probe(url, ranged: false) }
+        else if case .notAudio = result { result = await probe(url, ranged: false) }
+        else if case .unknown = result { result = await probe(url, ranged: false) }
         let file: Probe
         switch result {
         case .file(let found): file = found
@@ -379,7 +814,7 @@ enum CustomSourceResolver {
     }
 
     private static func probe(_ url: URL, ranged: Bool) async -> ProbeResult {
-        var request = URLRequest(url: url, timeoutInterval: 4)
+        var request = URLRequest(url: url, timeoutInterval: 8)
         if ranged { request.setValue("bytes=0-41", forHTTPHeaderField: "Range") }
         request.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
         guard let (bytes, response) = try? await probeSession.bytes(for: request),

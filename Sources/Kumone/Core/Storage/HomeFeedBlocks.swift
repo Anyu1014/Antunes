@@ -1,0 +1,81 @@
+import Foundation
+
+/// 推荐页的「多平台推荐」板块：五个平台各一块，开关与顺序都由设置页决定。
+///
+/// 键名与安卓端 `app.js` 共用同一套（`homeFeedBlocks` / `homeFeedOrder`），
+/// 因此两端设置页与推荐页的顺序、开关语义必须完全一致。
+enum HomeFeedBlock: String, CaseIterable, Identifiable, Hashable {
+    case netease
+    case qq
+    case kugou
+    case qishui
+    case bodian
+
+    var id: String { rawValue }
+
+    static let blocksKey = "homeFeedBlocks"
+    static let orderKey = "homeFeedOrder"
+
+    /// 默认顺序，也是补齐缺失项时的追加顺序。
+    static let defaultOrder = "netease,qq,kugou,qishui,bodian"
+
+    var platform: MusicPlatform {
+        switch self {
+        case .netease: return .netease
+        case .qq: return .qq
+        case .kugou: return .kugou
+        case .qishui: return .qishui
+        case .bodian: return .bodian
+        }
+    }
+
+    /// 全部板块（都是平台），顺序固定。
+    static let platformBlocks: [HomeFeedBlock] = allCases
+
+    var title: String { platform.displayName }
+
+    static func block(for platform: MusicPlatform) -> HomeFeedBlock? {
+        platformBlocks.first { $0.platform == platform }
+    }
+
+    /// 解析顺序串并自愈：丢弃未知项、去重、按 `defaultOrder` 补齐缺失项。
+    static func order(_ raw: String) -> [HomeFeedBlock] {
+        var seen = Set<HomeFeedBlock>()
+        var result: [HomeFeedBlock] = []
+        for id in raw.split(separator: ",").map(String.init) {
+            guard let block = HomeFeedBlock(rawValue: id), seen.insert(block).inserted else { continue }
+            result.append(block)
+        }
+        for block in HomeFeedBlock.allCases where !seen.contains(block) { result.append(block) }
+        return result
+    }
+
+    /// 首次运行（键不存在）时的默认值：只开当前主平台。
+    static func defaultEnabled(active: MusicPlatform) -> Set<HomeFeedBlock> {
+        [block(for: active) ?? .netease]
+    }
+
+    static func enabled(_ raw: String?) -> Set<HomeFeedBlock> {
+        guard let raw, !raw.isEmpty else { return [] }
+        return Set(raw.split(separator: ",").map(String.init).compactMap(HomeFeedBlock.init(rawValue:)))
+    }
+
+    /// 读取后按规则自愈：至少保留一个平台板块；全关时把当前主平台补回来。
+    static func sanitized(_ raw: String?, active: MusicPlatform) -> Set<HomeFeedBlock> {
+        guard let raw, !raw.isEmpty else { return defaultEnabled(active: active) }
+        var set = enabled(raw)
+        if set.intersection(platformBlocks).isEmpty {
+            set.insert(block(for: active) ?? .netease)
+        }
+        return set
+    }
+
+    /// 这是最后一个还开着的板块——关掉它推荐页就没有任何平台的推荐了，因此不允许关。
+    static func isLastEnabledPlatform(_ block: HomeFeedBlock, in enabled: Set<HomeFeedBlock>) -> Bool {
+        enabled.intersection(platformBlocks) == [block]
+    }
+
+    static func serialized(_ blocks: Set<HomeFeedBlock>, order: [HomeFeedBlock]) -> String {
+        order.filter(blocks.contains).map(\.rawValue).joined(separator: ",")
+    }
+}

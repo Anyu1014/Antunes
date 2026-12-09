@@ -6,6 +6,12 @@ enum OfflineAudioError: Error, Equatable {
     case invalidResource, unavailable, incomplete, invalidResponse, changedResource
     case checksumMismatch, invalidAudio, busy, retained, insufficientSpace
     case database(String)
+    /// 服务端只给了试听片段：会员到期、付费单曲、该曲没有更高授权。
+    case needsMembership
+    /// 云盘曲目（酷狗云盘等）没有可直链下载的音频。
+    case cloudUnsupported
+    /// 平台只提供预览（汽水部分曲目），拿不到整曲。
+    case previewOnly
 }
 
 enum OfflineAudioFormat: String, Codable, CaseIterable {
@@ -51,6 +57,8 @@ struct OfflineAudioDescriptor: Codable, Equatable {
     let identity: OfflineAudioIdentity
     let byteCount: Int64
     let duration: TimeInterval
+    /// Only populated for a real upstream checksum, never a synthetic resource identifier.
+    var checksumMD5: String? = nil
 
     func validate() throws {
         guard !identity.accountScope.isEmpty, identity.trackID > 0,
@@ -65,6 +73,7 @@ struct OfflineAudioDescriptor: Codable, Equatable {
 struct OfflineAudioResource {
     let descriptor: OfflineAudioDescriptor
     let url: URL
+    var sharedCustomFile: CustomSourceAudioFiles.Clip? = nil
 }
 
 struct OfflineAudioRecord: Codable {
@@ -77,6 +86,7 @@ struct OfflineAudioRecord: Codable {
     /// Orders the offline "recently played" list.
     var lastPlayed: Date?
     var verifiedModificationDate: Date?
+    var measuredQuality: String? = nil
     var id: String { descriptor.identity.id }
 }
 
@@ -84,4 +94,5 @@ struct OfflinePlaybackLease {
     let token: UUID
     let descriptor: OfflineAudioDescriptor
     let url: URL
+    var measuredQuality: String? = nil
 }

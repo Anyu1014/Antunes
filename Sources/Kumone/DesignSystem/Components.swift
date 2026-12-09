@@ -106,6 +106,8 @@ struct SectionHeader: View {
     let title: LocalizedStringKey
     var subtitle: String?
     var action: (() -> Void)?
+    /// 平台板块标题比常规区块标题略大一号。
+    var titleFont: Font = .title2.weight(.semibold)
 
     @State private var isHovering = false
 
@@ -115,7 +117,7 @@ struct SectionHeader: View {
                 Button(action: action) {
                     HStack(spacing: 4) {
                         Text(title)
-                            .font(.title2.weight(.semibold))
+                            .font(titleFont)
                             .foregroundStyle(.primary)
                         Image(systemName: "chevron.right")
                             .font(.system(size: 13, weight: .semibold))
@@ -129,7 +131,7 @@ struct SectionHeader: View {
                 }
             } else {
                 Text(title)
-                    .font(.title2.weight(.semibold))
+                    .font(titleFont)
             }
             if let subtitle {
                 Text(subtitle)
