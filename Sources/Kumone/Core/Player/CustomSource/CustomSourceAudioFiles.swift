@@ -15,15 +15,25 @@ actor CustomSourceAudioFiles {
         let descriptor: OfflineAudioDescriptor
         let script: String
         let platform: String
+        /// 落盘保留的整首文件：跨启动复用，只有淘汰时才删。
+        let persists: Bool
 
-        init(url: URL, descriptor: OfflineAudioDescriptor, script: String, platform: String) {
+        init(url: URL, descriptor: OfflineAudioDescriptor, script: String, platform: String, persists: Bool = false) {
             self.url = url
             self.descriptor = descriptor
             self.script = script
             self.platform = platform
+            self.persists = persists
         }
 
-        deinit { try? FileManager.default.removeItem(at: url) }
+        deinit { if !persists { try? FileManager.default.removeItem(at: url) } }
+    }
+
+    /// 落盘条目：音频 + 元信息，文件名由 key 哈希决定，重启后仍能按 key 找回。
+    private struct StoredMeta: Codable {
+        let descriptor: OfflineAudioDescriptor
+        let script: String
+        let platform: String
     }
 
     static let shared = CustomSourceAudioFiles(directory: (FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first ?? FileManager.default.temporaryDirectory)
@@ -40,7 +50,43 @@ actor CustomSourceAudioFiles {
 
     init(directory: URL) {
         self.directory = directory
-        try? FileManager.default.removeItem(at: directory)
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    }
+
+    private func baseName(_ key: Key) -> String {
+        let raw = [key.scope, key.platform, String(key.trackID), key.quality.rawValue, key.scripts.joined(separator: "+")]
+            .joined(separator: "|")
+        var hash: UInt64 = 0xcbf2_9ce4_8422_2325
+        for byte in raw.utf8 { hash = (hash ^ UInt64(byte)) &* 0x0000_0100_0000_01b3 }
+        return String(hash, radix: 16)
+    }
+
+    private func storedClip(_ key: Key) -> Clip? {
+        let base = baseName(key)
+        let metaURL = directory.appendingPathComponent(base + ".json")
+        guard let data = try? Data(contentsOf: metaURL),
+              let meta = try? JSONDecoder().decode(StoredMeta.self, from: data) else { return nil }
+        let ext = meta.descriptor.identity.format == .flac ? "flac"
+            : meta.descriptor.identity.format == .m4a ? "m4a" : "mp3"
+        let audioURL = directory.appendingPathComponent(base + "." + ext)
+        guard FileManager.default.fileExists(atPath: audioURL.path) else { return nil }
+        let clip = Clip(url: audioURL, descriptor: meta.descriptor, script: meta.script,
+                        platform: meta.platform, persists: true)
+        living[key] = Reference(clip)
+        recent[key] = clip
+        touch(key)
+        return clip
+    }
+
+    private func persist(_ clip: Clip, as key: Key, into directory: URL) throws {
+        let base = baseName(key)
+        let ext = clip.descriptor.identity.format == .flac ? "flac"
+            : clip.descriptor.identity.format == .m4a ? "m4a" : "mp3"
+        let audioURL = directory.appendingPathComponent(base + "." + ext)
+        try? FileManager.default.removeItem(at: audioURL)
+        try FileManager.default.copyItem(at: clip.url, to: audioURL)
+        let meta = StoredMeta(descriptor: clip.descriptor, script: clip.script, platform: clip.platform)
+        try JSONEncoder().encode(meta).write(to: directory.appendingPathComponent(base + ".json"))
     }
 
     func acquire(_ key: Key, replace: Bool = false,
@@ -51,6 +97,7 @@ actor CustomSourceAudioFiles {
                 if recent[key] != nil { touch(key) }
                 return clip
             }
+            if let clip = storedClip(key) { return clip }
         }
         guard let fetch else { return nil }
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -70,8 +117,15 @@ actor CustomSourceAudioFiles {
                 living[key] = Reference(clip)
                 recent[key] = clip
                 touch(key)
+                try? persist(clip, as: key, into: directory)
                 while order.count > 1 && (order.count > 6 || recent.values.reduce(Int64(0), { $0 + $1.descriptor.byteCount }) > 600 * 1024 * 1024) {
-                    recent[order.removeFirst()] = nil
+                    let evicted = order.removeFirst()
+                    if let clip = recent[evicted], clip.persists {
+                        let base = baseName(evicted)
+                        try? FileManager.default.removeItem(at: clip.url)
+                        try? FileManager.default.removeItem(at: directory.appendingPathComponent(base + ".json"))
+                    }
+                    recent[evicted] = nil
                 }
             }
         }

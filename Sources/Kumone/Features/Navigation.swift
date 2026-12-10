@@ -146,6 +146,7 @@ enum SidebarItem: Hashable {
 enum Destination: Hashable {
     case downloaded, downloadTasks
     case playlist(Int)
+    case recommendedPlaylist(Int, MusicPlatform, chart: Bool = false, radar: Bool = false)
     #if os(iOS)
     case createdPlaylist(Int)
     case createdQQPlaylist(QQMusicAuth.PlaylistSummary)
@@ -195,6 +196,9 @@ struct DestinationsModifier: ViewModifier {
                     DownloadTasksView()
                 case .playlist(let id):
                     PlaylistDetailView(playlistID: id)
+                case .recommendedPlaylist(let id, let platform, let chart, let radar):
+                    PlaylistDetailView(playlistID: id, recommendationContext: radar ? .radar : nil,
+                                       openedFromChart: chart, sourcePlatform: platform)
                 #if os(iOS)
                 case .createdPlaylist(let id):
                     PlaylistDetailView(playlistID: id)

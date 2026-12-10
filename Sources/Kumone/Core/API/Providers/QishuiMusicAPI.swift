@@ -745,8 +745,9 @@ final class QishuiMusicAPI: ObservableObject {
 
     private func loadPlaylist(_ reference: QishuiPlaylistReference, host: Host) async throws
         -> (playlist: ProviderPlaylist?, songs: [ProviderSong]) {
-        let account = credentials
-        let cookie = isLoggedIn ? Self.accountCookie(account) : ""
+        let scoped = ProviderPlatformOverride.homeCredentials(for: .qishui)
+        let account = scoped ?? credentials
+        let cookie = scoped.map(Self.accountCookie) ?? (isLoggedIn ? Self.accountCookie(account) : "")
         var cursor = "", visited = Set<String>(), songs: [ProviderSong] = [], seen = Set<String>()
         var trackCount: Int?
         var playlist: ProviderPlaylist?
@@ -765,7 +766,10 @@ final class QishuiMusicAPI: ObservableObject {
                 ], cookie: cookie, protectsAccount: true).0
             }
             try Task.checkCancellation()
-            guard isCurrentSession(account) else { throw CancellationError() }
+            let current = scoped.map {
+                ProviderPlatformOverride.isCurrentHomeAccount(for: .qishui, credentials: $0)
+            } ?? isCurrentSession(account)
+            guard current else { throw CancellationError() }
             let body = response["data"] as? [String: Any] ?? response
             if let metadata = body["playlist"] as? [String: Any] {
                 trackCount = Int(Self.string(metadata["count_tracks"] ?? metadata["track_count"])) ?? trackCount
@@ -1092,7 +1096,8 @@ final class QishuiMusicAPI: ObservableObject {
         if let timeout { request.timeoutInterval = timeout }
         request.setValue(userAgent ?? (host == .pc ? "LunaPC/3.0.0(290101097)" : "Luna/19.1.0 Android"), forHTTPHeaderField: "User-Agent")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
-        request.setValue(cookie ?? (isLoggedIn ? Self.accountCookie(credentials) : ""), forHTTPHeaderField: "Cookie")
+        let scoped = ProviderPlatformOverride.homeCredentials(for: .qishui)
+        request.setValue(cookie ?? scoped.map(Self.accountCookie) ?? (isLoggedIn ? Self.accountCookie(credentials) : ""), forHTTPHeaderField: "Cookie")
         if let payload { request.httpMethod = "POST"; request.httpBody = try JSONSerialization.data(withJSONObject: payload); request.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type") }
         if let form {
             var encoded = URLComponents(); encoded.queryItems = form.sorted { $0.key < $1.key }.map { .init(name: $0.key, value: $0.value) }

@@ -501,8 +501,8 @@ final class KugouMusicAPI {
             params: ["card_id": "\(card.rawValue)", "fakem": fakem, "area_code": "1", "platform": "ios"],
             data: [
                 "appid": Int(upstreamAppID) ?? 1005, "clientver": Int(upstreamClientVersion) ?? 20489,
-                "platform": "android", "clienttime": clientTime, "userid": Int(auth.userId) ?? 0,
-                "key": upstreamParamsKey("\(clientTime)"), "fakem": fakem, "area_code": 1, "mid": auth.mid,
+                "platform": "android", "clienttime": clientTime, "userid": Int(homeUserID) ?? 0,
+                "key": upstreamParamsKey("\(clientTime)"), "fakem": fakem, "area_code": 1, "mid": upstreamBaseParams()["mid"] ?? auth.mid,
                 "uuid": "-", "client_playlist": [], "u_info": "a0c35cd40af564444b5584c2754dedec",
             ]
         )
@@ -518,7 +518,7 @@ final class KugouMusicAPI {
         let response = try await upstreamRequest(
             "/musicadservice/container/v1/newsong_publish",
             method: "POST",
-            data: ["rank_id": 21608, "userid": Int(KugouMusicAuth.shared.userId) ?? 0,
+            data: ["rank_id": 21608, "userid": Int(homeUserID) ?? 0,
                    "page": max(page, 1), "pagesize": min(max(limit, 1), 30), "tags": []]
         )
         guard let rows = response.json["data"] as? [[String: Any]] else {
@@ -1409,6 +1409,9 @@ final class KugouMusicAPI {
                 return try await publicPlaylistSongs(globalID: id)
             }
             return try await playlistSongs(listID: playlist.id, cloud: true)
+        }
+        if let id = Self.collectionTrackID(playlist) {
+            return try await publicPlaylistSongs(globalID: id)
         }
         if let source = try? await collectionSource(playlist), let id = Self.collectionTrackID(source) {
             return try await publicPlaylistSongs(globalID: id)
@@ -2599,6 +2602,15 @@ final class KugouMusicAPI {
         )
     }
 
+    private var homeAccount: [String: String]? {
+        ProviderPlatformOverride.homeCredentials(for: .kugou)
+    }
+
+    private var homeUserID: String {
+        guard let account = homeAccount else { return KugouMusicAuth.shared.userId }
+        return account["userid"] ?? account["user_id"] ?? ""
+    }
+
     private func upstreamBaseParams() -> [String: String] {
         let auth = KugouMusicAuth.shared
         var params: [String: String] = [
@@ -2609,7 +2621,12 @@ final class KugouMusicAPI {
             "clientver": upstreamClientVersion,
             "clienttime": "\(Int(Date().timeIntervalSince1970))",
         ]
-        if auth.isLoggedIn {
+        if let account = homeAccount {
+            params["mid"] = account["KUGOU_API_MID"] ?? account["mid"] ?? auth.mid
+            params["dfid"] = account["dfid"] ?? account["DFID"] ?? auth.dfid
+            params["token"] = account["token"]
+            if !homeUserID.isEmpty { params["userid"] = homeUserID }
+        } else if auth.isLoggedIn {
             params["token"] = auth.token
             params["userid"] = auth.userId
         }
@@ -2631,7 +2648,15 @@ final class KugouMusicAPI {
             "dfid": auth.dfid,
             "mid": auth.mid,
         ]
-        if !auth.cookieHeader.isEmpty {
+        if let account = homeAccount {
+            let params = upstreamBaseParams()
+            headers["mid"] = params["mid"]
+            headers["dfid"] = params["dfid"]
+            let cookies = [("userid", params["userid"]), ("token", account["token"]),
+                           ("KUGOU_API_MID", params["mid"]), ("dfid", params["dfid"])]
+                .compactMap { key, value in value.map { "\(key)=\($0)" } }
+            headers["Cookie"] = cookies.joined(separator: "; ")
+        } else if !auth.cookieHeader.isEmpty {
             headers["Cookie"] = auth.cookieHeader
         }
         extra.forEach { headers[$0.key] = $0.value }

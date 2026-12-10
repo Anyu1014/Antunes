@@ -11,10 +11,8 @@ import SwiftUI
 /// 样式对齐账号管理那张彩色卡片：圆角渐变底 + 平台名 + 右侧白色圆形折叠按钮。
 /// 整行可点，避免只能戳右侧小圆钮。
 struct HomeFeedBlockHeader: View {
-    /// 与安卓端同名键：开着是账号管理那种彩色卡片（可折叠），
-    /// 关掉换成大号渐变平台名，标题和内容之间也不再留整段间距。
-    @AppStorage("homePlatformHeaderBar") private var headerBar = true
     let platform: MusicPlatform
+    let headerBar: Bool
     let isCollapsed: Bool
     let onToggle: () -> Void
 
@@ -85,7 +83,13 @@ struct HomeFeedBlocksShelf: View {
     @AppStorage(HomeFeedBlock.orderKey) private var homeFeedOrder = HomeFeedBlock.defaultOrder
     /// 折叠状态只在本页生命周期内有效：重新进入推荐页恢复全部展开。
     @State private var collapsed: Set<HomeFeedBlock> = []
-    @AppStorage("homePlatformHeaderBar") private var headerBarEnabled = true
+    @State private var selectedPlatform: HomeFeedBlock?
+    @AppStorage(HomeFeedGrouping.storageKey) private var storedGrouping = ""
+    @AppStorage(HomeFeedGrouping.legacyHeaderBarKey) private var legacyHeaderBar = true
+
+    private var grouping: HomeFeedGrouping {
+        .resolved(storedGrouping, legacyHeaderBar: legacyHeaderBar)
+    }
 
     private var enabled: Set<HomeFeedBlock> {
         HomeFeedBlock.sanitized(homeFeedBlocks, active: account.activePlatform)
@@ -97,18 +101,65 @@ struct HomeFeedBlocksShelf: View {
 
     var body: some View {
         Group {
-            ForEach(ordered) { block in
-                platformShelf(block)
+            if grouping == .horizontal,
+               let active = ordered.first(where: { $0 == selectedPlatform }) ?? ordered.first {
+                VStack(spacing: 0) {
+                    platformTabs(selected: active)
+                    ScrollView {
+                        VStack(spacing: 0) {
+                            embeddedHome(active.platform)
+                            PlayerClearanceSpacer()
+                        }
+                    }
+                    .id(active)
+                }
+            } else {
+                ScrollView {
+                    ForEach(ordered) { block in
+                        platformShelf(block)
+                    }
+                    // Only the end of the merged scroll content clears the floating player.
+                    PlayerClearanceSpacer()
+                }
             }
         }
+        .navigationTitle("推荐")
+    }
+
+    private func platformTabs(selected: HomeFeedBlock) -> some View {
+        HStack(spacing: 6) {
+            ForEach(ordered) { block in
+                let active = block == selected
+                Button {
+                    selectedPlatform = block
+                } label: {
+                    Text(block.platform.shortBadge)
+                        .font(.system(size: 13, weight: active ? .semibold : .medium))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 30)
+                        .foregroundStyle(active ? .white : .secondary)
+                        .background(active ? Theme.accent : Color.primary.opacity(0.06), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(active ? .isSelected : [])
+            }
+        }
+        .padding(.horizontal, Theme.Layout.contentInset)
+        .padding(.vertical, 6)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("推荐平台")
     }
 
     // MARK: 平台推荐
 
     @ViewBuilder
     private func platformShelf(_ block: HomeFeedBlock) -> some View {
+        let headerBarEnabled = grouping == .fullScreen
         let header = HomeFeedBlockHeader(
             platform: block.platform,
+            headerBar: headerBarEnabled,
             isCollapsed: collapsed.contains(block)
         ) { toggleCollapsed(block) }
 

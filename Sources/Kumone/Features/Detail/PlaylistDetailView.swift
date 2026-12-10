@@ -10,13 +10,14 @@ import UIKit
 struct PlaylistDetailView: View {
     let playlistID: Int
     let openedFromChart: Bool
+    let sourcePlatform: MusicPlatform?
     var isLikedList = false
     var recommendationContext: RecommendationContext?
 
     @StateObject private var model: PlaylistContent
     @ObservedObject private var downloads = DownloadManager.shared
     // This page only sends playback commands; individual rows observe playback.
-    private let player = PlayerService.shared
+    @ObservedObject private var player = PlayerService.shared
     @EnvironmentObject private var account: AccountStore
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.verticalSizeClass) private var verticalSizeClass
@@ -42,20 +43,30 @@ struct PlaylistDetailView: View {
     #endif
 
     init(playlistID: Int, isLikedList: Bool = false, recommendationContext: RecommendationContext? = nil,
-         openedFromChart: Bool = false) {
+         openedFromChart: Bool = false, sourcePlatform: MusicPlatform? = nil) {
         self.playlistID = playlistID
         self.openedFromChart = openedFromChart
         self.isLikedList = isLikedList
         self.recommendationContext = recommendationContext
+        self.sourcePlatform = sourcePlatform
         #if os(iOS)
-        _model = StateObject(wrappedValue: PlaylistContent(playlistID: playlistID, preparesArtwork: true))
+        let preparesArtwork = true
         #else
-        _model = StateObject(wrappedValue: PlaylistContent(playlistID: playlistID))
+        let preparesArtwork = false
         #endif
+        _model = StateObject(wrappedValue: PlaylistContent(
+            playlistID: playlistID, sourcePlatform: sourcePlatform, preparesArtwork: preparesArtwork,
+            detailLoader: { try await MusicAPI.playlistDetail(id: $0, sourcePlatform: sourcePlatform) },
+            tracksLoader: { try await MusicAPI.songDetails(ids: $0, sourcePlatform: sourcePlatform) }
+        ))
+    }
+
+    private var canUseCurrentAccount: Bool {
+        sourcePlatform == nil || sourcePlatform == account.activePlatform
     }
 
     private var isOwnPlaylist: Bool {
-        guard let accountID = account.authenticatedAccountID else { return false }
+        guard canUseCurrentAccount, let accountID = account.authenticatedAccountID else { return false }
         return model.detail?.creator?.userId == accountID
     }
 
@@ -177,7 +188,7 @@ struct PlaylistDetailView: View {
         let artworkSize: Int? = nil
         #endif
         await model.load(allowNetwork: !downloads.network.isKnown || downloads.network.connected,
-                         summary: account.userPlaylists.first { $0.id == playlistID },
+                         summary: canUseCurrentAccount ? account.userPlaylists.first { $0.id == playlistID } : nil,
                          artworkSize: artworkSize)
     }
 
@@ -373,13 +384,22 @@ struct PlaylistDetailView: View {
                             startAt: tracks[index],
                             context: .playlist(id: playlistID, name: detail.name))
             },
+            locateCurrent: {
+                model.filter = ""
+                showSearch = false
+                searchFocused = false
+                guard let id = player.currentTrack?.id else { return }
+                locateTrackID = id
+                locateRequest += 1
+            },
+            canLocateCurrent: player.currentTrack.map { track in playable.contains { $0.id == track.id } } ?? false,
             title: isLikedList ? String(localized: "我喜欢的音乐") : detail.name,
             author: detail.creator?.nickname,
             description: detail.description,
             editDescription: isOwnPlaylist ? { showFullDescription = true } : nil,
             isFavorite: detail.subscribed, canPlay: !playable.isEmpty,
             play: { player.play(tracks: playable, source: .playlist(playlistID), context: .playlist(id: playlistID, name: detail.name)) },
-            favorite: !isOwnPlaylist && account.isLoggedIn ? { toggleSubscribe(detail) } : nil,
+            favorite: !isOwnPlaylist && canUseCurrentAccount && account.isLoggedIn ? { toggleSubscribe(detail) } : nil,
             search: search
         ) {
             if isSelecting {
@@ -392,6 +412,9 @@ struct PlaylistDetailView: View {
                     if isNeteaseLikedPlaylist {
                         heartbeatCircleButton()
                     }
+                    // 随机播放：有心动时夹在心动与选择之间，没有心动就直接挨着选择；
+                    // 进选择态后整行被 selectionBar 顶掉，这颗按钮随之隐藏。
+                    shuffleButton(detail)
                     selectToggleButton()
                     downloadButton(detail, compact: true)
                 }
@@ -402,9 +425,9 @@ struct PlaylistDetailView: View {
             playlistBody.id("playlistTop")
         }
         .overlay {
-            // 横屏 Cover Flow 只保留导航栏右上角那颗定位键，右下角这颗旧的收起来，
+            // 横屏四种封面风格都只用导航栏右上角那颗定位键，右下角这颗旧的收起来，
             // 免得同一页出现两个入口。
-            if !(style == .coverFlow && landscapeLeftWidth != nil) {
+            if landscapeLeftWidth == nil {
                 GeometryReader { geo in
                     let clearance = miniPlayerFrame.map { max(0, geo.frame(in: .global).maxY - $0.minY) }
                         ?? floatingChromeClearance ?? Theme.Layout.playerChromeClearance
@@ -885,7 +908,7 @@ struct PlaylistDetailView: View {
 
                 downloadButton(detail, compact: true)
 
-                if !isNeteaseLikedPlaylist, !isOwnPlaylist, account.isLoggedIn {
+                if !isNeteaseLikedPlaylist, !isOwnPlaylist, canUseCurrentAccount, account.isLoggedIn {
                     Button {
                         toggleSubscribe(detail)
                     } label: {
@@ -1031,7 +1054,7 @@ struct PlaylistDetailView: View {
                         .background(.primary.opacity(0.06), in: Capsule())
                 }
                 .buttonStyle(.pressable)
-            } else if !isOwnPlaylist, account.isLoggedIn {
+            } else if !isOwnPlaylist, canUseCurrentAccount, account.isLoggedIn {
                 Button {
                     toggleSubscribe(detail)
                 } label: {
@@ -1087,6 +1110,7 @@ struct PlaylistDetailView: View {
     }
 
     private func toggleSubscribe(_ detail: PlaylistDetail) {
+        guard canUseCurrentAccount else { return }
         Task {
             do {
                 try await MusicAPI.subscribePlaylist(id: detail.id, subscribe: !detail.subscribed)

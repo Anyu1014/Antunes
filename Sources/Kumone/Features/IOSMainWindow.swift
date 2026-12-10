@@ -1783,7 +1783,8 @@ struct IOSLibraryView: View {
                     .popover(isPresented: $showQuickAccountPopover, attachmentAnchor: .rect(.bounds), arrowEdge: .top) {
                         quickAccountPopoverContent
                     }
-                    if account.activePlatform == .netease || account.activePlatform == .qq {
+                    // 私信入口只留给网易云：QQ 音乐那套顶栏不放私信。
+                    if account.activePlatform == .netease {
                         NavigationLink(value: Destination.messages) {
                             Image(systemName: "bubble.left.and.bubble.right")
                                 .overlay(alignment: .topTrailing) {

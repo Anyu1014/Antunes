@@ -1,5 +1,56 @@
 import SwiftUI
 
+/// 主歌词页的对齐方式：整行文字靠左 / 居中 / 靠右。
+/// 默认 `left`，与加这个开关之前的表现一致。
+enum LyricsAlignment: String, CaseIterable, Identifiable {
+    case left
+    case center
+    case right
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .left: return String(localized: "居左")
+        case .center: return String(localized: "居中")
+        case .right: return String(localized: "居右")
+        }
+    }
+
+    var textAlignment: TextAlignment {
+        switch self {
+        case .left: return .leading
+        case .center: return .center
+        case .right: return .trailing
+        }
+    }
+
+    var nsTextAlignment: NSTextAlignment {
+        switch self {
+        case .left: return .left
+        case .center: return .center
+        case .right: return .right
+        }
+    }
+
+    var frameAlignment: Alignment {
+        switch self {
+        case .left: return .leading
+        case .center: return .center
+        case .right: return .trailing
+        }
+    }
+
+    /// 放大当前行时以哪一侧为基准，跟着对齐方式走才不会把行挤偏。
+    var scaleAnchor: UnitPoint {
+        switch self {
+        case .left: return .leading
+        case .center: return .center
+        case .right: return .trailing
+        }
+    }
+}
+
 /// 音质档位。
 enum AudioQuality: String, CaseIterable, Identifiable, Codable {
     case standard
@@ -306,6 +357,8 @@ final class SettingsManager: ObservableObject {
         static let annotation = "settings.lyricsAnnotation"
         static let verbatimLyrics = "settings.verbatimLyrics"
         static let lyricsScale = "settings.lyricsScale"
+        static let lyricsAlignment = "settings.lyricsAlignment"
+        static let hideTransportWhilePlaying = "settings.hideTransportWhilePlaying"
         static let lyricsFontName = "settings.lyricsFontName"
         static let lyricsFontDisplayName = "settings.lyricsFontDisplayName"
         static let lyricsColor = "settings.lyricsColor"
@@ -515,18 +568,18 @@ final class SettingsManager: ObservableObject {
     var flowToColor: Color {
         LyricColor.color(hex: lyricsFlowTo) ?? LyricColor.color(hex: Self.defaultFlowTo) ?? .purple
     }
+    var flowRamp: LyricFlowRamp {
+        LyricFlowRamp(
+            from: LyricColor.rgba(hex: lyricsFlowFrom) ?? LyricColor.rgba(hex: Self.defaultFlowFrom)
+                ?? (1, 0.54, 0.36, 1),
+            to: LyricColor.rgba(hex: lyricsFlowTo) ?? LyricColor.rgba(hex: Self.defaultFlowTo)
+                ?? (0.48, 0.38, 1, 1)
+        )
+    }
+
     /// 起止色按 e（0…1）插值的 RGB；透明通道跟着端点走。
     func flowColor(at t: Double) -> Color {
-        let a = LyricColor.rgba(hex: lyricsFlowFrom) ?? LyricColor.rgba(hex: Self.defaultFlowFrom) ?? (1, 0.54, 0.36, 1)
-        let b = LyricColor.rgba(hex: lyricsFlowTo) ?? LyricColor.rgba(hex: Self.defaultFlowTo) ?? (0.48, 0.38, 1, 1)
-        // smoothstep：两端更“停”在起止色上，中段才真正混在一起。
-        let raw = min(1, max(0, t))
-        let e = raw * raw * (3 - 2 * raw)
-        return Color(.sRGB,
-                     red: a.0 + (b.0 - a.0) * e,
-                     green: a.1 + (b.1 - a.1) * e,
-                     blue: a.2 + (b.2 - a.2) * e,
-                     opacity: a.3 + (b.3 - a.3) * e)
+        flowRamp.color(at: t)
     }
 
     /// 歌词字号倍率。1 是设计基准，拖动条在 `lyricsScaleRange` 内无级调整。
@@ -537,6 +590,17 @@ final class SettingsManager: ObservableObject {
             if clamped != lyricsScale { lyricsScale = clamped; return }
             UserDefaults.standard.set(lyricsScale, forKey: Keys.lyricsScale)
         }
+    }
+
+    /// 主歌词页的对齐方式。只影响歌词行本身，底栏歌词另由 `lyricBarAlignment` 控制。
+    @Published var lyricsAlignment: LyricsAlignment {
+        didSet { UserDefaults.standard.set(lyricsAlignment.rawValue, forKey: Keys.lyricsAlignment) }
+    }
+
+    /// 「播放时收起操控栏」：开着的时候，歌词页自然播放中把上一首/播放/下一首那排收起来，
+    /// 一有操作（点歌词、切歌、暂停）就重新出现；关着就永远常驻。默认关。
+    @Published var hideTransportWhilePlaying: Bool {
+        didSet { UserDefaults.standard.set(hideTransportWhilePlaying, forKey: Keys.hideTransportWhilePlaying) }
     }
 
     /// Floating desktop lyrics window (LyricsX-style).
@@ -1089,6 +1153,9 @@ final class SettingsManager: ObservableObject {
             max(defaults.object(forKey: Keys.lyricsScale) as? Double ?? 1, Self.lyricsScaleRange.lowerBound),
             Self.lyricsScaleRange.upperBound
         )
+        lyricsAlignment = defaults.string(forKey: Keys.lyricsAlignment)
+            .flatMap(LyricsAlignment.init(rawValue:)) ?? .left
+        hideTransportWhilePlaying = defaults.object(forKey: Keys.hideTransportWhilePlaying) as? Bool ?? false
         lyricsFontName = defaults.string(forKey: Keys.lyricsFontName) ?? ""
         // 单一颜色；旧版本按外观存了两份，启动时把任意一份非空的迁过来。
         var storedColor = defaults.string(forKey: Keys.lyricsColor) ?? ""
@@ -1310,5 +1377,64 @@ enum PlaybackTrackMatch {
         // 候选多出 remix / dj / 伴奏 / cover 这类版本标记时不是同一首，避免借到别的版本。
         let tags = ["remix", "dj", "instrumental", "karaoke", "伴奏", "纯音乐", "cover", "翻唱", "女声版", "男声版", "片段"]
         return !tags.contains { longer.contains($0) && !shorter.contains($0) }
+    }
+}
+
+/// 流光字体的一条色带：起止色 + 逐字取色的插值。
+///
+/// 以前一行歌词只拿「这一行对应的那一个颜色」，整行字是同一个色。现在每一行
+/// 横跨「本行起始色 → 下一行起始色」，行内逐字取中间值，滚动时颜色既往下走、
+/// 也在这一排字上流动。
+struct LyricFlowRamp {
+    let from: (Double, Double, Double, Double)
+    let to: (Double, Double, Double, Double)
+
+    /// smoothstep：两端更“停”在起止色上，中段才真正混在一起。
+    private static func eased(_ t: Double) -> Double {
+        let raw = min(1, max(0, t))
+        return raw * raw * (3 - 2 * raw)
+    }
+
+    private func mixed(_ t: Double) -> (Double, Double, Double, Double) {
+        let e = Self.eased(t)
+        return (from.0 + (to.0 - from.0) * e,
+                from.1 + (to.1 - from.1) * e,
+                from.2 + (to.2 - from.2) * e,
+                from.3 + (to.3 - from.3) * e)
+    }
+
+    func color(at t: Double) -> Color {
+        let c = mixed(t)
+        return Color(.sRGB, red: c.0, green: c.1, blue: c.2, opacity: c.3)
+    }
+
+}
+
+extension LyricFlowRamp {
+    /// 一行歌词对应的色带位置：整排字同一个颜色，上下来回走完整条色带。
+    func slice(at progress: Double) -> LyricFlowSlice {
+        let t = min(1, max(0, progress))
+        return LyricFlowSlice(ramp: self, start: t, end: t)
+    }
+}
+
+/// 一行歌词在色带上的位置（`start`…`end`，0…1）。流光只决定这一行的颜色，
+/// 行内不再逐字插值，卡拉 OK 的擦亮仍按字改透明度。
+struct LyricFlowSlice {
+    let ramp: LyricFlowRamp
+    let start: Double
+    let end: Double
+
+    init(ramp: LyricFlowRamp, start: Double, end: Double) {
+        self.ramp = ramp
+        self.start = min(1, max(0, start))
+        self.end = min(1, max(self.start, end))
+    }
+
+    var head: Color { ramp.color(at: start) }
+    var tail: Color { ramp.color(at: end) }
+
+    func color(atFraction f: Double) -> Color {
+        ramp.color(at: start + (end - start) * min(1, max(0, f)))
     }
 }

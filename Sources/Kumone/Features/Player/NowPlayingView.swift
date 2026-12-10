@@ -25,6 +25,10 @@ struct NowPlayingView: View {
     @State private var showQueueOnMobile = false
     /// Lyrics or comments in the regular page's right column (macOS, iPad).
     @State private var regularColumnPage = RegularColumnPage.lyrics
+    /// 「播放时收起操控栏」的收起态与活动代次：3 秒没有操作就把上一首/播放/下一首那排收起来。
+    /// 放在平台守卫外面，`immersiveControls` 在两端都要能编译。
+    @State private var transportCollapsed = false
+    @State private var controlsActivityGeneration = 0
     #if os(iOS)
     @State private var showSoundEffects = false
     /// Held here rather than by the controls so the panel can sit above the
@@ -467,11 +471,7 @@ struct NowPlayingView: View {
                     NowPlayingLyricsPager(isShown: true, horizontalInset: 32) {
                         IOSImmersiveLyricsColumn()
                             .contentShape(Rectangle())
-                            .onTapGesture {
-                                withAnimation(AppAnimation.standard) {
-                                    showLyricsOnMobile = false
-                                }
-                            }
+                            .onTapGesture { handleImmersiveLyricsTap() }
                     }
                     .transition(.opacity.combined(with: .scale(scale: 1.05)))
                     #else
@@ -569,6 +569,8 @@ struct NowPlayingView: View {
 
                 NowPlayingLyricsPager(isShown: showLyricsOnMobile, horizontalInset: 32) {
                     IOSImmersiveLyricsColumn(isVisible: showLyricsOnMobile)
+                        .contentShape(Rectangle())
+                        .onTapGesture { handleImmersiveLyricsTap() }
                 }
                 .opacity(showLyricsOnMobile ? 1 : 0)
                 .allowsHitTesting(showLyricsOnMobile)
@@ -639,6 +641,38 @@ struct NowPlayingView: View {
     }
 
     private var immersiveControls: some View {
+        collapsingControls {
+            immersiveControlsContent
+                .padding(.top, 14)
+                .padding(.bottom, 10)
+        }
+        .accessibilityIdentifier("immersiveControls")
+        // 收起后这一片空白仍然能点：一碰就展开，并重新开始计时。
+        .contentShape(Rectangle())
+        .simultaneousGesture(TapGesture().onEnded { registerControlsActivity() })
+        .task(id: controlsActivityGeneration) {
+            guard settings.hideTransportWhilePlaying, player.isPlaying, showLyricsOnMobile,
+                  !transportCollapsed else { return }
+            do { try await Task.sleep(for: .seconds(3)) } catch { return }
+            guard !Task.isCancelled, showLyricsOnMobile, player.isPlaying else { return }
+            withAnimation(controlsAnimation) { transportCollapsed = true }
+        }
+        .onChange(of: player.isPlaying) { _ in registerControlsActivity() }
+        .onChange(of: player.currentTrack?.id) { _ in restartControlsIdleTimer() }
+        .onChange(of: showLyricsOnMobile) { shown in
+            if shown { restartControlsIdleTimer() } else { registerControlsActivity() }
+        }
+        .onChange(of: settings.hideTransportWhilePlaying) { on in
+            if on { restartControlsIdleTimer() } else { registerControlsActivity() }
+        }
+        #if os(iOS)
+        .sheet(item: $bottomCommentsTrack) { track in
+            SongCommentsView(track: track)
+        }
+        #endif
+    }
+
+    private var immersiveControlsContent: some View {
         VStack(spacing: 17) {
             NowPlayingScrubber()
             CompactTransportControls()
@@ -652,14 +686,46 @@ struct NowPlayingView: View {
                 onOpenSoundEffects: { showSoundEffects = true }
             )
         }
-        .padding(.top, 14)
-        .padding(.bottom, 10)
-        .accessibilityIdentifier("immersiveControls")
-        #if os(iOS)
-        .sheet(item: $bottomCommentsTrack) { track in
-            SongCommentsView(track: track)
+    }
+
+    /// 歌词页自然播放时收起的整块操控区：进度、播放键、音量、底栏一起藏起来，
+    /// 高度收到 0，歌词铺到底；点歌词或空白又把它带回来。
+    private func collapsingControls<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        content()
+            .frame(height: transportCollapsed ? 0 : nil)
+            .opacity(transportCollapsed ? 0 : 1)
+            .clipped()
+            .allowsHitTesting(!transportCollapsed)
+            .accessibilityHidden(transportCollapsed)
+    }
+
+    /// 点歌词：收起状态下先把操控区拿回来，展开状态下才回封面。
+    private func handleImmersiveLyricsTap() {
+        if transportCollapsed && settings.hideTransportWhilePlaying {
+            registerControlsActivity()
+            return
         }
-        #endif
+        withAnimation(AppAnimation.standard) {
+            showLyricsOnMobile = false
+        }
+    }
+
+    /// 有操作：立刻展开，并重新开始 3 秒计时。
+    private func registerControlsActivity() {
+        controlsActivityGeneration &+= 1
+        guard transportCollapsed else { return }
+        withAnimation(controlsAnimation) { transportCollapsed = false }
+    }
+
+    /// 操控区收起/展开的高度动画。用和歌词归中同一条缓出曲线，两端观感一致，
+    /// 也不会像 spring 那样把高度顶出一点再回弹。
+    private var controlsAnimation: Animation {
+        .timingCurve(0.22, 1, 0.36, 1, duration: 0.34)
+    }
+
+    /// 只重启计时，不把已经收起来的那排拉回来（切歌、进歌词页时用）。
+    private func restartControlsIdleTimer() {
+        controlsActivityGeneration &+= 1
     }
 
     private func immersiveArtworkContent(artworkDimension: CGFloat) -> some View {
@@ -1236,8 +1302,10 @@ struct LyricMainText: View {
     var singleLine = false
     /// 擦亮（逐字跟随）那段文字的颜色；播放器白字，漫游浅底用黑字。
     var highlightColor: Color = .white
-    /// 流光字体给这一行算出的颜色；有值时压过单色歌词。
-    var flowColor: Color? = nil
+    /// 流光字体给这一行算出的色带片段；有值时压过单色歌词。
+    var flow: LyricFlowSlice? = nil
+
+    private var flowColor: Color? { flow?.head }
 
     @EnvironmentObject private var player: PlayerService
     @Environment(\.colorScheme) private var scheme
@@ -1295,7 +1363,9 @@ struct LyricMainText: View {
 
     #if os(iOS)
     // Text keeps the preview's one-line ellipsis even when the full lyric wraps.
-    private static func compactWipe(_ text: String, alphas: [Double], color: Color = .white) -> AttributedString {
+    private static func compactWipe(
+        _ text: String, alphas: [Double], color: Color = .white
+    ) -> AttributedString {
         var result = AttributedString()
         for (index, character) in text.enumerated() {
             var fragment = AttributedString(String(character))
@@ -1349,6 +1419,8 @@ private struct IOSImmersiveLyricsColumn: View {
 
     @State private var activeIndex: Int?
     @State private var isUserScrolling = false
+    /// 可视区高度变化后的归中任务，连续变化时只保留最后一次。
+    @State private var recenterTask: Task<Void, Never>?
     /// 流光字体要用：每一行在屏幕上的位置 + 歌词可视区的高度。
     @State private var rowTops: [Int: CGFloat] = [:]
     @State private var viewportTop: CGFloat = 0
@@ -1366,7 +1438,7 @@ private struct IOSImmersiveLyricsColumn: View {
                                 lyricLine(
                                     line,
                                     isActive: line.id == activeIndex,
-                                    flowColor: settings.lyricsFlowEnabled ? flowColor(for: line.id) : nil
+                                    flow: settings.lyricsFlowEnabled ? flowSlice(for: line.id) : nil
                                 )
                                 .id(line.id)
                                 .background(GeometryReader { geo in
@@ -1386,6 +1458,16 @@ private struct IOSImmersiveLyricsColumn: View {
                     .onChange(of: viewport.size.height) { height in
                         viewportTop = viewport.frame(in: .global).minY
                         viewportHeight = max(1, height)
+                        // 操控区收起/展开会让可视区变高变矮，当前行跟着偏出中心；
+                        // 等高度动画走完再按同一条曲线归中一次，中间不逐帧追。
+                        recenterTask?.cancel()
+                        recenterTask = Task { @MainActor in
+                            try? await Task.sleep(for: .milliseconds(360))
+                            guard !Task.isCancelled, !isUserScrolling, let activeIndex else { return }
+                            withAnimation(.timingCurve(0.22, 1, 0.36, 1, duration: 0.38)) {
+                                proxy.scrollTo(activeIndex, anchor: .center)
+                            }
+                        }
                     }
                     .mask(edgeMask)
                     .accessibilityIdentifier("syncedLyricsScroll")
@@ -1467,21 +1549,21 @@ private struct IOSImmersiveLyricsColumn: View {
 
     /// 只按「此刻看得见的那几句」铺色：第一句取起始色、最后一句取末尾色。
     /// 整屏线性铺开时色差被拉平，这里改成按可见行的序号走，中段才真正融到一起。
-    private func flowColor(for id: Int) -> Color {
+    private func flowSlice(for id: Int) -> LyricFlowSlice {
         let visible = rowTops
             .filter { $0.value >= viewportTop - 8 && $0.value <= viewportTop + viewportHeight }
             .keys.sorted()
         guard visible.count > 1, let index = visible.firstIndex(of: id) else {
-            return settings.flowColor(at: visible.isEmpty || id == visible.first ? 0 : 1)
+            return settings.flowRamp.slice(at: visible.isEmpty || id == visible.first ? 0 : 1)
         }
-        return settings.flowColor(at: Double(index) / Double(visible.count - 1))
+        return settings.flowRamp.slice(at: Double(index) / Double(visible.count - 1))
     }
 
-    private func lyricLine(_ line: LyricLine, isActive: Bool, flowColor: Color? = nil) -> some View {
+    private func lyricLine(_ line: LyricLine, isActive: Bool, flow: LyricFlowSlice? = nil) -> some View {
         Button {
             player.seek(to: line.time)
         } label: {
-            VStack(alignment: .leading, spacing: 5) {
+            VStack(alignment: settings.lyricsAlignment.frameAlignment.horizontal, spacing: 5) {
                 if settings.lyricsAnnotation == .romaji, let romaji = line.romaji {
                     Text(romaji)
                         .font(.system(size: isActive ? 15 : 13, weight: .medium))
@@ -1494,7 +1576,8 @@ private struct IOSImmersiveLyricsColumn: View {
                     size: isActive ? 26 : 21,
                     weight: isActive ? .bold : .semibold,
                     verbatim: isVisible && settings.verbatimLyrics,
-                    flowColor: flowColor
+                    alignment: settings.lyricsAlignment.nsTextAlignment,
+                    flow: flow
                 )
 
                 if settings.showLyricsTranslation, let translation = line.translation {
@@ -1503,11 +1586,11 @@ private struct IOSImmersiveLyricsColumn: View {
                         .foregroundStyle(.white.opacity(isActive ? 0.75 : 0.4))
                 }
             }
-            .multilineTextAlignment(.leading)
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .multilineTextAlignment(settings.lyricsAlignment.textAlignment)
+            .frame(maxWidth: .infinity, alignment: settings.lyricsAlignment.frameAlignment)
             .contentShape(Rectangle())
             .opacity(isActive || isUserScrolling ? 1 : 0.78)
-            .scaleEffect(isActive ? 1.02 : 1.0, anchor: .leading)
+            .scaleEffect(isActive ? 1.02 : 1.0, anchor: settings.lyricsAlignment.scaleAnchor)
         }
         .buttonStyle(.plain)
         .animation(.spring(response: 0.35, dampingFraction: 0.85), value: isActive)
@@ -1552,6 +1635,7 @@ private struct ImmersiveArtworkFramePreferenceKey: PreferenceKey {
 private struct CompactTrackHeader: View {
     @EnvironmentObject private var player: PlayerService
     @EnvironmentObject private var account: AccountStore
+    @EnvironmentObject private var settings: SettingsManager
     @State private var showAddToPlaylist = false
     @State private var commentsTrack: Track?
     @State private var showLyricSize = false
@@ -1659,6 +1743,9 @@ private struct CompactTrackHeader: View {
                             showLyricSize = true
                         } label: {
                             Label("歌词显示", systemImage: "textformat.size")
+                        }
+                        Toggle(isOn: $settings.hideTransportWhilePlaying) {
+                            Label("播放时收起操控栏", systemImage: "rectangle.compress.vertical")
                         }
                         TrackDownloadActions(track: track, showsIcons: true)
                         Divider()
@@ -1953,8 +2040,6 @@ private struct Triangle: Shape {
 #endif
 
 private struct IOSMinimalLyricsColumn: View {
-    /// 右滑要退的是「整个播放页」，不是把歌词收起来，所以走播放器的 dismiss 动作。
-    @Environment(\.dismissNowPlayingAction) private var dismissNowPlaying
     @EnvironmentObject private var player: PlayerService
     @ObservedObject private var clock = PlayerService.shared.clock
     @EnvironmentObject private var settings: SettingsManager
@@ -1969,9 +2054,9 @@ private struct IOSMinimalLyricsColumn: View {
     @State private var suppressesAutoScroll = false
     @State private var scrollSettleTask: Task<Void, Never>?
     @State private var selectionTimeoutTask: Task<Void, Never>?
-    /// 横滑关闭：判定为横向后就不再滚歌词，阈值到了才真的退出播放页。
+    /// 判定为横向后就不再滚歌词：横滑不推动歌词，退出播放器由外层的
+    /// 歌词分页（NowPlayingLyricsPager）在同一次滑动里判定。
     @State private var horizontalDismiss = false
-    @State private var dismissDrag: CGFloat = 0
 
     var body: some View {
         GeometryReader { geometry in
@@ -1987,8 +2072,8 @@ private struct IOSMinimalLyricsColumn: View {
                                         isActive: line.id == activeIndex,
                                         isSelected: line.id == selectedIndex,
                                         availableWidth: geometry.size.width,
-                                        flowColor: settings.lyricsFlowEnabled
-                                            ? flowColor(for: line.id, height: geometry.size.height)
+                                        flow: settings.lyricsFlowEnabled
+                                            ? flowSlice(for: line.id, height: geometry.size.height)
                                             : nil
                                     ) {
                                         guard let selectedIndex else {
@@ -2086,10 +2171,7 @@ private struct IOSMinimalLyricsColumn: View {
                                        abs(value.translation.width) > abs(value.translation.height) * 1.4 {
                                         horizontalDismiss = true
                                     }
-                                    if horizontalDismiss {
-                                        dismissDrag = max(0, value.translation.width)
-                                        return
-                                    }
+                                    if horizontalDismiss { return }
                                     if !isDragging {
                                         scrollSettleTask?.cancel()
                                         scrollSettleTask = nil
@@ -2103,16 +2185,9 @@ private struct IOSMinimalLyricsColumn: View {
                                         in: lineCenters
                                     )
                                 }
-                                .onEnded { value in
+                                .onEnded { _ in
                                     if horizontalDismiss {
-                                        // 安全范围：滑过屏宽 18% 或 90pt 才退出，避免误触。
-                                        let threshold = max(90, geometry.size.width * 0.18)
-                                        let shouldClose = value.translation.width >= threshold
                                         horizontalDismiss = false
-                                        withAnimation(.easeOut(duration: 0.18)) { dismissDrag = 0 }
-                                        if shouldClose {
-                                            if let dismissNowPlaying { dismissNowPlaying() } else { onClose() }
-                                        }
                                         isDragging = false
                                         return
                                     }
@@ -2123,7 +2198,6 @@ private struct IOSMinimalLyricsColumn: View {
                                     )
                                 }
                         )
-                        .offset(x: dismissDrag * 0.35)
                         .overlay {
                             selectionGuide(lyrics: lyrics)
                         }
@@ -2262,16 +2336,16 @@ private struct IOSMinimalLyricsColumn: View {
 
     /// 流光：按「当前视口里的行」从起始色到末尾色铺开，
     /// 横屏这套精简歌词以前没接这个开关，所以只有竖屏能看到渐变。
-    private func flowColor(for id: Int, height: CGFloat) -> Color {
+    private func flowSlice(for id: Int, height: CGFloat) -> LyricFlowSlice {
         let ordered = lineCenters.keys.sorted { (lineCenters[$0] ?? 0) < (lineCenters[$1] ?? 0) }
         let visible = ordered.filter {
             guard let center = lineCenters[$0] else { return false }
             return center >= -24 && center <= height + 24
         }
         guard let index = visible.firstIndex(of: id), visible.count > 1 else {
-            return settings.flowColor(at: 0)
+            return settings.flowRamp.slice(at: 0)
         }
-        return settings.flowColor(at: Double(index) / Double(visible.count - 1))
+        return settings.flowRamp.slice(at: Double(index) / Double(visible.count - 1))
     }
 
     private func lyricLine(
@@ -2279,40 +2353,41 @@ private struct IOSMinimalLyricsColumn: View {
         isActive: Bool,
         isSelected: Bool,
         availableWidth: CGFloat,
-        flowColor: Color?,
+        flow: LyricFlowSlice?,
         action: @escaping () -> Void
     ) -> some View {
         Button(action: action) {
-            VStack(alignment: .leading, spacing: 3) {
+            VStack(alignment: settings.lyricsAlignment.frameAlignment.horizontal, spacing: 3) {
                 if settings.lyricsAnnotation == .romaji, let romaji = line.romaji {
                     Text(romaji)
                         .font(.system(size: 13, weight: .medium))
                         .foregroundStyle(.white.opacity(isActive ? 0.7 : 0.35))
                         .fixedSize(horizontal: false, vertical: true)
-                        .scaleEffect(isActive ? 1.02 : 12.0 / 13.0, anchor: .leading)
+                        .scaleEffect(isActive ? 1.02 : 12.0 / 13.0, anchor: settings.lyricsAlignment.scaleAnchor)
                 }
 
                 LyricMainText(
                     line: line, isActive: isActive,
                     size: 17, weight: .bold,
                     verbatim: settings.verbatimLyrics,
-                    flowColor: flowColor
+                    alignment: settings.lyricsAlignment.nsTextAlignment,
+                    flow: flow
                 )
                     .fixedSize(horizontal: false, vertical: true)
-                    .scaleEffect(isActive ? 1.02 : 16.0 / 17.0, anchor: .leading)
+                    .scaleEffect(isActive ? 1.02 : 16.0 / 17.0, anchor: settings.lyricsAlignment.scaleAnchor)
 
                 if settings.showLyricsTranslation, let translation = line.translation {
                     Text(translation)
                         .font(.system(size: 13, weight: .medium))
                         .foregroundStyle(.white.opacity(isActive ? 0.7 : 0.35))
                         .fixedSize(horizontal: false, vertical: true)
-                        .scaleEffect(isActive ? 1.02 : 12.0 / 13.0, anchor: .leading)
+                        .scaleEffect(isActive ? 1.02 : 12.0 / 13.0, anchor: settings.lyricsAlignment.scaleAnchor)
                 }
             }
-            .multilineTextAlignment(.leading)
+            .multilineTextAlignment(settings.lyricsAlignment.textAlignment)
             .padding(.horizontal, 12)
             .padding(.vertical, 4)
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(maxWidth: .infinity, alignment: settings.lyricsAlignment.frameAlignment)
             .background(
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
                     .fill(.white.opacity(isSelected ? 0.14 : 0))
@@ -2340,6 +2415,7 @@ private struct MinimalLyricCentersKey: PreferenceKey {
 private struct MinimalTrackInfoRow: View {
     @EnvironmentObject private var player: PlayerService
     @EnvironmentObject private var account: AccountStore
+    @EnvironmentObject private var settings: SettingsManager
     @State private var showAddToPlaylist = false
     @State private var commentsTrack: Track?
     @State private var showLyricSize = false
@@ -2467,6 +2543,9 @@ private struct MinimalTrackInfoRow: View {
                 showLyricSize = true
             } label: {
                 Label("歌词显示", systemImage: "textformat.size")
+            }
+            Toggle(isOn: $settings.hideTransportWhilePlaying) {
+                Label("播放时收起操控栏", systemImage: "rectangle.compress.vertical")
             }
             TrackDownloadActions(track: track, showsIcons: true)
             Divider()
@@ -2956,7 +3035,9 @@ struct NowPlayingScrubber: View {
         let label = AudioQualityOption.unifiedTitle(quality: item.requestedTier)
         let actual = AudioQualityOption.unifiedTitle(quality: item.quality)
         let name = ["wy": "网易云音乐", "tx": "QQ 音乐", "kg": "酷狗音乐", "kw": "酷我音乐", "mg": "咪咕音乐"][item.platform] ?? item.platform
-        let detail = [actual == label ? nil : "实测：\(actual)",
+        let detail = [item.format,
+                      item.byteCount.map { ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) },
+                      actual == label ? nil : "实测：\(actual)",
                       item.previous == true ? "上次验证" : nil].compactMap { $0 }.joined(separator: " · ")
         return Button {
             #if os(iOS)
@@ -3103,9 +3184,10 @@ struct MiniLyricsView: View {
         }
     }
 
-    /// 横屏精简歌词只有三行，流光就按「上一行起始色 / 当前 50% / 下一行末尾色」铺。
-    private var miniFlowColor: Color? {
-        settings.lyricsFlowEnabled ? settings.flowColor(at: 0.5) : nil
+    /// 横屏精简歌词只有三行，流光就按整条色带铺：上一行的头一个字取起始色、
+    /// 下一行的最后一个字取末尾色，中间三行都在色带上。
+    private var miniFlow: LyricFlowSlice? {
+        settings.lyricsFlowEnabled ? LyricFlowSlice(ramp: settings.flowRamp, start: 0, end: 1) : nil
     }
 
     private func line(_ line: LyricLine?, emphasized: Bool) -> some View {
@@ -3116,7 +3198,7 @@ struct MiniLyricsView: View {
                 LyricMainText(
                     line: line, isActive: true, size: 17, weight: .bold,
                     verbatim: settings.verbatimLyrics, alignment: .center, singleLine: true,
-                    flowColor: miniFlowColor
+                    flow: miniFlow
                 )
             } else {
                 plainLine(line, emphasized: emphasized)

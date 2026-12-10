@@ -6,11 +6,13 @@ struct DailySongsView: View {
     @State private var errorMessage: String?
 
     private let player = PlayerService.shared
+    private let neteaseOnly: Bool
     @EnvironmentObject private var account: AccountStore
 
     @MainActor
-    init() {
-        if !AccountStore.shared.hasAuthCookie && QQMusicAuth.shared.isLoggedIn,
+    init(neteaseOnly: Bool = false) {
+        self.neteaseOnly = neteaseOnly
+        if !neteaseOnly, !AccountStore.shared.hasAuthCookie && QQMusicAuth.shared.isLoggedIn,
            let cached = QQMusicAuth.shared.cachedDailyTracks(), !cached.isEmpty {
             _tracks = State(initialValue: cached)
             _isLoading = State(initialValue: false)
@@ -155,7 +157,7 @@ struct DailySongsView: View {
     }
 
     private func load() async {
-        if !account.hasAuthCookie && QQMusicAuth.shared.isLoggedIn {
+        if !neteaseOnly, !account.hasAuthCookie && QQMusicAuth.shared.isLoggedIn {
             if tracks.isEmpty { isLoading = true }
             errorMessage = nil
             tracks = await QQMusicAuth.shared.fetchDailyTracks()
@@ -165,7 +167,7 @@ struct DailySongsView: View {
         // 激活的是别的平台时，网易云会话是空的；改用保存的网易云账号取每日推荐，
         // 这样多平台推荐页里那块「每日推荐」点进来也有内容（与安卓一致）。
         let savedNetease = SavedNeteaseSession.shared.client()
-        guard account.isLoggedIn || savedNetease != nil else {
+        guard (neteaseOnly ? savedNetease != nil || account.hasAuthCookie : account.isLoggedIn || savedNetease != nil) else {
             isLoading = false
             errorMessage = String(localized: "登录后才能查看每日推荐")
             return
@@ -173,7 +175,7 @@ struct DailySongsView: View {
         isLoading = true
         errorMessage = nil
         do {
-            tracks = try await MusicAPI.dailyRecommendSongs(using: savedNetease)
+            tracks = try await MusicAPI.dailyRecommendSongs(provider: neteaseOnly ? .netease : nil, using: savedNetease)
             isLoading = false
         } catch {
             isLoading = false

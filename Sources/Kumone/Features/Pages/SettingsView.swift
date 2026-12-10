@@ -68,7 +68,8 @@ struct SettingsView: View {
     @AppStorage(HomeFeed.hiddenSectionsKey) private var hiddenHomeSections = ""
     @AppStorage("libraryOrder") private var libraryOrder = "liked,daily,recents,collections,downloads,cloud,rank"
     @AppStorage(HomeFeedBlock.blocksKey) private var homeFeedBlocks = ""
-    @AppStorage("homePlatformHeaderBar") private var homePlatformHeaderBar = true
+    @AppStorage(HomeFeedGrouping.storageKey) private var storedHomeFeedGrouping = ""
+    @AppStorage(HomeFeedGrouping.legacyHeaderBarKey) private var legacyHomePlatformHeaderBar = true
     @AppStorage(HomeFeedBlock.orderKey) private var homeFeedOrder = HomeFeedBlock.defaultOrder
     @AppStorage("libraryShowsCreatedPlaylists") private var libraryShowsCreatedPlaylists = true
     @AppStorage("libraryShowsCollectedPlaylists") private var libraryShowsCollectedPlaylists = true
@@ -470,11 +471,19 @@ struct SettingsView: View {
     @ViewBuilder
     private var multiPlatformFeedSection: some View {
         DisclosureGroup("多平台推荐页") {
-            Toggle("平台标题收纳条（关闭后显示大号平台名）", isOn: $homePlatformHeaderBar)
+            Picker("分组方式", selection: Binding<HomeFeedGrouping>(
+                get: { .resolved(storedHomeFeedGrouping, legacyHeaderBar: legacyHomePlatformHeaderBar) },
+                set: { storedHomeFeedGrouping = $0.rawValue }
+            )) {
+                ForEach(HomeFeedGrouping.allCases) { mode in
+                    Text(mode.title).tag(mode)
+                }
+            }
+            .pickerStyle(.menu)
             ForEach(orderedPlatformFeedRows) { block in
                 homeFeedRow(block)
             }
-            Text("默认打开当前平台，其余四个平台关闭；打开后推荐页会出现该平台推荐页的整块内容（网易云为推荐歌单）。只剩一个平台时无法关闭，需要先打开别的平台。点右侧三个点可调整板块在推荐页里从上到下的顺序。")
+            Text("默认打开当前平台，其余四个平台关闭；打开后推荐页会出现该平台推荐页的整块内容（网易云为推荐歌单）。只剩一个平台时无法关闭，需要先打开别的平台。横屏分组将平台横排固定在顶部，点选后只显示该平台。点右侧三个点可调整平台的显示顺序。")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
         }

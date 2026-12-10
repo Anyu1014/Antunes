@@ -1,6 +1,7 @@
 import SwiftUI
 
 struct QQHomeView: View {
+    @EnvironmentObject private var account: AccountStore
     @ObservedObject private var qqAuth = QQMusicAuth.shared
     @AppStorage(HomeFeed.hiddenSectionsKey) private var hiddenHomeSections = ""
     private let player = PlayerService.shared
@@ -11,6 +12,7 @@ struct QQHomeView: View {
     @State private var newAlbums: [QQMusicAuth.AlbumSummary]
     @State private var topArtists: [QQMusicAuth.ArtistSummary]
     @State private var isLoading: Bool
+    @State private var loadedHomeUin: String
     /// 当前平台自己的推荐页也用同一个可折叠标题。
     @AppStorage(HomeFeedBlock.blocksKey) private var homeFeedBlocks = ""
 
@@ -27,6 +29,7 @@ struct QQHomeView: View {
         _newAlbums = State(initialValue: cached?.newAlbums ?? [])
         _topArtists = State(initialValue: cached?.topArtists ?? [])
         _isLoading = State(initialValue: cached == nil)
+        _loadedHomeUin = State(initialValue: QQMusicAuth.shared.homeAccountUin)
     }
 
     private func showsHomeSection(_ key: String) -> Bool {
@@ -40,8 +43,7 @@ struct QQHomeView: View {
             embeddedBody
         } else if showsMultiPlatformFeed {
             // 多平台形态：推荐页就是按设置顺序排的块列表，当前平台也是其中一块。
-            ScrollView { HomeFeedBlocksShelf() }
-                .navigationTitle("推荐")
+            HomeFeedBlocksShelf()
         } else {
             scrollingBody
         }
@@ -51,7 +53,7 @@ struct QQHomeView: View {
 
     private var embeddedBody: some View {
         homeBody(featureCardWidth: FeatureCard.designWidth, featureGap: 16, columns: .all)
-            .task(id: qqAuth.uin) { await loadHomeIfNeeded() }
+            .task(id: qqAuth.homeAccountUin) { await loadHomeIfNeeded() }
     }
 
     private var scrollingBody: some View {
@@ -87,10 +89,19 @@ struct QQHomeView: View {
             #endif
         }
         .navigationTitle(embedded ? "" : "推荐")
-        .task(id: qqAuth.uin) { await loadHomeIfNeeded() }
+        .task(id: qqAuth.homeAccountUin) { await loadHomeIfNeeded() }
     }
 
     private func loadHomeIfNeeded() async {
+        let uin = qqAuth.homeAccountUin
+        if loadedHomeUin != uin {
+            loadedHomeUin = uin
+            playlists = []
+            charts = []
+            newSongs = []
+            newAlbums = []
+            topArtists = []
+        }
         if let cached = qqAuth.cachedHomeData(), playlists.isEmpty && charts.isEmpty {
             playlists = cached.playlists
             charts = cached.charts
@@ -102,7 +113,9 @@ struct QQHomeView: View {
             isLoading = true
         }
         let data = await qqAuth.fetchHomeData()
-        if !data.playlists.isEmpty || !data.charts.isEmpty || !data.newSongs.isEmpty {
+        guard !Task.isCancelled, uin == qqAuth.homeAccountUin else { return }
+        if !data.playlists.isEmpty || !data.charts.isEmpty || !data.newSongs.isEmpty ||
+            !data.newAlbums.isEmpty || !data.topArtists.isEmpty {
             playlists = data.playlists
             charts = data.charts
             newSongs = data.newSongs
@@ -113,9 +126,12 @@ struct QQHomeView: View {
     }
 
     private func homeBody(featureCardWidth: CGFloat, featureGap: CGFloat, columns: QQHomeColumn) -> some View {
-        LazyVStack(alignment: .leading, spacing: Theme.Layout.sectionSpacing) {
-            if columns != .right, HomeSupplement.shortcuts.contains(where: { showsHomeSection($0.rawValue) }) {
-                featureCards(width: featureCardWidth, gap: featureGap)
+        let shortcuts = HomeSupplement.shortcuts.filter { slot in
+            account.activePlatform == .qq && showsHomeSection(slot.rawValue)
+        }
+        return LazyVStack(alignment: .leading, spacing: Theme.Layout.sectionSpacing) {
+            if columns != .right, qqAuth.homeAccountUin != "0", !shortcuts.isEmpty {
+                featureCards(width: featureCardWidth, gap: featureGap, shortcuts: shortcuts)
                     .padding(.top, 8)
             }
 
@@ -130,7 +146,7 @@ struct QQHomeView: View {
                     Shelf(title: "推荐歌单", rowHeight: Theme.Layout.coverShelfHeight) {
                         ForEach(playlists) { item in
                             NavigationLink {
-                                QQPlaylistDetailView(playlist: item)
+                                QQPlaylistDetailView(playlist: item, publicRead: true)
                             } label: {
                                 CoverCardBody(
                                     coverURL: URL(string: item.coverURL),
@@ -174,7 +190,7 @@ struct QQHomeView: View {
                     Shelf(title: "排行榜", rowHeight: Theme.Layout.coverShelfHeight) {
                         ForEach(charts) { item in
                             NavigationLink {
-                                QQPlaylistDetailView(playlist: item)
+                                QQPlaylistDetailView(playlist: item, publicRead: true)
                             } label: {
                                 CoverCardBody(
                                     coverURL: URL(string: item.coverURL),
@@ -229,16 +245,16 @@ struct QQHomeView: View {
                 }
             }
 
-            PlayerClearanceSpacer()
+            if !embedded { PlayerClearanceSpacer() }
         }
-        .padding(.bottom, 12)
+        .padding(.bottom, embedded ? 0 : 12)
     }
 
-    private func featureCards(width: CGFloat, gap: CGFloat) -> some View {
+    private func featureCards(width: CGFloat, gap: CGFloat, shortcuts: [HomeSupplement]) -> some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: gap) {
                 Color.clear.frame(width: max(0, Theme.Layout.contentInset - 16), height: 1)
-                if showsHomeSection(HomeSupplement.daily.rawValue) {
+                if shortcuts.contains(.daily) {
                     NavigationLink(value: Destination.daily) {
                         FeatureCard(
                             title: "每日推荐",
@@ -252,7 +268,7 @@ struct QQHomeView: View {
                     .buttonStyle(.plain)
                 }
 
-                if showsHomeSection(HomeSupplement.privateFM.rawValue) {
+                if shortcuts.contains(.privateFM) {
                     Button {
                         Task {
                             let tracks = await qqAuth.fetchFMTracks()
@@ -273,7 +289,7 @@ struct QQHomeView: View {
                     .buttonStyle(.interactiveCard)
                 }
 
-                if showsHomeSection(HomeSupplement.heartbeat.rawValue) {
+                if shortcuts.contains(.heartbeat) {
                     Button {
                         Task {
                             let tracks = await qqAuth.fetchFMTracks()

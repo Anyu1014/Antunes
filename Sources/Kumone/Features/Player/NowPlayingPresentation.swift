@@ -47,8 +47,10 @@ enum NowPlayingPresentationMetrics {
     )
 
     /// 左边缘右滑退出：可触发的起始区域宽度与最小水平位移。
-    static let edgeSwipeWidth: CGFloat = 26
-    static let edgeSwipeDistance: CGFloat = 60
+    /// 歌词分页是自绘的（NowPlayingLyricsPager），这里保留 44pt 只是为了
+    /// 左边缘起手时先判退出、不被翻页吃掉。
+    static let edgeSwipeWidth: CGFloat = 44
+    static let edgeSwipeDistance: CGFloat = 44
 
     static let dismissDistance: CGFloat = 110
     static let dismissPrediction: CGFloat = 190
@@ -163,8 +165,9 @@ struct IOSNowPlayingPresentation<Content: View>: View {
                     )
 
                 if isInteractive {
+                    // 压在内容之上：歌词页的横向分页手势在下面，右滑才能稳定退出。
+                    edgeSwipeBack.allowsHitTesting(true)
                     dragIndicator
-                    edgeSwipeBack
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)

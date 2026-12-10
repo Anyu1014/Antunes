@@ -41,16 +41,28 @@ final class HomeViewModel: ObservableObject {
     private(set) var loadedScope: String?
     private var loadGeneration = 0
     private var didFinishLoad = false
+    private var loadedHomeAccountID: Int?
 
     func load(accountID: Int?, scope: String? = nil, force: Bool = false, neteaseOnly: Bool = false) async {
         let scope = scope ?? AccountStore.shared.offlineScope
+        let session = SavedNeteaseSession.shared
+        let owner = neteaseOnly ? session.homeAccountID : accountID
+        let client = neteaseOnly ? (session.client() ?? session.guestClient) : nil
+        await ProviderPlatformOverride.run(as: neteaseOnly ? .netease : nil) {
+            await MusicAPI.$homeClient.withValue(client) {
+                await loadPage(accountID: accountID, scope: scope, owner: owner, force: force)
+            }
+        }
+    }
+
+    private func loadPage(accountID: Int?, scope: String?, owner: Int?, force: Bool) async {
         guard !Task.isCancelled, accountID == AccountStore.shared.authenticatedAccountID,
               scope == AccountStore.shared.offlineScope else { return }
-        if !force, loadedAccountID == accountID, loadedScope == scope, didFinishLoad { return }
+        if !force, loadedAccountID == accountID, loadedScope == scope, loadedHomeAccountID == owner, didFinishLoad { return }
         didFinishLoad = false
         loadGeneration += 1
         let generation = loadGeneration
-        if loadedAccountID != accountID || loadedScope != scope {
+        if loadedAccountID != accountID || loadedScope != scope || loadedHomeAccountID != owner {
             state = .loading
             recommendPlaylists = []
             radarPlaylists = []
@@ -62,89 +74,17 @@ final class HomeViewModel: ObservableObject {
         }
         loadedAccountID = accountID
         loadedScope = scope
+        loadedHomeAccountID = owner
         if case .loaded = state {} else { state = .loading }
         func isCurrent() -> Bool {
             generation == loadGeneration && accountID == AccountStore.shared.authenticatedAccountID
                 && scope == AccountStore.shared.offlineScope && !Task.isCancelled
         }
 
-        // neteaseOnly：多平台推荐页里的网易云板块。那时激活的是别的平台，
-        // ExtraPlatformRouter 会把请求导到那边去，这一块必须强行按网易云取数。
-        let forcedPlatform: MusicPlatform? = neteaseOnly ? .netease : nil
-        let extraPlatform = forcedPlatform ?? ExtraPlatformAuthStore.shared.activePlatform
-        let provider = forcedPlatform
-        if let extraPlatform {
-            let wantsCovers = extraPlatform == .kugou || provider == .netease
-            // 网易云板块：激活的是别的平台时网易云会话已被清空，不带 cookie 就拿不到个性化内容。
-            let neteaseClient = provider == .netease ? SavedNeteaseSession.shared.client() : nil
-            async let playlistsTask = try? MusicAPI.personalizedPlaylists(limit: 20, provider: provider,
-                                                                          using: neteaseClient)
-            async let toplistsTask = try? MusicAPI.toplists(provider: provider)
-            async let songsTask: [Track]? = extraPlatform == .qishui ? nil : (try? await MusicAPI.hotChartSongs(limit: 12, provider: provider))
-            async let albumsTask: [AlbumSummary]? = wantsCovers ? (try? MusicAPI.newAlbums(limit: 20, provider: provider)) : nil
-            async let artistsTask: [ArtistSummary]? = wantsCovers ? (try? MusicAPI.topArtists(provider: provider)) : nil
-            async let dailyTask: String? = extraPlatform == .qishui ? nil : (try? await MusicAPI.dailyRecommendSongs(provider: provider, using: neteaseClient))?.first?.album.picUrl
-
-            let (playlistsOpt, listsOpt, songsOpt, albumsOpt, artistsOpt) =
-                await (playlistsTask, toplistsTask, songsTask, albumsTask, artistsTask)
-            guard isCurrent() else { return }
-
-            let playlists = playlistsOpt ?? []
-            let visibleToplists = Array((listsOpt ?? []).prefix(12))
-            let dailySongs = Array((songsOpt ?? []).prefix(12))
-
-            let (recTitle, songTitle, chartTitle): (String, String, String) = {
-                switch extraPlatform {
-                case .kugou: return ("酷狗推荐歌单", "酷狗每日推荐", "酷狗排行榜")
-                case .qishui: return ("汽水推荐歌单", "", "汽水排行榜")
-                case .bodian: return ("波点推荐歌单", "潮趣日推", "波波排行榜")
-                case .netease, .qq: return ("推荐歌单", "每日推荐", "排行榜")
-                }
-            }()
-
-            var extraSections: [HomeFeedSection] = []
-            if !playlists.isEmpty {
-                extraSections.append(HomeFeedSection(
-                    slot: .recommendedPlaylists,
-                    title: recTitle,
-                    content: .playlists(playlists.prefix(12).map(HomeFeedPlaylist.init))
-                ))
-            }
-            if extraPlatform != .qishui && !dailySongs.isEmpty {
-                extraSections.append(HomeFeedSection(
-                    slot: .regionalHits,
-                    title: songTitle,
-                    content: .songs(dailySongs)
-                ))
-            }
-            if !visibleToplists.isEmpty {
-                extraSections.append(HomeFeedSection(
-                    slot: .charts,
-                    title: chartTitle,
-                    content: .playlists(visibleToplists.map(HomeFeedPlaylist.init))
-                ))
-            }
-
-            recommendPlaylists = playlists
-            sections = extraSections
-            toplists = visibleToplists
-            newAlbums = albumsOpt ?? []
-            topArtists = Array((artistsOpt ?? []).shuffled().prefix(6))
-            radarPlaylists = []
-            state = playlists.isEmpty && visibleToplists.isEmpty && dailySongs.isEmpty && newAlbums.isEmpty
-                ? .error(String(localized: "网络连接失败")) : .loaded
-            let dailyCover = await dailyTask
-            if isCurrent() {
-                dailyFirstCover = dailyCover
-                if case .loaded = state { didFinishLoad = true }
-            }
-            return
-        }
-
         async let blocksTask = try? MusicAPI.homepageBlocks()
         async let albumsTask = try? MusicAPI.newAlbums(limit: 20)
         async let artistsTask = try? MusicAPI.topArtists()
-        async let dailyTask: String? = accountID == nil ? nil : (try? await MusicAPI.dailyRecommendSongs())?.first?.album.picUrl
+        async let dailyTask: String? = owner == nil ? nil : (try? await MusicAPI.dailyRecommendSongs())?.first?.album.picUrl
 
         let primary = HomeFeed.sections(from: await blocksTask ?? [])
         guard isCurrent() else { return }
@@ -155,19 +95,19 @@ final class HomeViewModel: ObservableObject {
 
         let missing = Set(HomeFeedSlot.allCases).subtracting(primary.map(\.slot))
         async let playlistsTask = missing.contains(.recommendedPlaylists)
-            ? await fetchRecommendPlaylists(loggedIn: accountID != nil) : []
+            ? await fetchRecommendPlaylists(loggedIn: owner != nil) : []
         async let toplistsTask = missing.contains(.charts) ? (try? await MusicAPI.toplists()) : nil
         async let topSongsTask = missing.contains(.recentlyTrending) || missing.contains(.regionalHits)
             ? (try? await MusicAPI.hotChartSongs(limit: 24)) : nil
         async let tailoredTask = missing.contains(.tailoredRecommendation)
             ? (try? await MusicAPI.personalizedNewSongs(limit: 12)) : nil
-        async let roamingTask = accountID != nil && missing.contains(.likedSongRoaming)
+        async let roamingTask = owner != nil && missing.contains(.likedSongRoaming)
             ? (try? await MusicAPI.personalFM()) : nil
         async let mineTask = missing.contains(.personalPlaylists)
-            ? await fetchOwnedPlaylists(uid: accountID) : []
+            ? await fetchOwnedPlaylists(uid: owner) : []
         async let radarTask = missing.contains(.radarPlaylists) ? await fetchRadarPlaylists() : []
-        async let similarTask = accountID != nil && missing.contains(.likedSongRecommendations)
-            ? await fetchSimilarSongs() : []
+        async let similarTask = owner != nil && missing.contains(.likedSongRecommendations)
+            ? await fetchSimilarSongs(uid: owner) : []
         let (playlists, lists, albums, artists, topSongs, tailored, roaming, mine, radar, similar) =
             await (playlistsTask, toplistsTask, albumsTask, artistsTask,
                    topSongsTask, tailoredTask, roamingTask, mineTask, radarTask, similarTask)
@@ -205,9 +145,17 @@ final class HomeViewModel: ObservableObject {
     static let featuredToplistIDs: Set<Int> = [19_723_756, 3_779_629, 2_884_035, 3_778_678, 60198]
 
     /// 「根据你喜爱的歌曲推荐」的兜底：拿喜欢的歌当种子走心动模式。
-    private func fetchSimilarSongs() async -> [Track] {
-        guard let liked = AccountStore.shared.likedSongsPlaylist,
-              let seed = AccountStore.shared.likedTrackIDs.first else { return [] }
+    private func fetchSimilarSongs(uid: Int?) async -> [Track] {
+        guard let uid else { return [] }
+        if MusicAPI.homeClient == nil,
+           let liked = AccountStore.shared.likedSongsPlaylist,
+           let seed = AccountStore.shared.likedTrackIDs.first {
+            return (try? await MusicAPI.intelligenceList(songID: seed, playlistID: liked.id)) ?? []
+        }
+        async let playlists = try? MusicAPI.userPlaylists(uid: uid)
+        async let likes = try? MusicAPI.likedTrackIDs(uid: uid)
+        let (lists, ids) = await (playlists, likes)
+        guard let liked = lists?.first(where: { $0.specialType == 5 }), let seed = ids?.first else { return [] }
         return (try? await MusicAPI.intelligenceList(songID: seed, playlistID: liked.id)) ?? []
     }
 
@@ -282,8 +230,7 @@ struct HomeView: View {
             embeddedBody
         } else if showsMultiPlatformFeed {
             // 多平台形态：推荐页就是按设置顺序排的块列表，当前平台也是其中一块。
-            ScrollView { HomeFeedBlocksShelf() }
-                .navigationTitle("推荐")
+            HomeFeedBlocksShelf()
         } else if qqAuth.isLoggedIn && !account.hasAuthCookie {
             QQHomeView()
         } else if extraAuth.activePlatform == .qishui && !account.hasAuthCookie {
@@ -318,13 +265,17 @@ struct HomeView: View {
         }
     }
 
+    private var neteaseSignedIn: Bool {
+        neteaseOnly ? SavedNeteaseSession.shared.homeAccountID != nil : account.hasAuthCookie
+    }
+
     private var embeddedBody: some View {
         let size = CGSize(width: 393, height: 852)
         return VStack(alignment: .leading, spacing: 0) {
             stateBody(size)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .task(id: "\(account.authenticatedAccountID ?? -1)|\(account.offlineScope ?? "")") {
+        .task(id: "\(account.authenticatedAccountID ?? -1)|\(account.offlineScope ?? "")|\(SavedNeteaseSession.shared.homeAccountID ?? -1)") {
             await model.load(accountID: account.authenticatedAccountID, scope: account.offlineScope, neteaseOnly: neteaseOnly)
         }
     }
@@ -359,7 +310,7 @@ struct HomeView: View {
 
     /// 开着别的平台时，推荐页改为「按设置顺序的块列表」，当前平台也作为其中一块。
     private var showsMultiPlatformFeed: Bool {
-        !embedded && account.isLoggedIn && HomeFeedBlock.enabled(homeFeedBlocks).count > 1
+        !embedded && HomeFeedBlock.enabled(homeFeedBlocks).count > 1
     }
 
 #if os(iOS)
@@ -425,24 +376,14 @@ struct HomeView: View {
         let artistRowHeight = Theme.Layout.artistShelfHeight
         #endif
         let visibleSections = model.sections.filter { showsHomeSection($0.slot.rawValue) }
-        let activeShortcuts: [HomeSupplement] = {
-            // 网易云板块内嵌在别的平台下面时，只有「每日推荐」是按保存的网易云账号取数的；
-            // 私人漫游/心动模式会落到激活平台上，所以这里不显示它们。
-            if neteaseOnly { return [.daily] }
-            switch account.activePlatform {
-            case .qishui: return [.privateFM]
-            case .kugou, .bodian: return [.daily, .privateFM]
-            case .netease, .qq: return HomeSupplement.shortcuts
-            }
-        }()
-        let showsFeatureCards = activeShortcuts.contains {
-            showsHomeSection($0.rawValue)
+        let shortcuts = HomeSupplement.shortcuts.filter { slot in
+            account.activePlatform == .netease && showsHomeSection(slot.rawValue)
         }
         return LazyVStack(alignment: .leading, spacing: Theme.Layout.sectionSpacing) {
             // Anonymous users go straight to recommended playlists;
             // the login entry lives in the sidebar / 我的 tab only.
-            if showsFeatureCards, columns != .right, account.isLoggedIn || ExtraPlatformAuthStore.shared.isLoggedIn {
-                featureCards(width: featureCardWidth, gap: featureGap)
+            if !shortcuts.isEmpty, columns != .right, neteaseSignedIn {
+                featureCards(width: featureCardWidth, gap: featureGap, shortcuts: shortcuts)
                     .padding(.top, 8)
             }
 
@@ -469,7 +410,7 @@ struct HomeView: View {
                 if columns != .right, showsHomeSection(HomeFeedSlot.radarPlaylists.rawValue), !model.radarPlaylists.isEmpty {
                     Shelf(title: "雷达歌单", rowHeight: Theme.Layout.coverShelfHeight) {
                         ForEach(model.radarPlaylists) { radar in
-                            NavigationLink(value: Destination.radarPlaylist(radar.id)) {
+                            NavigationLink(value: Destination.recommendedPlaylist(radar.id, .netease, radar: true)) {
                                 CoverCardBody(
                                     coverURL: radar.coverURL?.resizedImageURL(384),
                                     title: radar.title,
@@ -487,7 +428,7 @@ struct HomeView: View {
                 if columns != .left, showsHomeSection(HomeFeedSlot.charts.rawValue), !model.toplists.isEmpty {
                     Shelf(title: "排行榜", seeAll: nil, rowHeight: Theme.Layout.coverShelfHeight) {
                         ForEach(model.toplists) { toplist in
-                            NavigationLink(value: Destination.chartPlaylist(toplist.id)) {
+                            NavigationLink(value: Destination.recommendedPlaylist(toplist.id, .netease, chart: true)) {
                                 toplistCard(toplist)
                             }
                             .buttonStyle(.plain)
@@ -514,13 +455,6 @@ struct HomeView: View {
                 }
             }
 
-            if columns == .all, !account.isLoggedIn {
-                Text("部分功能需登录后完全显示。")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, Theme.Layout.contentInset)
-            }
-
             // 横屏分栏时只给右栏加底部让位，避免整块内容被悬浮播放条压住。
             // 内嵌进「多平台推荐」的块不加：底部让位归外层滚动容器，
             // 否则每块末尾多出一整条播放条高度，块与块之间出现大段空白。
@@ -542,9 +476,9 @@ struct HomeView: View {
                   rowHeight: Theme.Layout.coverShelfHeight) {
                 ForEach(playlists) { playlist in
                     let destination: Destination = switch section.slot {
-                    case .charts: .chartPlaylist(playlist.id)
-                    case .radarPlaylists: .radarPlaylist(playlist.id)
-                    default: .playlist(playlist.id)
+                    case .charts: .recommendedPlaylist(playlist.id, .netease, chart: true)
+                    case .radarPlaylists: .recommendedPlaylist(playlist.id, .netease, radar: true)
+                    default: .recommendedPlaylist(playlist.id, .netease)
                     }
                     NavigationLink(value: destination) {
                         CoverCardBody(
@@ -598,12 +532,14 @@ struct HomeView: View {
 
     // MARK: - Feature cards
 
-    private func featureCards(width: CGFloat, gap: CGFloat = 16) -> some View {
+    private func featureCards(width: CGFloat, gap: CGFloat, shortcuts: [HomeSupplement]) -> some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: gap) {
                 Color.clear.frame(width: max(0, Theme.Layout.contentInset - 16), height: 1)
-                if account.activePlatform != .qishui, showsHomeSection(HomeSupplement.daily.rawValue) {
-                    NavigationLink(value: Destination.daily) {
+                if shortcuts.contains(.daily) {
+                    NavigationLink {
+                        DailySongsView(neteaseOnly: neteaseOnly)
+                    } label: {
                         FeatureCard(
                             title: "每日推荐",
                             subtitle: "根据你的口味生成",
@@ -616,7 +552,7 @@ struct HomeView: View {
                     .buttonStyle(.plain)
                 }
 
-                if showsHomeSection(HomeSupplement.privateFM.rawValue) {
+                if shortcuts.contains(.privateFM) {
                     Button {
                         player.startFM()
                     } label: {
@@ -632,7 +568,7 @@ struct HomeView: View {
                     .buttonStyle(.interactiveCard)
                 }
 
-                if (account.activePlatform == .netease || account.activePlatform == .qq), showsHomeSection(HomeSupplement.heartbeat.rawValue) {
+                if shortcuts.contains(.heartbeat) {
                     Button {
                         startHeartbeatMode()
                     } label: {
@@ -680,7 +616,7 @@ struct HomeView: View {
     // MARK: - Cards
 
     private func playlistCard(_ playlist: PlaylistSummary) -> some View {
-        NavigationLink(value: Destination.playlist(playlist.id)) {
+        NavigationLink(value: Destination.recommendedPlaylist(playlist.id, .netease)) {
             CoverCardBody(
                 coverURL: playlist.coverURL?.resizedImageURL(384),
                 title: playlist.name,
@@ -762,12 +698,12 @@ struct HomeView: View {
         let intent = player.beginPlaybackIntent()
         let owner = account.authenticatedAccountID
         Task {
-            guard let detail = try? await MusicAPI.playlistDetail(id: id) else { return }
+            guard let detail = try? await MusicAPI.playlistDetail(id: id, sourcePlatform: .netease) else { return }
             guard player.isCurrentPlaybackIntent(intent), owner == account.authenticatedAccountID else { return }
             var tracks = detail.playlist.tracks
             if tracks.isEmpty {
                 let ids = detail.playlist.trackIds.map(\.id)
-                tracks = (try? await MusicAPI.songDetails(ids: Array(ids.prefix(500))))?.songs ?? []
+                tracks = (try? await MusicAPI.songDetails(ids: Array(ids.prefix(500)), sourcePlatform: .netease))?.songs ?? []
             }
             guard player.isCurrentPlaybackIntent(intent), owner == account.authenticatedAccountID else { return }
             player.play(tracks: tracks, source: .playlist(id),

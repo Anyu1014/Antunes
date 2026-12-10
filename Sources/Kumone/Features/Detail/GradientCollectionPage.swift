@@ -40,6 +40,10 @@ struct GradientCollectionPage<Tools: View, Rows: View>: View {
     var coverFlowItems: [CoverFlowStripItem] = []
     var coverFlowFocus: (Int) -> Void = { _ in }
     var coverFlowOpen: (Int) -> Void = { _ in }
+    /// 横屏三种渐变封面也要能定位当前歌曲：滚到列表里正在唱的那一行。
+    var locateCurrent: (() -> Void)? = nil
+    /// 当前歌曲是否在本页列表里；不在时导航栏那颗定位键隐藏。
+    var canLocateCurrent = false
     let title: String
     let author: String?
     var authorLink: Destination? = nil
@@ -78,6 +82,8 @@ struct GradientCollectionPage<Tools: View, Rows: View>: View {
         coverFlowItems: [CoverFlowStripItem] = [],
         coverFlowFocus: @escaping (Int) -> Void = { _ in },
         coverFlowOpen: @escaping (Int) -> Void = { _ in },
+        locateCurrent: (() -> Void)? = nil,
+        canLocateCurrent: Bool = false,
         title: String,
         author: String?,
         authorLink: Destination? = nil,
@@ -100,6 +106,8 @@ struct GradientCollectionPage<Tools: View, Rows: View>: View {
         self.coverFlowItems = coverFlowItems
         self.coverFlowFocus = coverFlowFocus
         self.coverFlowOpen = coverFlowOpen
+        self.locateCurrent = locateCurrent
+        self.canLocateCurrent = canLocateCurrent
         self.title = title
         self.author = author
         self.authorLink = authorLink
@@ -287,6 +295,17 @@ struct GradientCollectionPage<Tools: View, Rows: View>: View {
                         .disabled(coverFlowCurrentIndex == nil)
                         .opacity(coverFlowCurrentIndex == nil ? 0 : 1)
                         .allowsHitTesting(coverFlowCurrentIndex != nil)
+                        .accessibilityIdentifier("collection-locate-current")
+                    } else if let locateCurrent {
+                        // 三种渐变封面的横屏：定位键同样放在导航栏右上角，
+                        // 页面右下角那颗旧的收起来，四种风格入口一致。
+                        Button(action: locateCurrent) {
+                            Label("定位当前歌曲", systemImage: "scope")
+                        }
+                        .labelStyle(.iconOnly)
+                        .disabled(!canLocateCurrent)
+                        .opacity(canLocateCurrent ? 1 : 0)
+                        .allowsHitTesting(canLocateCurrent)
                         .accessibilityIdentifier("collection-locate-current")
                     }
                     Button(action: play) {

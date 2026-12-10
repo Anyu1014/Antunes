@@ -991,6 +991,15 @@ final class PlayerService: ObservableObject {
     /// 播放中改音质：按当前位置重新解析并装载，队列/歌词/进度都不丢。
     private var selectedCustomStream: (trackID: Int, quality: AudioQuality, stream: CustomSourceResolver.ResolvedStream)?
     private var customPlaybackFile: CustomSourceAudioFiles.Clip?
+    /// 自定义音源命中的流：先流播出声；真失败过一次再退回整曲下载。
+    private var directCustomStream: CustomSourceResolver.ResolvedStream?
+    private var forceCustomDownloadOnce = false
+
+    /// 命中即播的闸门：只放行第一个达标候选；扫描继续跑完，但后续结果只写回缓存，不再切播。
+    @MainActor private final class CustomHitGate {
+        var started = false
+        var task: Task<Void, Never>?
+    }
 
     func switchToCustomSource(_ candidate: CustomSourceResolver.MenuOption) {
         guard let track = currentTrack, !playingOffline else { return }
@@ -1182,7 +1191,25 @@ final class PlayerService: ObservableObject {
 
         if let selected, selected.trackID == track.id {
             if mode == .custom {
+                // 同曲同档位下载过（含上次启动留下的文件）：直接播本地，零网络。
                 let scope = offlineAccountScope ?? AccountStore.guestScope
+                let persisted = forceCustomDownloadOnce ? nil
+                    : (try? await CustomSourceResolver.sharedAudio(track: track, quality: selected.quality,
+                                                                   accountScope: scope, createIfMissing: false)) ?? nil
+                if let clip = persisted {
+                    guard generation == resolveGeneration, scope == (offlineAccountScope ?? AccountStore.guestScope) else { return }
+                    await installCustomAudio(clip, track: track, generation: generation, resumeAt: resumeAt)
+                    return
+                }
+                if !forceCustomDownloadOnce {
+                    let stream = selected.stream
+                    await installCustomStream(stream, track: track, generation: generation, resumeAt: resumeAt)
+                    // 边听边落盘：下次同条件直接命中本地文件。
+                    Task { _ = try? await CustomSourceResolver.sharedAudio(track: track, quality: selected.quality,
+                                                                          accountScope: scope, selected: stream) }
+                    return
+                }
+                forceCustomDownloadOnce = false
                 let file = try? await CustomSourceResolver.sharedAudio(track: track, quality: selected.quality,
                                                                        accountScope: scope, selected: selected.stream)
                 guard generation == resolveGeneration, mode == PlaybackSources.shared.mode,
@@ -1516,7 +1543,22 @@ final class PlayerService: ObservableObject {
         }
     }
 
+    /// 命中即播：用刚探测通过的地址直接起流，不再等整曲下载。
+    private func installCustomStream(_ stream: CustomSourceResolver.ResolvedStream, track: Track, generation: Int,
+                                     resumeAt: TimeInterval) async {
+        directCustomStream = stream
+        customPlaybackFile = nil
+        playingAlternateSource = true
+        playingOffline = false
+        borrowedPlatform = stream.scriptName
+        customSourcePlatform = stream.sourcePlatform
+        servedQuality = stream.quality
+        await installResolvedAsset(AVURLAsset(url: stream.url), for: track, generation: generation,
+                                   durationMS: nil, remoteURL: stream.url, resourceLoader: nil, resumeAt: resumeAt)
+    }
+
     private func installCustomAudio(_ file: CustomSourceAudioFiles.Clip, track: Track, generation: Int, resumeAt: TimeInterval) async {
+        directCustomStream = nil
         customPlaybackFile = file
         playingAlternateSource = true
         playingOffline = false
@@ -1539,7 +1581,32 @@ final class PlayerService: ObservableObject {
         if mode == .custom {
             let scope = offlineAccountScope ?? AccountStore.guestScope
             let quality = requested ?? SettingsManager.shared.audioQuality
-            guard let file = try? await CustomSourceResolver.sharedAudio(track: track, quality: quality, accountScope: scope),
+            let failedOnce = forceCustomDownloadOnce
+            forceCustomDownloadOnce = false
+            if !failedOnce {
+                // 同曲同档位已落盘：直接播本地整曲，零网络。
+                if let clip = try? await CustomSourceResolver.sharedAudio(track: track, quality: quality,
+                                                                        accountScope: scope, createIfMissing: false),
+                   generation == resolveGeneration, mode == settings.mode,
+                   scope == (offlineAccountScope ?? AccountStore.guestScope) {
+                    await installCustomAudio(clip, track: track, generation: generation, resumeAt: resumeAt)
+                    return true
+                }
+                // 没落盘就命中即播：先流播出声，整曲落盘留给下次命中本地文件。
+                if await tryCustomSourceLayer(for: track, generation: generation, requested: requested,
+                                              exactTier: nil, mode: mode, resumeAt: resumeAt) {
+                    if let stream = directCustomStream {
+                        let tier = quality == .higher ? .exhigh : quality
+                        Task { _ = try? await CustomSourceResolver.sharedAudio(track: track, quality: tier,
+                                                                              accountScope: scope, selected: stream) }
+                    }
+                    return true
+                }
+                return false
+            }
+            // 直连失败过一次：这次整曲下载完再播。
+            guard let file = try? await CustomSourceResolver.sharedAudio(track: track, quality: quality,
+                                                                        accountScope: scope, createIfMissing: true),
                   generation == resolveGeneration, mode == settings.mode,
                   scope == (offlineAccountScope ?? AccountStore.guestScope) else { return false }
             await installCustomAudio(file, track: track, generation: generation, resumeAt: resumeAt)
@@ -1562,32 +1629,30 @@ final class PlayerService: ObservableObject {
         let settings = PlaybackSources.shared
         guard mode.allowsCustom, CustomSourceStore.shared.hasEnabledSources else { return false }
         let ceiling = requested ?? SettingsManager.shared.audioQuality
-        let resolved: CustomSourceResolver.ResolvedStream?
-        if let exactTier {
-            let candidates = await CustomSourceResolver.availableQualities(track: track, ceiling: ceiling)
-            resolved = candidates
-                .filter { $0.selectionTier.qualityRank >= exactTier.qualityRank }
-                .max { $0.selectionTier.qualityRank < $1.selectionTier.qualityRank }?
-                .stream
-        } else {
-            resolved = await CustomSourceResolver.bestAvailable(track: track, upTo: ceiling)?.stream
+        // 命中即播：第一个通过验证且达标的候选立刻起播，不等这轮扫描收尾。
+        let gate = CustomHitGate()
+        let onCandidate: @MainActor @Sendable (CustomSourceResolver.Candidate) -> Void = { [weak self] candidate in
+            guard let self, !gate.started,
+                  generation == self.resolveGeneration,
+                  PlaybackSources.shared.mode == mode else { return }
+            if let exactTier, candidate.selectionTier.qualityRank < exactTier.qualityRank { return }
+            gate.started = true
+            gate.task = Task { await self.installCustomStream(candidate.stream, track: track,
+                                                              generation: generation, resumeAt: resumeAt) }
         }
-        guard let resolved, generation == resolveGeneration, settings.mode == mode else { return false }
-        playingAlternateSource = true
-        playingOffline = false
-        borrowedPlatform = resolved.scriptName
-        customSourcePlatform = resolved.sourcePlatform
-        servedQuality = resolved.quality
-        if resolved.isFLAC {
-            if let local = await Self.downloadBorrowedFLAC(resolved.url, platform: "custom",
-                                                            trackID: track.id, quality: resolved.quality) {
-                installLocalFLACFile(local, for: track, generation: generation,
-                                     durationSeconds: track.duration > 0 ? track.duration : nil, resumeAt: resumeAt)
-                return true
-            }
+        let candidates = await CustomSourceResolver.availableQualities(track: track, ceiling: ceiling,
+                                                                      firstFoundOnly: true, onCandidate: onCandidate)
+        if gate.started {
+            await gate.task?.value
+            return true
         }
-        await installResolvedAsset(AVURLAsset(url: resolved.url), for: track, generation: generation,
-                                   durationMS: nil, remoteURL: resolved.url, resourceLoader: nil, resumeAt: resumeAt)
+        // 回调一次都没能起播（例如扫描期间代次已变）：沿用聚合结果，保持原有行为。
+        let best = exactTier.map { tier in
+            candidates.filter { $0.selectionTier.qualityRank >= tier.qualityRank }
+                .max { $0.selectionTier.qualityRank < $1.selectionTier.qualityRank }
+        } ?? candidates.max { $0.selectionTier.qualityRank < $1.selectionTier.qualityRank }
+        guard let resolved = best?.stream, generation == resolveGeneration, settings.mode == mode else { return false }
+        await installCustomStream(resolved, track: track, generation: generation, resumeAt: resumeAt)
         return true
     }
 
@@ -2218,7 +2283,15 @@ final class PlayerService: ObservableObject {
         engine.replaceCurrentItem(with: nil)
         let failedSharedAudio = customPlaybackFile != nil
         let failedOfflineFile = playingOffline
+        let failedDirectCustom = directCustomStream != nil
+        directCustomStream = nil
         releaseCurrentPlaybackResources()
+        if failedDirectCustom {
+            forceCustomDownloadOnce = true
+            let resumeAt = progress
+            startPlaying(track, resumeAt: resumeAt)
+            return
+        }
         if failedSharedAudio {
             handleUnplayable(track)
             return

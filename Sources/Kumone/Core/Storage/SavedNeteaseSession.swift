@@ -11,11 +11,18 @@ final class SavedNeteaseSession {
     static let shared = SavedNeteaseSession()
 
     private var cached: (token: String, client: MusicClient)?
+    let guestClient = MusicClient(configuration: .ephemeral, persistsCookies: false)
+
+    private var savedAccount: SavedPlaybackAccount? {
+        AccountStore.shared.savedPlaybackAccounts().first
+    }
+
+    var homeAccountID: Int? { savedAccount.flatMap { Int($0.id) } }
 
     /// 网易云不是当前激活平台时返回带 cookie 的 client；否则返回 nil（调用方沿用默认共享 client）。
     func client() -> MusicClient? {
         guard AccountStore.shared.activePlatform != .netease else { return nil }
-        guard let account = PlaybackSources.shared.savedAccounts().first(where: { $0.platform == .netease }),
+        guard let account = savedAccount,
               let token = account.credentials["MUSIC_U"], !token.isEmpty else { return nil }
         if let cached, cached.token == token { return cached.client }
         let configuration = URLSessionConfiguration.ephemeral

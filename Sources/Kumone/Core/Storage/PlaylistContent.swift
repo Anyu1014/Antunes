@@ -4,6 +4,7 @@ import Foundation
 @MainActor
 final class PlaylistContent: ObservableObject {
     let playlistID: Int
+    private let sourcePlatform: MusicPlatform?
     @Published var detail: PlaylistDetail?
     @Published var tracks: [Track] = [] {
         didSet { refreshOrderedTracks() }
@@ -20,6 +21,7 @@ final class PlaylistContent: ObservableObject {
     @Published var errorMessage: String?
     @Published var filter = ""
     private(set) var loadedScope: String?
+    private var loadedStorageScope: String?
     private var reducedRecommendationIDs: Set<Int> = []
     private var recommendationReplacements: [Int: Track] = [:]
     private var removedTrackIDs: Set<Int> = []
@@ -32,19 +34,22 @@ final class PlaylistContent: ObservableObject {
     private let accountScope: @MainActor () -> String?
 
     init(playlistID: Int,
+         sourcePlatform: MusicPlatform? = nil,
          snapshots: PlaylistSnapshotStore? = .shared,
          preparesArtwork: Bool = false,
          accountScope: @escaping @MainActor () -> String? = { AccountStore.shared.offlineScope },
          detailLoader: @escaping (Int) async throws -> MusicAPI.PlaylistDetailResponse = { try await MusicAPI.playlistDetail(id: $0) },
          tracksLoader: @escaping ([Int]) async throws -> MusicAPI.SongDetailResponse = { try await MusicAPI.songDetails(ids: $0) }) {
         self.playlistID = playlistID
+        self.sourcePlatform = sourcePlatform
         self.detailLoader = detailLoader
         self.tracksLoader = tracksLoader
         self.snapshots = snapshots
         self.accountScope = accountScope
         if let scope = accountScope() { loadManualOrder(scope: scope) }
-        if let scope = accountScope(), let saved = snapshots?.cachedSnapshot(id: playlistID, scope: scope) {
+        if let scope = accountScope(), let saved = snapshots?.cachedSnapshot(id: playlistID, scope: storageScope(scope)) {
             loadedScope = scope
+            loadedStorageScope = storageScope(scope)
             detail = saved.detail
             privileges = saved.privileges
             // iOS shows the header immediately. Rows wait for disk-only warming
@@ -77,13 +82,15 @@ final class PlaylistContent: ObservableObject {
         editedDescription = nil
         editedCoverURL = nil
         let scope = accountScope()
-        if loadedScope != scope {
+        let snapshotScope = scope.map(storageScope)
+        if loadedScope != scope || loadedStorageScope != snapshotScope {
             detail = nil
             tracks = []
             privileges = [:]
             reducedRecommendationIDs = []
             recommendationReplacements = [:]
             loadedScope = scope
+            loadedStorageScope = snapshotScope
             loadManualOrder(scope: scope)
         }
         removedTrackIDs = []
@@ -95,8 +102,8 @@ final class PlaylistContent: ObservableObject {
         // Without an account scope (the profile is still loading, or failed to)
         // there is no snapshot to read or write; the network still answers.
         if let scope, let snapshots {
-            var saved = snapshots.cachedSnapshot(id: playlistID, scope: scope)
-            if saved == nil { saved = await snapshots.load(id: playlistID, scope: scope) }
+            var saved = snapshots.cachedSnapshot(id: playlistID, scope: storageScope(scope))
+            if saved == nil { saved = await snapshots.load(id: playlistID, scope: storageScope(scope)) }
             guard valid(generation, scope: scope) else { return }
             if let saved {
                 let saved = applyingRecommendations(to: saved)
@@ -116,13 +123,13 @@ final class PlaylistContent: ObservableObject {
         if detail == nil, let summary { detail = PlaylistDetail(summary: summary) }
         guard allowNetwork else { return }
         var token: UUID?
-        if let scope, let snapshots {
-            token = await snapshots.beginRefresh(id: playlistID, scope: scope, background: background)
+        if let snapshotScope, let snapshots {
+            token = await snapshots.beginRefresh(id: playlistID, scope: snapshotScope, background: background)
             if token == nil { return }
         }
         defer {
-            if let snapshots, let scope, let token {
-                Task { await snapshots.finishRefresh(id: playlistID, scope: scope, token: token) }
+            if let snapshots, let snapshotScope, let token {
+                Task { await snapshots.finishRefresh(id: playlistID, scope: snapshotScope, token: token) }
             }
         }
         do {
@@ -174,7 +181,7 @@ final class PlaylistContent: ObservableObject {
         if let description { editedDescription = description; detail.description = description }
         if let coverURL { editedCoverURL = coverURL; detail.coverImgUrl = coverURL }
         self.detail = detail
-        try? await snapshots?.updateMetadata(id: playlistID, scope: scope, description: description, coverURL: coverURL)
+        try? await snapshots?.updateMetadata(id: playlistID, scope: storageScope(scope), description: description, coverURL: coverURL)
     }
 
     private func warmLeadingArtwork(_ tracks: [Track], size: Int) async {
@@ -204,6 +211,7 @@ final class PlaylistContent: ObservableObject {
 
     private func valid(_ generation: Int, scope: String?) -> Bool {
         generation == loadGeneration && !Task.isCancelled && scope == accountScope()
+            && loadedStorageScope == scope.map(storageScope)
     }
 
     private func current(_ generation: Int, scope: String?, token: UUID?, background: Bool) async -> Bool {
@@ -211,14 +219,15 @@ final class PlaylistContent: ObservableObject {
         // Each visible caller finishes its own list. The newest refresh alone
         // may save the shared snapshot; superseded background work can stop.
         if background, let snapshots, let scope, let token,
-           !(await snapshots.isCurrent(id: playlistID, scope: scope, token: token)) { return false }
+           !(await snapshots.isCurrent(id: playlistID, scope: storageScope(scope), token: token)) { return false }
         return valid(generation, scope: scope)
     }
 
     private func save(scope: String?, token: UUID?) async {
-        guard let snapshots, let scope, let token, var detail, scope == accountScope(), !Task.isCancelled else { return }
+        guard let snapshots, let scope, let token, var detail, scope == accountScope(),
+              loadedStorageScope == storageScope(scope), !Task.isCancelled else { return }
         detail.tracks = tracks
-        try? await snapshots.save(.init(detail: detail, privileges: privileges), scope: scope, token: token)
+        try? await snapshots.save(.init(detail: detail, privileges: privileges), scope: storageScope(scope), token: token)
     }
 
     private func merge(privileges list: [TrackPrivilege]?, retaining ids: Set<Int>? = nil) {
@@ -232,7 +241,19 @@ final class PlaylistContent: ObservableObject {
         if merged != privileges { privileges = merged }
     }
 
-    private func manualOrderKey(scope: String) -> String { "playlistOrder.\(scope).\(playlistID)" }
+    private func storageScope(_ scope: String) -> String {
+        guard let sourcePlatform else { return scope }
+        let owner: String
+        if sourcePlatform == .netease {
+            owner = AccountStore.shared.activePlatform == .netease ? scope :
+                (SavedNeteaseSession.shared.homeAccountID.map(String.init) ?? "guest")
+        } else {
+            owner = ProviderPlatformOverride.homeScope(for: sourcePlatform)
+        }
+        return "recommend:\(sourcePlatform.rawValue):\(owner)"
+    }
+
+    private func manualOrderKey(scope: String) -> String { "playlistOrder.\(storageScope(scope)).\(playlistID)" }
 
     private func loadManualOrder(scope: String?) {
         manualOrder = scope.flatMap { UserDefaults.standard.array(forKey: manualOrderKey(scope: $0)) as? [Int] } ?? []
@@ -272,7 +293,7 @@ final class PlaylistContent: ObservableObject {
         detail?.trackCount = detail?.trackIds.count ?? 0
         privileges[track.id] = nil
         if let scope = loadedScope, scope == accountScope() {
-            try? await snapshots?.remove(trackID: track.id, playlistID: playlistID, scope: scope)
+            try? await snapshots?.remove(trackID: track.id, playlistID: playlistID, scope: storageScope(scope))
         }
     }
 
@@ -304,7 +325,7 @@ final class PlaylistContent: ObservableObject {
         return Task {
             guard scope == accountScope() else { return }
             try? await snapshots.replaceRecommendation(trackID: rejected.id, with: replacement,
-                                                       playlistID: playlistID, scope: scope)
+                                                       playlistID: playlistID, scope: storageScope(scope))
         }
     }
 }

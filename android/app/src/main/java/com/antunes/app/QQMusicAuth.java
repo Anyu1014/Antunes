@@ -1544,6 +1544,10 @@ final class QQMusicAuth {
 
     /** accountUin 非空时用那个账号自己的 cookies 只读拉取，不切会话、不改激活账号。 */
     JSONObject fetchPlaylistDetail(String dissid, String accountUin) throws Exception {
+        return fetchPlaylistDetail(dissid, accountUin, false);
+    }
+
+    JSONObject fetchPlaylistDetail(String dissid, String accountUin, boolean publicRead) throws Exception {
         String currentUin;
         JSONObject activeCookies;
         String cookieHeader;
@@ -1552,16 +1556,20 @@ final class QQMusicAuth {
             JSONObject rec;
             if (!target.isEmpty()) {
                 rec = findRecord(target);
-                if (rec == null || !hasCredential(rec.optJSONObject("cookies"))) throw new IOException("QQ 音乐账号已失效，请重新登录");
-                currentUin = target;
+                if (rec == null || !hasCredential(rec.optJSONObject("cookies"))) {
+                    if (!publicRead) throw new IOException("QQ 音乐账号已失效，请重新登录");
+                    rec = null;
+                }
+                currentUin = rec != null ? target : "";
             } else {
-                if (!isLoggedIn()) throw new IOException("请先登录 QQ 音乐");
+                if (!publicRead && !isLoggedIn()) throw new IOException("请先登录 QQ 音乐");
                 currentUin = activeUin;
                 rec = findRecord(activeUin);
             }
             activeCookies = rec != null ? rec.optJSONObject("cookies") : null;
             cookieHeader = activeCookies != null ? playlistCookieHeader(activeCookies) : "";
-            if (cookieHeader.isEmpty()) cookieHeader = activeCookies != null ? buildCookieHeader(activeCookies) : cookieHeader();
+            if (cookieHeader.isEmpty()) cookieHeader = activeCookies != null ? buildCookieHeader(activeCookies)
+                : (publicRead ? "uin=0; qqmusic_fromtag=66" : cookieHeader());
         }
         String url = "https://c.y.qq.com/qzone/fcg-bin/fcg_ucc_getcdinfo_byids_cp.fcg?type=1&json=1&utf8=1&onlysong=0&new_format=1&disstid="
             + dissid + "&loginUin=" + (currentUin.isEmpty() ? "0" : currentUin)
@@ -1571,7 +1579,7 @@ final class QQMusicAuth {
         JSONArray cdlist = res != null ? res.optJSONArray("cdlist") : null;
         JSONObject cd = cdlist != null && cdlist.length() > 0 ? cdlist.optJSONObject(0) : null;
         if (cd == null) {
-            return fetchPlaylistDetailViaMusicu(dissid);
+            return fetchPlaylistDetailViaMusicu(dissid, currentUin, activeCookies, cookieHeader);
         }
 
         JSONArray songs = cd.optJSONArray("songlist");
@@ -1585,7 +1593,7 @@ final class QQMusicAuth {
         }
         if (tracks.length() == 0) {
             try {
-                JSONObject fallback = fetchPlaylistDetailViaMusicu(dissid);
+                JSONObject fallback = fetchPlaylistDetailViaMusicu(dissid, currentUin, activeCookies, cookieHeader);
                 if (fallback != null && fallback.getJSONObject("playlist").getJSONArray("tracks").length() > 0) {
                     return fallback;
                 }
@@ -1614,16 +1622,10 @@ final class QQMusicAuth {
         return new JSONObject().put("playlist", playlist);
     }
 
-    private JSONObject fetchPlaylistDetailViaMusicu(String dissid) throws Exception {
+    private JSONObject fetchPlaylistDetailViaMusicu(String dissid, String currentUin, JSONObject activeCookies,
+                                                     String cookieHeader) throws Exception {
         long tid;
         try { tid = Long.parseLong(dissid.trim()); } catch (Exception e) { throw new IOException("QQ 音乐歌单加载失败"); }
-        String currentUin;
-        JSONObject activeCookies;
-        synchronized (this) {
-            currentUin = activeUin;
-            JSONObject rec = findRecord(activeUin);
-            activeCookies = rec != null ? rec.optJSONObject("cookies") : null;
-        }
         JSONObject param = new JSONObject()
             .put("disstid", tid)
             .put("userinfo", 1)
@@ -1638,7 +1640,7 @@ final class QQMusicAuth {
                     .put("module", "music.srfDissInfo.aiDissInfo")
                     .put("method", "uniform_get_Dissinfo")
                     .put("param", param));
-            JSONObject res = postMusicu(payload);
+            JSONObject res = postMusicu(payload, cookieHeader);
             JSONObject req0 = res != null ? res.optJSONObject("req_0") : null;
             data = req0 != null ? req0.optJSONObject("data") : null;
         }
@@ -2543,153 +2545,6 @@ final class QQMusicAuth {
         if (!uin.isEmpty() && !"0".equals(uin)) comm.put("qq", uin);
         if (!authst.isEmpty()) comm.put("authst", authst);
         return comm;
-    }
-
-    private static String extractQQMessageText(JSONObject msg) {
-        if (msg == null) return "";
-        JSONObject meta = msg.optJSONObject("meta_data");
-        if (meta != null) {
-            String content = meta.optString("content", "").trim();
-            if (!content.isEmpty()) return content;
-            String title = meta.optString("title", "").trim();
-            if (!title.isEmpty()) return title;
-        }
-        String tips = msg.optString("tips", "").trim();
-        if (!tips.isEmpty()) return tips;
-        int type = msg.optInt("msg_type", 0);
-        if (type == 2) return "[图片]";
-        if (type == 3) return "[语音]";
-        if (type == 5 || type == 6) return "[视频]";
-        return "[消息]";
-    }
-
-    JSONObject fetchPrivateSessions(int size) throws Exception {
-        if (!isLoggedIn()) throw new IOException("请先登录 QQ 音乐");
-        JSONObject param = new JSONObject()
-            .put("last_id", "")
-            .put("order", 1)
-            .put("size", Math.max(1, Math.min(size, 50)))
-            .put("last_time", 0)
-            .put("from", 0)
-            .put("FansFlag", 1);
-        JSONObject payload = new JSONObject()
-            .put("comm", buildAndroidComm())
-            .put("req_0", new JSONObject()
-                .put("module", "music.privateMsg.PrivateMsgRead")
-                .put("method", "GetSessionList")
-                .put("param", param));
-        JSONObject res = postMusicu(payload);
-        JSONObject req0 = res != null ? res.optJSONObject("req_0") : null;
-        if (req0 == null) throw new IOException("QQ 音乐私信加载失败");
-        int code = req0.optInt("code", -1);
-        JSONObject data = req0.optJSONObject("data");
-        if (code != 0 || data == null) {
-            throw new IOException("QQ 音乐私信接口返回错误 (" + code + ")");
-        }
-        JSONArray sessions = data.optJSONArray("sessions");
-        JSONArray out = new JSONArray();
-        int totalUnread = data.optInt("new_msg_cnt", 0);
-        if (sessions != null) {
-            for (int i = 0; i < sessions.length(); i++) {
-                JSONObject s = sessions.optJSONObject(i);
-                if (s == null) continue;
-                JSONObject user = s.optJSONObject("user");
-                JSONObject newMsg = s.optJSONObject("new_msg");
-                String sessionId = s.optString("session_id", "").trim();
-                String peerUin = user != null ? user.optString("uin", "").trim() : "";
-                if (peerUin.isEmpty() && user != null) peerUin = user.optString("encrypt_uin", "").trim();
-                String nick = user != null ? user.optString("nick", "").trim() : "";
-                if (nick.isEmpty()) nick = "QQ音乐用户";
-                String avatar = user != null ? httpsUrl(user.optString("avatar", "")) : "";
-                int unread = s.optInt("new_msg_cnt", 0);
-                if (unread > 0 && totalUnread == 0) totalUnread += unread;
-                long sortTime = s.optLong("sort_time", newMsg != null ? newMsg.optLong("time", 0L) : 0L);
-                out.put(new JSONObject()
-                    .put("sessionId", sessionId)
-                    .put("userId", peerUin)
-                    .put("nickname", nick)
-                    .put("avatarUrl", avatar)
-                    .put("lastMsg", extractQQMessageText(newMsg))
-                    .put("lastTime", sortTime > 10_000_000_000L ? sortTime : sortTime * 1000L)
-                    .put("unread", unread));
-            }
-        }
-        return new JSONObject()
-            .put("sessions", out)
-            .put("unreadCount", totalUnread);
-    }
-
-    JSONObject fetchPrivateMessages(String sessionId, String userId, int size) throws Exception {
-        if (!isLoggedIn()) throw new IOException("请先登录 QQ 音乐");
-        JSONObject param = new JSONObject()
-            .put("order", 1)
-            .put("size", Math.max(1, Math.min(size, 50)))
-            .put("flag", 0);
-        if (sessionId != null && !sessionId.isEmpty()) param.put("session_id", sessionId);
-        if (userId != null && !userId.isEmpty()) param.put("user_id", userId);
-        JSONObject payload = new JSONObject()
-            .put("comm", buildAndroidComm())
-            .put("req_0", new JSONObject()
-                .put("module", "music.privateMsg.PrivateMsgRead")
-                .put("method", "GetMessage")
-                .put("param", param));
-        JSONObject res = postMusicu(payload);
-        JSONObject req0 = res != null ? res.optJSONObject("req_0") : null;
-        if (req0 == null) throw new IOException("QQ 音乐聊天记录加载失败");
-        int code = req0.optInt("code", -1);
-        JSONObject data = req0.optJSONObject("data");
-        if (code != 0 || data == null) {
-            throw new IOException("QQ 音乐聊天记录接口返回错误 (" + code + ")");
-        }
-        String myUin;
-        synchronized (this) { myUin = activeUin; }
-        JSONArray msgs = data.optJSONArray("messages");
-        JSONArray out = new JSONArray();
-        if (msgs != null) {
-            for (int i = 0; i < msgs.length(); i++) {
-                JSONObject m = msgs.optJSONObject(i);
-                if (m == null) continue;
-                JSONObject from = m.optJSONObject("from_user");
-                String fromUin = from != null ? from.optString("uin", "").trim() : "";
-                long t = m.optLong("time", m.optLong("sort_time", 0L));
-                out.put(new JSONObject()
-                    .put("id", m.optString("id", String.valueOf(i)))
-                    .put("fromUin", fromUin)
-                    .put("isSelf", !myUin.isEmpty() && myUin.equals(fromUin))
-                    .put("text", extractQQMessageText(m))
-                    .put("time", t > 10_000_000_000L ? t : t * 1000L)
-                    .put("sequence", m.optLong("sequence", 0L)));
-            }
-        }
-        return new JSONObject().put("messages", out);
-    }
-
-    JSONObject sendPrivateMessage(String sessionId, String userId, String text) throws Exception {
-        if (!isLoggedIn()) throw new IOException("请先登录 QQ 音乐");
-        if (text == null || text.trim().isEmpty()) throw new IOException("消息内容不能为空");
-        JSONObject param = new JSONObject()
-            .put("last_msg_seq", 0)
-            .put("user_id", userId == null ? "" : userId)
-            .put("entrance", 0)
-            .put("client_key", java.util.UUID.randomUUID().toString())
-            .put("msg_type", 1)
-            .put("meta_data", new JSONObject().put("content", text.trim()))
-            .put("user_input", text.trim())
-            .put("super_msg_flag", 0);
-        if (sessionId != null && !sessionId.isEmpty()) param.put("session_id", sessionId);
-        JSONObject payload = new JSONObject()
-            .put("comm", buildAndroidComm())
-            .put("req_0", new JSONObject()
-                .put("module", "music.privateMsg.PrivateMsgWrite")
-                .put("method", "SendMessageAsync")
-                .put("param", param));
-        JSONObject res = postMusicu(payload);
-        JSONObject req0 = res != null ? res.optJSONObject("req_0") : null;
-        if (req0 == null || req0.optInt("code", -1) != 0) {
-            int code = req0 != null ? req0.optInt("code", -1) : -1;
-            throw new IOException("QQ 音乐私信发送失败 (" + code + ")");
-        }
-        return new JSONObject().put("ok", true);
     }
 
     JSONObject createPlaylist(String name) throws Exception {

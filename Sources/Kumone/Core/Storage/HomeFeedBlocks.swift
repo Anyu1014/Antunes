@@ -79,3 +79,24 @@ enum HomeFeedBlock: String, CaseIterable, Identifiable, Hashable {
         order.filter(blocks.contains).map(\.rawValue).joined(separator: ",")
     }
 }
+
+enum HomeFeedGrouping: String, CaseIterable, Identifiable {
+    case fullScreen, ungrouped, horizontal
+
+    static let storageKey = "homeFeedGrouping"
+    static let legacyHeaderBarKey = "homePlatformHeaderBar"
+
+    var id: Self { self }
+
+    var title: String {
+        switch self {
+        case .fullScreen: "全屏分组"
+        case .ungrouped: "不分组"
+        case .horizontal: "横屏分组"
+        }
+    }
+
+    static func resolved(_ stored: String, legacyHeaderBar: Bool) -> Self {
+        Self(rawValue: stored) ?? (legacyHeaderBar ? .fullScreen : .ungrouped)
+    }
+}

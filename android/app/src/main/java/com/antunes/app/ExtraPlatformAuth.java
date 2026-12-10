@@ -1952,7 +1952,7 @@ final class ExtraPlatformAuth {
     JSONObject fetchQishuiRadioTracks(String id) throws Exception {
         JSONObject out = new JSONObject();
         JSONArray tracks = new JSONArray();
-        String cookie = activeQishuiCookie();
+        String cookie = qishuiCookieFor("qishui");
         if (id == null || id.isEmpty()) throw new IOException("电台标识为空");
         try {
             Map<String, String> pr = new LinkedHashMap<>();
@@ -2912,14 +2912,14 @@ final class ExtraPlatformAuth {
     }
 
     private JSONArray fetchBodianSongPages(String path, Map<String, String> params, String field,
-            boolean signed, int maxItems) throws Exception {
+            boolean signed, int maxItems, JSONObject creds) throws Exception {
         JSONArray tracks = new JSONArray();
         Set<String> seenPages = new HashSet<>();
         int fetched = 0;
         for (int page = 1; fetched < maxItems; page++) {
             params.put("pn", String.valueOf(page));
             params.put("rn", "100");
-            JSONObject response = bodianCall(path, params, null, "GET", signed, false);
+            JSONObject response = bodianCall(path, params, null, "GET", signed, creds);
             JSONObject data = response.optJSONObject("data");
             if (data == null) data = response;
             JSONArray rows = data.optJSONArray("resultList");
@@ -3149,13 +3149,13 @@ final class ExtraPlatformAuth {
             out.put("tracks", tracks);
         } else if ("bodian".equals(p)) {
             if (isToplist) {
-                out.put("tracks", fetchBodianSongPages("/api/service/bang/" + id + "/musics", new LinkedHashMap<>(), "musics", true, 300));
+                out.put("tracks", fetchBodianSongPages("/api/service/bang/" + id + "/musics", new LinkedHashMap<>(), "musics", true, 300, creds));
             } else if (id.startsWith("ai:")) {
                 String[] parts = id.split(":", 3);
                 Map<String, String> pr = new LinkedHashMap<>();
                 pr.put("index", parts.length > 1 ? parts[1] : "0");
                 pr.put("passRecName", parts.length > 2 ? parts[2] : "");
-                JSONObject resp = bodianCall("/api/service/home/aiPlaylistDetail", pr, null, "GET", true, false);
+                JSONObject resp = bodianCall("/api/service/home/aiPlaylistDetail", pr, null, "GET", true, creds);
                 JSONObject d = resp.optJSONObject("data");
                 if (d != null && !d.optString("title").isEmpty()) out.put("name", d.optString("title"));
                 JSONArray tracks = parseBodianTracks(resp);
@@ -3168,7 +3168,7 @@ final class ExtraPlatformAuth {
                     try {
                         Map<String, String> ipr = new LinkedHashMap<>();
                         ipr.put("source", String.valueOf(src));
-                        JSONObject infoResp = bodianCall("/api/service/playlist/info/" + id, ipr, null, "GET", false, false);
+                        JSONObject infoResp = bodianCall("/api/service/playlist/info/" + id, ipr, null, "GET", false, creds);
                         JSONObject d = infoResp.optJSONObject("data");
                         if (d != null && d.length() > 0) {
                             String nm = firstNonEmpty(d.optString("name"), d.optString("title"));
@@ -3184,7 +3184,7 @@ final class ExtraPlatformAuth {
                     try {
                         Map<String, String> mpr = new LinkedHashMap<>();
                         mpr.put("source", String.valueOf(src));
-                        tracks = fetchBodianSongPages("/api/service/playlist/" + id + "/musicList", mpr, "list", false, 2000);
+                        tracks = fetchBodianSongPages("/api/service/playlist/" + id + "/musicList", mpr, "list", false, 2000, creds);
                         if (tracks.length() > 0) break;
                     } catch (Exception ignored) {}
                 }

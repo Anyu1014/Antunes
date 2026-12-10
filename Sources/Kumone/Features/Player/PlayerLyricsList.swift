@@ -134,16 +134,17 @@ struct PlayerLyricsList: View {
     }
 
     /// 颜色固定在视口上下两端，未测到位置时不按整首歌词的行号猜测。
-    private func flowColor(for id: Int) -> Color? {
+    private func flowSlice(for id: Int) -> LyricFlowSlice? {
         guard let top = rowTops[id], viewportHeight > 0 else { return nil }
-        return settings.flowColor(at: Double(min(max(top / viewportHeight, 0), 1)))
+        let progress = Double(min(max(top / viewportHeight, 0), 1))
+        return settings.flowRamp.slice(at: progress)
     }
 
     private func lyricLine(_ line: LyricLine, isActive: Bool) -> some View {
         Button {
             player.seek(to: line.time)
         } label: {
-            VStack(alignment: .leading, spacing: 5) {
+            VStack(alignment: settings.lyricsAlignment.frameAlignment.horizontal, spacing: 5) {
                 if settings.lyricsAnnotation == .romaji, let romaji = line.romaji {
                     Text(romaji)
                         .font(.system(size: isActive ? annotationSize : annotationSize - 2, weight: .medium))
@@ -154,8 +155,9 @@ struct PlayerLyricsList: View {
                     size: isActive ? activeSize : idleSize, weight: isActive ? .bold : .semibold,
                     verbatim: settings.verbatimLyrics,
                     inactiveOpacity: inactiveOpacity,
+                    alignment: settings.lyricsAlignment.nsTextAlignment,
                     highlightColor: highlightColor,
-                    flowColor: settings.lyricsFlowEnabled ? flowColor(for: line.id) : nil
+                    flow: settings.lyricsFlowEnabled ? flowSlice(for: line.id) : nil
                 )
                 if settings.showLyricsTranslation, let translation = line.translation {
                     Text(translation)
@@ -163,11 +165,11 @@ struct PlayerLyricsList: View {
                         .foregroundStyle(secondaryColor.opacity(isActive ? 0.7 : 0.35))
                 }
             }
-            .multilineTextAlignment(.leading)
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .multilineTextAlignment(settings.lyricsAlignment.textAlignment)
+            .frame(maxWidth: .infinity, alignment: settings.lyricsAlignment.frameAlignment)
             .contentShape(Rectangle())
             .opacity(isActive || isUserScrolling ? 1 : idleRowOpacity)
-            .scaleEffect(isActive ? 1.02 : 1, anchor: .leading)
+            .scaleEffect(isActive ? 1.02 : 1, anchor: settings.lyricsAlignment.scaleAnchor)
         }
         .buttonStyle(.plain)
         .animation(.spring(response: 0.4, dampingFraction: 0.8), value: isActive)

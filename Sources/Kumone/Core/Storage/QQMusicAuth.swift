@@ -913,9 +913,14 @@ final class QQMusicAuth: ObservableObject {
         }
     }
 
+    var homeAccountUin: String {
+        if isLoggedIn, !activeUin.isEmpty { return activeUin }
+        return savedPlaybackAccounts().first?.id ?? "0"
+    }
+
     func cachedHomeData() -> (playlists: [PlaylistSummary], charts: [PlaylistSummary], newSongs: [Track], newAlbums: [AlbumSummary], topArtists: [ArtistSummary])? {
-        let scope = activeUin.isEmpty ? "0" : activeUin
-        let file = Self.playlistCacheDir.appendingPathComponent("home-\(scope).json")
+        let scope = homeAccountUin
+        let file = Self.playlistCacheDir.appendingPathComponent("recommend-home-\(scope).json")
         guard let data = try? Data(contentsOf: file),
               let snap = try? JSONDecoder().decode(CachedHomeSnapshot.self, from: data)
         else { return nil }
@@ -925,9 +930,8 @@ final class QQMusicAuth: ObservableObject {
         return (snap.playlists, snap.charts, snap.newSongs.map(\.track), snap.newAlbums, snap.topArtists)
     }
 
-    private func storeCachedHomeData(playlists: [PlaylistSummary], charts: [PlaylistSummary], newSongs: [Track], newAlbums: [AlbumSummary], topArtists: [ArtistSummary]) {
+    private func storeCachedHomeData(playlists: [PlaylistSummary], charts: [PlaylistSummary], newSongs: [Track], newAlbums: [AlbumSummary], topArtists: [ArtistSummary], scope: String) {
         guard !playlists.isEmpty || !charts.isEmpty || !newSongs.isEmpty else { return }
-        let scope = activeUin.isEmpty ? "0" : activeUin
         let entries: [CachedTrackEntry] = newSongs.map { t in
             let meta = trackRegistry[t.id]
             return CachedTrackEntry(track: t, mid: meta?.mid ?? "", mediaMid: meta?.mediaMid ?? "")
@@ -936,7 +940,7 @@ final class QQMusicAuth: ObservableObject {
         let dir = Self.playlistCacheDir
         if let data = try? JSONEncoder().encode(snap) {
             try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-            try? data.write(to: dir.appendingPathComponent("home-\(scope).json"), options: .atomic)
+            try? data.write(to: dir.appendingPathComponent("recommend-home-\(scope).json"), options: .atomic)
         }
     }
 
@@ -995,11 +999,12 @@ final class QQMusicAuth: ObservableObject {
         persistTrackRegistry()
     }
 
-    func fetchPlaylistDetail(dissid: String) async throws -> PlaylistDetail {
-        guard isLoggedIn else { throw AuthError.accountNotFound }
-        let currentUin = activeUin.isEmpty ? "0" : activeUin
-        let activeCookies = records.first(where: { $0.uin == activeUin })?.cookies ?? [:]
-        let header = Self.playlistCookieHeader(activeCookies).isEmpty ? cookieHeader : Self.playlistCookieHeader(activeCookies)
+    func fetchPlaylistDetail(dissid: String, publicRead: Bool = false) async throws -> PlaylistDetail {
+        guard publicRead || isLoggedIn else { throw AuthError.accountNotFound }
+        let currentUin = publicRead ? homeAccountUin : activeUin
+        let activeCookies = records.first(where: { $0.uin == currentUin })?.cookies ?? [:]
+        let playlistCookie = Self.playlistCookieHeader(activeCookies)
+        let header = playlistCookie.isEmpty ? (publicRead ? effectiveCookieHeader : cookieHeader) : playlistCookie
         let bust = Int(Date().timeIntervalSince1970 * 1000)
         let urlString = "https://c.y.qq.com/qzone/fcg-bin/fcg_ucc_getcdinfo_byids_cp.fcg?type=1&json=1&utf8=1&onlysong=0&new_format=1&disstid=\(dissid)&loginUin=\(currentUin)&hostUin=0&format=json&inCharset=utf8&outCharset=utf-8&notice=0&platform=yqq.json&needNewCode=0&_=\(bust)"
         if let root = await Self.httpGetJSON(urlString, cookieHeader: header, referer: "https://y.qq.com/n/yqq/playlist"),
@@ -1011,28 +1016,29 @@ final class QQMusicAuth: ObservableObject {
             let result = songs.enumerated().compactMap { decodeQQTrack($0.element, fallbackIndex: $0.offset) }
             if !result.isEmpty {
                 let detail = PlaylistDetail(tracks: result, playCount: playCount, description: desc)
-                storePlaylistDetailCache(id: dissid, detail: detail)
+                if !publicRead { storePlaylistDetailCache(id: dissid, detail: detail) }
                 return detail
             }
         }
-        let fallback = await fetchPlaylistDetailViaMusicu(dissid: dissid)
-        if !fallback.tracks.isEmpty { storePlaylistDetailCache(id: dissid, detail: fallback) }
+        let fallback = await fetchPlaylistDetailViaMusicu(dissid: dissid, uin: currentUin,
+                                                         cookies: activeCookies, header: header)
+        if !publicRead, !fallback.tracks.isEmpty { storePlaylistDetailCache(id: dissid, detail: fallback) }
         return fallback
     }
 
-    private func fetchPlaylistDetailViaMusicu(dissid: String) async -> PlaylistDetail {
+    private func fetchPlaylistDetailViaMusicu(dissid: String, uin: String, cookies: [String: String],
+                                             header: String) async -> PlaylistDetail {
         guard let tid = Int64(dissid.trimmingCharacters(in: .whitespacesAndNewlines)) else {
             return PlaylistDetail(tracks: [], playCount: 0, description: "")
         }
         let param: [String: Any] = ["disstid": tid, "userinfo": 1, "tag": 1, "song_begin": 0, "song_num": 500]
-        let activeCookies = records.first(where: { $0.uin == activeUin })?.cookies ?? [:]
         let data: [String: Any]?
         if let appData = await Self.postAppMusicu(
             module: "music.srfDissInfo.aiDissInfo",
             method: "uniform_get_Dissinfo",
             param: param,
-            uin: activeUin.isEmpty ? "0" : activeUin,
-            cookies: activeCookies
+            uin: uin.isEmpty ? "0" : uin,
+            cookies: cookies
         ) {
             data = appData
         } else if let res = await postMusicu([
@@ -1042,7 +1048,7 @@ final class QQMusicAuth: ObservableObject {
                 "method": "uniform_get_Dissinfo",
                 "param": param,
             ],
-        ]), let req0 = res["req_0"] as? [String: Any] {
+        ], cookieOverride: header), let req0 = res["req_0"] as? [String: Any] {
             data = req0["data"] as? [String: Any]
         } else {
             data = nil
@@ -1389,6 +1395,7 @@ final class QQMusicAuth: ObservableObject {
     }
 
     func fetchHomeData() async -> (playlists: [PlaylistSummary], charts: [PlaylistSummary], newSongs: [Track], newAlbums: [AlbumSummary], topArtists: [ArtistSummary]) {
+        let scope = homeAccountUin
         async let playlistsTask = fetchDissByTag(categoryId: 10000000, sortId: 5, sin: 0, ein: 15)
         async let chartsTask = fetchTopLists()
         async let muTask = postMusicu([
@@ -1440,7 +1447,9 @@ final class QQMusicAuth: ObservableObject {
                 )
             }
         }
-        storeCachedHomeData(playlists: playlists, charts: charts, newSongs: songs, newAlbums: newAlbums, topArtists: topArtists)
+        if scope == homeAccountUin {
+            storeCachedHomeData(playlists: playlists, charts: charts, newSongs: songs, newAlbums: newAlbums, topArtists: topArtists, scope: scope)
+        }
         return (playlists, charts, songs, newAlbums, topArtists)
     }
 
@@ -2499,25 +2508,6 @@ final class QQMusicAuth: ObservableObject {
         return ""
     }
 
-    struct PrivateSessionItem: Identifiable, Sendable, Hashable {
-        let id: String
-        let sessionId: String
-        let userId: String
-        let nickname: String
-        let avatarURL: String
-        let lastMsg: String
-        let lastTime: Int64
-        let unread: Int
-    }
-
-    struct PrivateMessageItem: Identifiable, Sendable, Hashable {
-        let id: String
-        let fromUin: String
-        let isSelf: Bool
-        let text: String
-        let time: Int64
-    }
-
     private func androidComm() -> [String: Any] {
         var authst = ""
         var lt = 2
@@ -2539,142 +2529,6 @@ final class QQMusicAuth: ObservableObject {
         if !activeUin.isEmpty && activeUin != "0" { comm["qq"] = activeUin }
         if !authst.isEmpty { comm["authst"] = authst }
         return comm
-    }
-
-    private static func extractMessageText(_ msg: [String: Any]?) -> String {
-        guard let msg else { return "" }
-        if let meta = msg["meta_data"] as? [String: Any] {
-            let content = (meta["content"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            if !content.isEmpty { return content }
-            let title = (meta["title"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            if !title.isEmpty { return title }
-        }
-        let tips = (msg["tips"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        if !tips.isEmpty { return tips }
-        let msgType = msg["msg_type"] as? Int ?? 0
-        if msgType == 2 { return "[图片]" }
-        if msgType == 3 { return "[语音]" }
-        if msgType == 5 || msgType == 6 { return "[视频]" }
-        return "[消息]"
-    }
-
-    func fetchPrivateSessions(size: Int = 30) async throws -> [PrivateSessionItem] {
-        guard isLoggedIn else { throw AuthError.missingCredential(fromWeb: false) }
-        let payload: [String: Any] = [
-            "comm": androidComm(),
-            "req_0": [
-                "module": "music.privateMsg.PrivateMsgRead",
-                "method": "GetSessionList",
-                "param": [
-                    "last_id": "",
-                    "order": 1,
-                    "size": max(1, min(size, 50)),
-                    "last_time": 0,
-                    "from": 0,
-                    "FansFlag": 1,
-                ],
-            ],
-        ]
-        guard let res = await postMusicu(payload),
-              let req0 = res["req_0"] as? [String: Any],
-              (req0["code"] as? Int ?? -1) == 0,
-              let data = req0["data"] as? [String: Any]
-        else {
-            throw NSError(domain: "QQMusicAuth", code: -1, userInfo: [NSLocalizedDescriptionKey: "QQ 音乐私信加载失败"])
-        }
-        let sessions = data["sessions"] as? [[String: Any]] ?? []
-        return sessions.enumerated().map { idx, s in
-            let user = s["user"] as? [String: Any]
-            let newMsg = s["new_msg"] as? [String: Any]
-            let sessionId = Self.stringValue(s["session_id"])
-            var peerUin = Self.stringValue(user?["uin"])
-            if peerUin.isEmpty { peerUin = Self.stringValue(user?["encrypt_uin"]) }
-            let nickRaw = (user?["nick"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            let nick = nickRaw.isEmpty ? "QQ音乐用户" : nickRaw
-            let avatar = Self.httpsURL(user?["avatar"] as? String ?? "")
-            let unread = s["new_msg_cnt"] as? Int ?? 0
-            let rawTime = (s["sort_time"] as? Int64) ?? Int64(s["sort_time"] as? Int ?? (newMsg?["time"] as? Int ?? 0))
-            let ts = rawTime > 10_000_000_000 ? rawTime : rawTime * 1000
-            return PrivateSessionItem(
-                id: sessionId.isEmpty ? "\(peerUin)-\(idx)" : sessionId,
-                sessionId: sessionId,
-                userId: peerUin,
-                nickname: nick,
-                avatarURL: avatar,
-                lastMsg: Self.extractMessageText(newMsg),
-                lastTime: ts,
-                unread: unread
-            )
-        }
-    }
-
-    func fetchPrivateMessages(sessionId: String, userId: String, size: Int = 50) async throws -> [PrivateMessageItem] {
-        guard isLoggedIn else { throw AuthError.missingCredential(fromWeb: false) }
-        var param: [String: Any] = ["order": 1, "size": max(1, min(size, 50)), "flag": 0]
-        if !sessionId.isEmpty { param["session_id"] = sessionId }
-        if !userId.isEmpty { param["user_id"] = userId }
-        let payload: [String: Any] = [
-            "comm": androidComm(),
-            "req_0": [
-                "module": "music.privateMsg.PrivateMsgRead",
-                "method": "GetMessage",
-                "param": param,
-            ],
-        ]
-        guard let res = await postMusicu(payload),
-              let req0 = res["req_0"] as? [String: Any],
-              (req0["code"] as? Int ?? -1) == 0,
-              let data = req0["data"] as? [String: Any]
-        else {
-            throw NSError(domain: "QQMusicAuth", code: -1, userInfo: [NSLocalizedDescriptionKey: "QQ 音乐聊天记录加载失败"])
-        }
-        let myUin = activeUin
-        let msgs = data["messages"] as? [[String: Any]] ?? []
-        return msgs.enumerated().map { idx, m in
-            let from = m["from_user"] as? [String: Any]
-            let fromUin = Self.stringValue(from?["uin"])
-            let rawTime = (m["time"] as? Int64) ?? Int64(m["time"] as? Int ?? (m["sort_time"] as? Int ?? 0))
-            let ts = rawTime > 10_000_000_000 ? rawTime : rawTime * 1000
-            let msgId = Self.stringValue(m["id"])
-            return PrivateMessageItem(
-                id: msgId.isEmpty ? "\(idx)-\(ts)" : msgId,
-                fromUin: fromUin,
-                isSelf: !myUin.isEmpty && myUin == fromUin,
-                text: Self.extractMessageText(m),
-                time: ts
-            )
-        }.sorted { $0.time < $1.time }
-    }
-
-    func sendPrivateMessage(sessionId: String, userId: String, text: String) async throws {
-        guard isLoggedIn else { throw AuthError.missingCredential(fromWeb: false) }
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        var param: [String: Any] = [
-            "last_msg_seq": 0,
-            "user_id": userId,
-            "entrance": 0,
-            "client_key": UUID().uuidString,
-            "msg_type": 1,
-            "meta_data": ["content": trimmed],
-            "user_input": trimmed,
-            "super_msg_flag": 0,
-        ]
-        if !sessionId.isEmpty { param["session_id"] = sessionId }
-        let payload: [String: Any] = [
-            "comm": androidComm(),
-            "req_0": [
-                "module": "music.privateMsg.PrivateMsgWrite",
-                "method": "SendMessageAsync",
-                "param": param,
-            ],
-        ]
-        guard let res = await postMusicu(payload),
-              let req0 = res["req_0"] as? [String: Any],
-              (req0["code"] as? Int ?? -1) == 0
-        else {
-            throw NSError(domain: "QQMusicAuth", code: -1, userInfo: [NSLocalizedDescriptionKey: "QQ 音乐私信发送失败"])
-        }
     }
 
     func createPlaylist(name: String) async throws -> (id: String, dirid: Int) {

@@ -42,6 +42,15 @@ final class CustomAudioFiles {
         }
     }
 
+    /** 只查已有文件：命中返回租约，未命中返回 null（不触发任何取链/下载）。 */
+    Lease lookup(Key key) {
+        synchronized (recent) {
+            Entry old = recent.get(key);
+            if (old == null || !old.audio.file().isFile()) return null;
+            return new Lease(old);
+        }
+    }
+
     Lease acquire(Key key, boolean replace, Fetch fetch) throws Exception {
         synchronized (stripes[Math.floorMod(key.hashCode(), stripes.length)]) {
             synchronized (recent) {

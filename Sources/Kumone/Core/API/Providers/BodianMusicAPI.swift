@@ -178,7 +178,7 @@ final class BodianMusicAPI {
                  method: String = "GET", signed: Bool = false, anonymous: Bool = false,
                  lyric: Bool = false, account: [String: String]? = nil, platform: String? = nil) throws -> URLRequest {
         guard path.hasPrefix("/"), !path.contains("..") else { throw BodianError.invalidResponse }
-        let account = anonymous ? nil : (account ?? (isLoggedIn ? credentials : nil))
+        let account = anonymous ? nil : (account ?? ProviderPlatformOverride.homeCredentials(for: .bodian) ?? (isLoggedIn ? credentials : nil))
         var query = params + [("uid", account?["userid"] ?? "-1"), ("token", account?["token"] ?? "")]
         var bodyText = ""
         if let body, method != "GET" {
@@ -208,16 +208,16 @@ final class BodianMusicAPI {
     func call(_ path: String, params: [(String, String)] = [], body: [String: Any]? = nil, method: String = "GET",
               signed: Bool = false, anonymous: Bool = false, lyric: Bool = false,
               account: [String: String]? = nil, platform: String? = nil) async throws -> [String: Any] {
-        let used = anonymous ? nil : (account ?? (isLoggedIn ? credentials : nil))
+        let used = anonymous ? nil : (account ?? ProviderPlatformOverride.homeCredentials(for: .bodian) ?? (isLoggedIn ? credentials : nil))
         let request = try request(path, params: params, body: body, method: method, signed: signed,
                                   anonymous: anonymous, lyric: lyric, account: used, platform: platform)
         let (data, response) = try await send(request)
         guard let http = response as? HTTPURLResponse else { throw BodianError.invalidResponse }
-        if http.statusCode == 401 { if account == nil { expire(used) }; throw BodianError.authRequired }
+        if http.statusCode == 401 { if account == nil, ProviderPlatformOverride.homeCredentials(for: .bodian) == nil { expire(used) }; throw BodianError.authRequired }
         guard (200..<300).contains(http.statusCode) else { throw ProviderRequestError.httpStatus(http.statusCode, "") }
         guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { throw BodianError.invalidResponse }
         do { try Self.check(json) }
-        catch BodianError.authRequired { if account == nil { expire(used) }; throw BodianError.authRequired }
+        catch BodianError.authRequired { if account == nil, ProviderPlatformOverride.homeCredentials(for: .bodian) == nil { expire(used) }; throw BodianError.authRequired }
         return json
     }
 

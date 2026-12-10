@@ -3,6 +3,8 @@ import SwiftUI
 /// 「关于」页：图标、名字、一句话介绍、作者与当前版本，尾部是移植说明与许可。
 /// 对应安卓端 `openAbout()` 的那一页；两端保持同样的信息层级。
 struct AboutView: View {
+    @State private var showsDisclaimer = false
+
     private var version: String {
         let short = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "dev"
         guard let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String, !build.isEmpty else {
@@ -36,7 +38,14 @@ struct AboutView: View {
                     Divider().padding(.leading, 46)
                     infoRow(icon: "info.circle", title: "当前版本", value: version)
                     Divider().padding(.leading, 46)
+                    linkRow(icon: "bubble.left.and.bubble.right",
+                            title: "交流群", value: "Telegram", url: AboutView.communityURL)
+                    Divider().padding(.leading, 46)
                     linkRow(icon: "link", title: "仓库", value: "Anyu1014/Antunes", url: AboutView.repositoryURL)
+                    Divider().padding(.leading, 46)
+                    actionRow(icon: "exclamationmark.shield", title: "查看完整免责声明") {
+                        showsDisclaimer = true
+                    }
                 }
                 .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
 
@@ -53,9 +62,34 @@ struct AboutView: View {
         }
         .navigationTitle("关于")
         .compatInlineNavigationTitle()
+        .sheet(isPresented: $showsDisclaimer) {
+            DisclaimerView()
+        }
     }
 
     static let repositoryURL = URL(string: "https://github.com/Anyu1014/Antunes")!
+    static let communityURL = URL(string: "https://t.me/+uQ0220lWShpjYTE1")!
+
+    private func actionRow(icon: String, title: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 12) {
+                Image(systemName: icon)
+                    .font(.system(size: 17, weight: .regular))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 22)
+                Text(title)
+                    .foregroundStyle(.primary)
+                Spacer(minLength: 8)
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.tertiary)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 13)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
 
     private func linkRow(icon: String, title: String, value: String, url: URL) -> some View {
         Button {

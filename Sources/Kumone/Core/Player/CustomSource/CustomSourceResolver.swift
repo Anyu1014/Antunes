@@ -100,7 +100,9 @@ enum CustomSourceResolver {
         var id: String { "\(sourceID)|\(platform)|\(token)" }
 
         var menuOption: MenuOption {
-            MenuOption(sourceID: sourceID, sourceName: sourceName, platform: platform, token: token, quality: quality)
+            MenuOption(sourceID: sourceID, sourceName: sourceName, platform: platform, token: token,
+                       quality: quality, byteCount: byteCount > 0 ? byteCount : nil,
+                       format: format.rawValue.uppercased())
         }
     }
 
@@ -111,6 +113,9 @@ enum CustomSourceResolver {
         let token: String
         let quality: AudioQuality
         var previous: Bool? = nil
+        /// 这一档文件的字节数与容器格式；老缓存里没有这两项时按 nil 显示。
+        var byteCount: Int64? = nil
+        var format: String? = nil
         var id: String { "\(sourceID)|\(platform)|\(token)" }
         var requestedTier: AudioQuality {
             CustomSourceResolver.queryTier(for: token) ?? (quality == .higher ? .exhigh : quality)
@@ -242,24 +247,33 @@ enum CustomSourceResolver {
     }
 
     /// Query each declared tier without the normal playback quality fallback.
-    static func availableQualities(track: Track, ceiling: AudioQuality? = nil) async -> [Candidate] {
-        await scanCandidates(track: track, ceiling: ceiling, stopAtExact: ceiling != nil)
+    /// `onCandidate` 在每一行通过验证的瞬间回调，播放链路用它做到「命中即播」：起播不必等整轮扫描结束。
+    static func availableQualities(track: Track, ceiling: AudioQuality? = nil,
+                                    firstFoundOnly: Bool = false,
+                                    onCandidate: (@MainActor @Sendable (Candidate) -> Void)? = nil) async -> [Candidate] {
+        await scanCandidates(track: track, ceiling: ceiling, stopAtExact: ceiling != nil && !firstFoundOnly,
+                             firstFoundOnly: firstFoundOnly, onCandidate: onCandidate)
     }
 
     private static func scanCandidates(track: Track, ceiling: AudioQuality?, stopAtExact: Bool,
-                                       onVerified: (@MainActor @Sendable (MenuOption) -> Void)? = nil) async -> [Candidate] {
+                                       firstFoundOnly: Bool = false,
+                                       onVerified: (@MainActor @Sendable (MenuOption) -> Void)? = nil,
+                                       onCandidate: (@MainActor @Sendable (Candidate) -> Void)? = nil) async -> [Candidate] {
         let scripts = await MainActor.run { CustomSourceStore.shared.enabledSources.map { (id: $0.id, name: $0.name) } }
         let (origin, key) = await lookupContext(track)
         let probeScript: @Sendable ((id: String, name: String)) async -> [Candidate] = { script in
             guard !Task.isCancelled,
                   let (runtime, capabilities) = try? await CustomSourceStore.shared.runtime(for: script.id) else { return [] }
             let platforms = candidatePlatforms(for: origin, declared: capabilities)
+            // 与 Android 的 `scanVerified` 同一套提前返回：`firstFoundOnly` 时第一个有结果的平台到手就收工，
+            // 不再 join 其余平台；`stopAtExact` 时按档位精确命中才收工。
             return await orderedPlatformResults(platforms, stop: { row in
                 stopAtExact && row.selectionTier.qualityRank == ceiling?.qualityRank
-            }) { platform in
+            }, stopOnFirstNonEmpty: firstFoundOnly) { platform in
                 await probePlatform(platform, track: track, origin: origin, key: key, runtime: runtime,
                                     declared: capabilities[platform] ?? [], sourceID: script.id, sourceName: script.name,
-                                    ceiling: ceiling, stopAtExact: stopAtExact, onVerified: onVerified)
+                                    ceiling: ceiling, stopAtExact: stopAtExact, firstFoundOnly: firstFoundOnly,
+                                    onVerified: onVerified, onCandidate: onCandidate)
             }
         }
         var qualities: [Candidate] = []
@@ -269,6 +283,8 @@ enum CustomSourceResolver {
             for script in scripts {
                 let rows = await probeScript(script)
                 qualities.append(contentsOf: rows)
+                // 每个脚本只探到第一个成功的平台为止（与 Coda 的 firstFoundOnly 一致）。
+                if firstFoundOnly, !rows.isEmpty { break }
                 if stopAtExact, let ceiling, rows.last?.selectionTier.qualityRank == ceiling.qualityRank { break }
             }
         }
@@ -281,7 +297,7 @@ enum CustomSourceResolver {
     }
 
     private static func orderedPlatformResults<Input: Sendable, Row: Sendable>(
-        _ inputs: [Input], stop: @Sendable (Row) -> Bool,
+        _ inputs: [Input], stop: @Sendable (Row) -> Bool, stopOnFirstNonEmpty: Bool = false,
         probe: @escaping @Sendable (Input) async -> [Row]
     ) async -> [Row] {
         await withTaskGroup(of: (Int, [Row]).self) { group in
@@ -294,6 +310,12 @@ enum CustomSourceResolver {
             var result: [Row] = []
             for await (index, rows) in group {
                 if Task.isCancelled { group.cancelAll(); break }
+                // 先到先得：不等配置顺序里更靠前的平台，第一个非空结果到手就收工（对齐 Android `take()`）。
+                if stopOnFirstNonEmpty, !rows.isEmpty {
+                    group.cancelAll()
+                    result.append(contentsOf: rows)
+                    return result
+                }
                 ready[index] = rows
                 while let batch = ready.removeValue(forKey: next) {
                     result.append(contentsOf: batch)
@@ -310,7 +332,9 @@ enum CustomSourceResolver {
 
     private static func probePlatform(_ platform: String, track: Track, origin: MusicPlatform, key: LookupKey?, runtime: LXScriptRuntime,
                                       declared: [String], sourceID: String, sourceName: String, ceiling: AudioQuality?,
-                                      stopAtExact: Bool, onVerified: (@MainActor @Sendable (MenuOption) -> Void)?) async -> [Candidate] {
+                                      stopAtExact: Bool, firstFoundOnly: Bool,
+                                      onVerified: (@MainActor @Sendable (MenuOption) -> Void)?,
+                                      onCandidate: (@MainActor @Sendable (Candidate) -> Void)? = nil) async -> [Candidate] {
         guard !Task.isCancelled, let info = try? await catalogMusicInfo(platform: platform, track: track, origin: origin, key: key) else { return [] }
         let known = tokenOrder.reversed().compactMap { key in declared.first { $0.lowercased() == key } }
         var rows: [Candidate] = []
@@ -341,16 +365,47 @@ enum CustomSourceResolver {
                                 quality: quality, selectionTier: selection, stream: stream, format: format,
                                 byteCount: Int64(file.byteCount ?? 0))
             rows.append(row)
-            if let onVerified, !Task.isCancelled, await lookupContext(track).1 == key {
-                await onVerified(row.menuOption)
+            rememberStream(stream, key: streamKey(track: track, sourceID: sourceID, platform: platform, token: token))
+            if onVerified != nil || onCandidate != nil, !Task.isCancelled, await lookupContext(track).1 == key {
+                // 先给播放链路：命中这一行就够起播，扫描随后继续但不再切播。
+                await onCandidate?(row)
+                if let onVerified { await onVerified(row.menuOption) }
             }
+            // 播放链路只要拿到本平台最高可用档就停，剩下的档位不再向脚本要地址。
+            if firstFoundOnly { break }
             if stopAtExact, selection.qualityRank == ceiling?.qualityRank { break }
         }
         return rows
     }
 
+    /// 刚探测通过的流：面板点选时直接复用，省掉二次取链 + 二次探测（慢，且易撞配额/链接过期）。
+    private static let verifiedLock = NSLock()
+    private static var verifiedStreams: [String: (stream: ResolvedStream, at: Date)] = [:]
+    private static let verifiedTTL: TimeInterval = 180
+
+    static func streamKey(track: Track, sourceID: String, platform: String, token: String) -> String {
+        "\(track.id)|\(sourceID)|\(platform)|\(token.lowercased())"
+    }
+
+    static func rememberStream(_ stream: ResolvedStream, key: String) {
+        verifiedLock.lock()
+        verifiedStreams[key] = (stream, Date())
+        if verifiedStreams.count > 500 {
+            let cutoff = Date().addingTimeInterval(-verifiedTTL)
+            verifiedStreams = verifiedStreams.filter { $0.value.at > cutoff }
+        }
+        verifiedLock.unlock()
+    }
+
+    static func verifiedStream(key: String) -> ResolvedStream? {
+        verifiedLock.lock()
+        defer { verifiedLock.unlock() }
+        guard let hit = verifiedStreams[key], Date().timeIntervalSince(hit.at) < verifiedTTL else { return nil }
+        return hit.stream
+    }
+
     static func bestAvailable(track: Track, upTo quality: AudioQuality) async -> Candidate? {
-        let results = await availableQualities(track: track, ceiling: quality)
+        let results = await availableQualities(track: track, ceiling: quality, firstFoundOnly: true)
         return results.max { $0.selectionTier.qualityRank < $1.selectionTier.qualityRank }
     }
 
@@ -478,7 +533,10 @@ enum CustomSourceResolver {
 
     static func resolve(track: Track, candidate: MenuOption) async -> ResolvedStream? {
         let enabled = await MainActor.run { CustomSourceStore.shared.enabledSources.contains { $0.id == candidate.sourceID } }
-        guard enabled, let (runtime, capabilities) = try? await CustomSourceStore.shared.runtime(for: candidate.sourceID),
+        guard enabled else { return nil }
+        if let hit = verifiedStream(key: streamKey(track: track, sourceID: candidate.sourceID,
+                                                   platform: candidate.platform, token: candidate.token)) { return hit }
+        guard let (runtime, capabilities) = try? await CustomSourceStore.shared.runtime(for: candidate.sourceID),
               capabilities[candidate.platform] != nil else { return nil }
         let (origin, key) = await lookupContext(track)
         guard candidatePlatforms(for: origin, declared: capabilities).contains(candidate.platform),
@@ -491,7 +549,10 @@ enum CustomSourceResolver {
         if let key {
             guard await lookupContext(track).1 == key else { return nil }
             let verified = MenuOption(sourceID: candidate.sourceID, sourceName: candidate.sourceName,
-                                      platform: candidate.platform, token: candidate.token, quality: quality)
+                                      platform: candidate.platform, token: candidate.token, quality: quality,
+                                      byteCount: file.byteCount.flatMap { $0 > 0 ? Int64($0) : nil },
+                                      format: (file.isFLAC ? OfflineAudioFormat.flac
+                                              : file.isMP4 ? .m4a : .mp3).rawValue.uppercased())
             await history.keepOptions([verified], for: key)
         }
         return ResolvedStream(url: url, quality: quality.rawValue, scriptName: candidate.sourceName,

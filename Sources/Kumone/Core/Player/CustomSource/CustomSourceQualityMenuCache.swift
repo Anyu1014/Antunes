@@ -6,7 +6,7 @@ final class CustomSourceQualityMenuCache {
     typealias Option = CustomSourceResolver.MenuOption
 
     static let shared = CustomSourceQualityMenuCache(
-        fileURL: KumoneDirectories.caches("CustomSources").appendingPathComponent("quality-menu-v1.json"))
+        fileURL: KumoneDirectories.caches("CustomSources").appendingPathComponent("quality-menu-v2.json"))
 
     private struct Entry: Codable {
         let rows: [Option]
@@ -24,10 +24,14 @@ final class CustomSourceQualityMenuCache {
 
     func rows(for key: String) -> [Option] { entries[key]?.rows ?? [] }
 
+    /// 面板只在没有记录时扫一次：扫一次就是一次全平台全档位的脚本请求，重复扫会打满音源的分钟配额。
+    /// 换歌 / 换账号 / 换音源都会换 key，所以旧记录不会串到别的曲目上。
+    /// 上次扫到空结果时留 60 秒冷却，失败后连点面板不会连环重试。
     func needsRefresh(_ key: String, now: Date = Date()) -> Bool {
         guard let entry = entries[key] else { return true }
+        guard entry.rows.isEmpty else { return false }
         let age = now.timeIntervalSince(entry.updatedAt)
-        return age < 0 || age >= 30
+        return age < 0 || age >= 60
     }
 
     func refresh(_ key: String, load: @escaping @MainActor () async -> [Option]) async -> [Option] {
@@ -36,8 +40,6 @@ final class CustomSourceQualityMenuCache {
         let task = Task { @MainActor in
             defer { inFlight[key] = nil }
             let rows = await load()
-            // An empty scan can also be a network failure; keep the last good list.
-            guard !rows.isEmpty else { return rows }
             entries[key] = Entry(rows: rows, updatedAt: Date())
             if entries.count > 200, let oldest = entries.min(by: { $0.value.updatedAt < $1.value.updatedAt })?.key {
                 entries[oldest] = nil

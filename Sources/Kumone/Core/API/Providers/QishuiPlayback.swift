@@ -331,7 +331,11 @@ extension QishuiMusicAPI {
     }
 
     func signedPCPost(path: String, payload: [String: Any]) async throws -> [String: Any] {
-        guard isLoggedIn else { throw QishuiError.expiredLogin }
+        if let scoped = ProviderPlatformOverride.homeCredentials(for: .qishui) {
+            guard !scoped.isEmpty else { throw QishuiError.expiredLogin }
+        } else {
+            guard isLoggedIn else { throw QishuiError.expiredLogin }
+        }
         return try await signedPCRequest(path: path, payload: payload)
     }
 
@@ -339,7 +343,12 @@ extension QishuiMusicAPI {
     /// anonymous callers (search) use it too, since upstream now drops unsigned search
     /// requests with an empty 200 body.
     func signedPCRequest(path: String, parameters: [String: String] = [:], payload: [String: Any]? = nil) async throws -> [String: Any] {
-        let account = credentials
+        let scoped = ProviderPlatformOverride.homeCredentials(for: .qishui)
+        let account = scoped ?? credentials
+        func sessionIsCurrent() -> Bool {
+            if let scoped { return ProviderPlatformOverride.isCurrentHomeAccount(for: .qishui, credentials: scoped) }
+            return isCurrentSession(account)
+        }
         let timestamp = Int64(now().timeIntervalSince1970 * 1000)
         let device = String(timestamp)
         let query = [
@@ -395,14 +404,14 @@ extension QishuiMusicAPI {
             }
         }
         try Task.checkCancellation()
-        guard isCurrentSession(account) else { throw CancellationError() }
+        guard sessionIsCurrent() else { throw CancellationError() }
         var request = URLRequest(url: components.url!)
         request.httpMethod = method
         request.httpBody = bytes
         request.allHTTPHeaderFields = headers
         let (data, response) = try await session.data(for: request, delegate: QishuiNoRedirect())
         try Task.checkCancellation()
-        guard isCurrentSession(account) else { throw CancellationError() }
+        guard sessionIsCurrent() else { throw CancellationError() }
         guard let status = (response as? HTTPURLResponse)?.statusCode, (200..<300).contains(status),
               !data.isEmpty else { throw QishuiError.signerFailed }
         guard let body = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { throw QishuiError.invalidResponse }

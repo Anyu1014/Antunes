@@ -3,40 +3,17 @@ import SwiftUI
 /// 私信 — 会话列表；接口照搬备用源码 MeloX（`/msg/private/users`）。
 struct MessagesView: View {
     @EnvironmentObject private var account: AccountStore
-    @ObservedObject private var qqAuth = QQMusicAuth.shared
 
     @State private var loadedAccountID: Int?
     @State private var loadID = UUID()
     @State private var conversations: [PrivateConversation] = []
-    @State private var qqSessions: [QQMusicAuth.PrivateSessionItem] = []
     @State private var isLoading = true
     @State private var errorMessage: String?
 
     var body: some View {
-        let isQQ = !account.hasAuthCookie && qqAuth.isLoggedIn
         let currentUserID = account.authenticatedAccountID
         List {
-            if isQQ {
-                if let errorMessage {
-                    Text(errorMessage).font(.footnote).foregroundStyle(.secondary)
-                }
-                if isLoading, qqSessions.isEmpty {
-                    ProgressView().frame(maxWidth: .infinity, minHeight: 220)
-                } else if qqSessions.isEmpty {
-                    EmptyStateView(icon: "bubble.left.and.bubble.right",
-                                   title: "还没有私信",
-                                   subtitle: "和好友在 QQ 音乐里聊过天后，会话会出现在这里。")
-                        .frame(minHeight: 260)
-                } else {
-                    ForEach(qqSessions) { session in
-                        NavigationLink {
-                            QQChatView(session: session)
-                        } label: {
-                            qqRow(session)
-                        }
-                    }
-                }
-            } else if currentUserID == nil || currentUserID != loadedAccountID {
+            if currentUserID == nil || currentUserID != loadedAccountID {
                 if account.hasAuthCookie, currentUserID != nil {
                     ProgressView().frame(maxWidth: .infinity, minHeight: 220)
                 } else {
@@ -69,55 +46,11 @@ struct MessagesView: View {
         .safeAreaInset(edge: .bottom, spacing: 0) { PlayerClearanceSpacer() }
         .navigationTitle("私信")
         .compatInlineNavigationTitle()
-        .task(id: isQQ ? "qq:\(qqAuth.uin)" : "ne:\(currentUserID ?? 0)") {
-            if isQQ { await loadQQ() } else { await load(ownerID: currentUserID) }
+        .task(id: currentUserID ?? 0) {
+            await load(ownerID: currentUserID)
         }
         .refreshable {
-            if isQQ { await loadQQ() } else { await load(ownerID: currentUserID) }
-        }
-    }
-
-    private func qqRow(_ session: QQMusicAuth.PrivateSessionItem) -> some View {
-        HStack(spacing: 12) {
-            CachedAsyncImage(url: URL(string: session.avatarURL))
-                .frame(width: 44, height: 44)
-                .clipShape(Circle())
-            VStack(alignment: .leading, spacing: 3) {
-                Text(session.nickname)
-                    .font(.system(size: 15, weight: .medium))
-                    .lineLimit(1)
-                Text(session.lastMsg)
-                    .font(.system(size: 12))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            }
-            Spacer(minLength: 8)
-            VStack(alignment: .trailing, spacing: 4) {
-                if session.lastTime > 0 {
-                    Text(Self.timeText(session.lastTime))
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                }
-                if session.unread > 0 {
-                    Text("\(session.unread)")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(Theme.accent, in: Capsule())
-                }
-            }
-        }
-    }
-
-    private func loadQQ() async {
-        errorMessage = nil
-        isLoading = true
-        defer { isLoading = false }
-        do {
-            qqSessions = try await qqAuth.fetchPrivateSessions(size: 30)
-        } catch {
-            errorMessage = error.localizedDescription
+            await load(ownerID: currentUserID)
         }
     }
 
@@ -376,99 +309,5 @@ struct ConversationView: View {
         guard isCurrent() else { return }
         if draft == submittedDraft { draft = "" }
         await load(scrollAfterSend: true)
-    }
-}
-
-private struct QQChatView: View {
-    let session: QQMusicAuth.PrivateSessionItem
-    @ObservedObject private var qqAuth = QQMusicAuth.shared
-    @State private var messages: [QQMusicAuth.PrivateMessageItem] = []
-    @State private var isLoading = true
-    @State private var isSending = false
-    @State private var draft = ""
-    @State private var errorMessage: String?
-
-    var body: some View {
-        VStack(spacing: 0) {
-            ScrollViewReader { proxy in
-                ScrollView {
-                    LazyVStack(spacing: 10) {
-                        if let errorMessage {
-                            Text(errorMessage).font(.footnote).foregroundStyle(.secondary)
-                        }
-                        if isLoading, messages.isEmpty {
-                            ProgressView().padding(.top, 40)
-                        } else if messages.isEmpty {
-                            EmptyStateView(icon: "bubble.left.and.bubble.right",
-                                           title: "还没有聊天记录",
-                                           subtitle: "发第一条消息试试。")
-                                .padding(.top, 40)
-                        } else {
-                            ForEach(messages) { msg in
-                                HStack {
-                                    if msg.isSelf { Spacer(minLength: 48) }
-                                    Text(msg.text)
-                                        .font(.system(size: 15))
-                                        .foregroundStyle(msg.isSelf ? .white : .primary)
-                                        .padding(.horizontal, 12)
-                                        .padding(.vertical, 8)
-                                        .background(msg.isSelf ? AnyShapeStyle(Theme.accent) : AnyShapeStyle(Color.primary.opacity(0.08)),
-                                                    in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                                    if !msg.isSelf { Spacer(minLength: 48) }
-                                }
-                                .id(msg.id)
-                            }
-                        }
-                    }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 12)
-                }
-                .onChange(of: messages.last?.id) { lastID in
-                    if let lastID { withAnimation { proxy.scrollTo(lastID, anchor: .bottom) } }
-                }
-            }
-            Divider()
-            HStack(spacing: 10) {
-                TextField("发消息…", text: $draft)
-                    .textFieldStyle(.roundedBorder)
-                    .disabled(isSending)
-                Button("发送") {
-                    Task { await send() }
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(Theme.accent)
-                .disabled(isSending || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
-        }
-        .navigationTitle(session.nickname)
-        .compatInlineNavigationTitle()
-        .task(id: session.id) { await load() }
-    }
-
-    private func load() async {
-        errorMessage = nil
-        isLoading = true
-        defer { isLoading = false }
-        do {
-            messages = try await qqAuth.fetchPrivateMessages(sessionId: session.sessionId, userId: session.userId, size: 50)
-        } catch {
-            errorMessage = error.localizedDescription
-        }
-    }
-
-    private func send() async {
-        let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty, !isSending else { return }
-        isSending = true
-        defer { isSending = false }
-        do {
-            try await qqAuth.sendPrivateMessage(sessionId: session.sessionId, userId: session.userId, text: text)
-            draft = ""
-            await load()
-        } catch {
-            errorMessage = error.localizedDescription
-        }
     }
 }

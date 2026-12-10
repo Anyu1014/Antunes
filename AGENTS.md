@@ -34,16 +34,3 @@
   但**不自动提交**；需要上传时再建分支提交。
 - GitHub Release 的附件与 `dist/` 保持一致（1.7 起照此执行）。
 
-## 同一版本重打包：构建号不变（2026-12-10 用户指令）
-
-同一版本号重复打包，**iOS 构建号（CURRENT_PROJECT_VERSION）和 Android versionCode 一律不变**，只换包内容：
-
-- iOS：构建号按版本锁定在 `ios/Config/BuildNumber-<MARKETING_VERSION>`（如 `BuildNumber-3.4` 内容为 `38`）。
-  `Scripts/package.sh` 第一次打某版本时用 `Shared.xcconfig` 的 `CURRENT_PROJECT_VERSION` 写下这个文件，
-  之后重打包只读它、并用 `CURRENT_PROJECT_VERSION=<锁定值>` 传给 xcodebuild——所以改源码后重打包仍是同一个号。
-  **不要**手工改这个锁文件，也不要在重打包时顺手把 `Shared.xcconfig` 的构建号 +1。
-- Android：`versionCode` 写死在 `android/app/build.gradle`，`assembleRelease` 不会自增，重打包沿用即可。
-- 只有**发布新版本**时才动这两个号：先改 `MARKETING_VERSION` / `versionName`，新版本的 `BuildNumber-<新版本>` 不存在，
-  此时 `Shared.xcconfig` 里的 `CURRENT_PROJECT_VERSION` 就是新版本的初始构建号（通常是上一版 +1），
-  并在 `android/app/build.gradle` 同步 `versionCode +1`。
-- 同一版本号的包永远只有一个构建号；如果发现同版本出现两个号，说明锁文件被删/被改，按上面规则恢复，不要用新号覆盖。

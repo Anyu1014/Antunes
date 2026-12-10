@@ -24,7 +24,8 @@ final class ExtraPlatformRouter {
 
     var activePlatform: MusicPlatform? {
         // 内嵌「多平台推荐」时按 TaskLocal 覆盖，见 ProviderPlatformOverride。
-        ProviderPlatformOverride.effectiveActive
+        let platform = ProviderPlatformOverride.effectiveActive
+        return platform?.isExtraPlatform == true ? platform : nil
     }
 
     private init() {
@@ -534,10 +535,15 @@ final class ExtraPlatformRouter {
 
     // MARK: - Detail Pages
 
-    func playlistDetail(id: Int) async throws -> MusicAPI.PlaylistDetailResponse {
+    func playlistDetail(id: Int, sourcePlatform: MusicPlatform? = nil) async throws -> MusicAPI.PlaylistDetailResponse {
         ensureLoaded()
-        let item = catalog.playlists[id]
-        guard let provider = playlistProvider(for: id, item: item) else { throw MusicProviderError.unsupported }
+        let registered = catalog.playlists[id]
+        let item = registered.flatMap { entry in
+            sourcePlatform == nil || entry.source.platform == sourcePlatform ? entry : nil
+        }
+        guard let provider = sourcePlatform ?? playlistProvider(for: id, item: item) else {
+            throw MusicProviderError.unsupported
+        }
         let ticket = MusicProviderContext.shared.ticket
         let songs: [ProviderSong]
 
@@ -546,7 +552,9 @@ final class ExtraPlatformRouter {
             if let rankID = catalog.kugouCharts[id] {
                 songs = try await KugouMusicAPI.shared.rankSongs(rankID: rankID)
             } else if let item {
-                songs = try await KugouMusicAPI.shared.playlistSongs(playlist: item)
+                let api = ProviderPlatformOverride.homeCredentials(for: .kugou)
+                    .map { KugouMusicAPI(playlistCredentials: $0) } ?? .shared
+                songs = try await api.playlistSongs(playlist: item)
             } else {
                 throw MusicProviderError.missingTrack
             }

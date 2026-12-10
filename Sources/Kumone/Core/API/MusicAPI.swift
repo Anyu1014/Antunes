@@ -2,7 +2,8 @@ import Foundation
 
 /// Typed API surface, mapped to eapi and web API endpoints.
 enum MusicAPI {
-    private static var client: MusicClient { .shared }
+    @TaskLocal static var homeClient: MusicClient?
+    private static var client: MusicClient { homeClient ?? .shared }
 
     private static func eapi<T: Decodable>(
         _ type: T.Type, _ path: String, _ payload: [String: Any] = [:],
@@ -555,12 +556,36 @@ enum MusicAPI {
         let privileges: [TrackPrivilege]?
     }
 
-    static func playlistDetail(id: Int) async throws -> PlaylistDetailResponse {
-        if await ExtraPlatformRouter.shared.hasPlaylist(id) {
+    static func playlistDetail(id: Int, sourcePlatform: MusicPlatform? = nil) async throws -> PlaylistDetailResponse {
+        guard sourcePlatform != .qq else { throw MusicProviderError.unsupported }
+        if let sourcePlatform, sourcePlatform.isExtraPlatform {
+            return try await ProviderPlatformOverride.runHome(as: sourcePlatform) {
+                try await ExtraPlatformRouter.shared.playlistDetail(id: id, sourcePlatform: sourcePlatform)
+            }
+        }
+        if sourcePlatform == nil, await ExtraPlatformRouter.shared.hasPlaylist(id) {
             return try await ExtraPlatformRouter.shared.playlistDetail(id: id)
         }
-        return try await eapi(PlaylistDetailResponse.self, "/v6/playlist/detail",
-                       ["id": id, "n": 100_000, "s": 8])
+        let payload = ["id": id, "n": 100_000, "s": 8]
+        if sourcePlatform == .netease {
+            return try await withNeteaseRecommendationSession {
+                try await eapi(PlaylistDetailResponse.self, "/v6/playlist/detail", payload)
+            }
+        }
+        return try await eapi(PlaylistDetailResponse.self, "/v6/playlist/detail", payload)
+    }
+
+    @MainActor private static func withNeteaseRecommendationSession<T>(_ operation: () async throws -> T) async throws -> T {
+        let session = SavedNeteaseSession.shared
+        let preferred = session.client() ?? (AccountStore.shared.hasAuthCookie ? MusicClient.shared : session.guestClient)
+        do {
+            return try await $homeClient.withValue(preferred, operation: operation)
+        } catch {
+            try Task.checkCancellation()
+            guard preferred !== session.guestClient else { throw error }
+            // Retry only this read as a guest; non-public lists still need the server's permission.
+            return try await $homeClient.withValue(session.guestClient, operation: operation)
+        }
     }
 
     struct PlaylistBrief: Decodable {
@@ -590,12 +615,20 @@ enum MusicAPI {
     /// Through the eapi, as the desktop client reads song details: the web
     /// API's privileges call some VIP songs taken down (`st` -100) for
     /// subscribers, whom the eapi streams them to.
-    static func songDetails(ids: [Int]) async throws -> SongDetailResponse {
+    static func songDetails(ids: [Int], sourcePlatform: MusicPlatform? = nil) async throws -> SongDetailResponse {
         guard !ids.isEmpty else { return SongDetailResponse(songs: [], privileges: []) }
-        if await ExtraPlatformRouter.shared.activePlatform != nil {
+        if sourcePlatform?.isExtraPlatform == true {
+            return SongDetailResponse(songs: [], privileges: [])
+        }
+        if sourcePlatform == nil, await ExtraPlatformRouter.shared.activePlatform != nil {
             return SongDetailResponse(songs: [], privileges: [])
         }
         let c = "[" + ids.map { "{\"id\":\($0)}" }.joined(separator: ",") + "]"
+        if sourcePlatform == .netease {
+            return try await withNeteaseRecommendationSession {
+                try await eapi(SongDetailResponse.self, "/v3/song/detail", ["c": c])
+            }
+        }
         return try await eapi(SongDetailResponse.self, "/v3/song/detail", ["c": c])
     }
 

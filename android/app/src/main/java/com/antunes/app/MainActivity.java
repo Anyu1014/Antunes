@@ -244,13 +244,30 @@ public class MainActivity extends Activity {
                         break;
                     case "customSourceSelect": {
                         JSONObject track = a.getJSONObject("track");
+                        // 取链失败不再直接报错：PlaybackService 里还有「上次同档位的整曲缓存」可用，
+                        // 缓存也缺时才由播放层给出「暂无完整音源」。
                         CustomSourceManager.ResolvedStream stream = customSources.resolveCandidate(track, a.getJSONObject("candidate"), api, qqAuth, extraAuth);
-                        if (stream == null) throw new java.io.IOException("音源不可用，请重新查询");
-                        ui.post(() -> {
-                            if (requestSession == api.sessionEpoch() && PlaybackService.current != null)
-                                PlaybackService.current.switchCustomSource(track, stream,
-                                        CustomSourceManager.tokenToAntunesQuality(a.optJSONObject("candidate").optString("token")));
-                        });
+                        // 服务可能没在跑（暂停久了被回收）：改成随 Intent 把音源信息一起带进去，
+                        // 由服务启动后自己切档，避免「点了没反应」。
+                        Intent switchIntent = new Intent(MainActivity.this, PlaybackService.class)
+                                .putExtra("action", "customSource")
+                                .putExtra("trackId", track.optLong("id"))
+                                .putExtra("trackJson", track.toString())
+                                .putExtra("customQuality", CustomSourceManager.tokenToAntunesQuality(a.optJSONObject("candidate").optString("token")));
+                        if (stream != null) {
+                            switchIntent.putExtra("customUrl", stream.url)
+                                    .putExtra("customServed", stream.quality)
+                                    .putExtra("customScript", stream.scriptName)
+                                    .putExtra("customPlatform", stream.sourcePlatform)
+                                    .putExtra("customFlac", stream.isFlac);
+                        }
+                        try {
+                            startForegroundService(switchIntent);
+                            android.util.Log.d("AntunesCustom", "started service id=" + track.optLong("id") + " url=" + (stream == null ? "none" : "yes"));
+                        } catch (Exception e) {
+                            android.util.Log.d("AntunesCustom", "start failed: " + e);
+                            evaluate("window.dispatchEvent(new CustomEvent('native-error',{detail:'播放服务启动失败'}));");
+                        }
                         break;
                     }
                     case "customSourceImportUrl":
@@ -458,7 +475,7 @@ public class MainActivity extends Activity {
                     case "extraPlaylistTracks":result=extraAuth.playlistTracks(a.optJSONObject("playlist"),a.optJSONArray("tracks"),a.optBoolean("add",true));break;
                     case "extraUpdatePlaylistCover":result=extraAuth.updatePlaylistCover(a.getString("id"),a.getString("jpeg"));break;
                     case "qqLibrary":result=qqAuth.fetchLibrary();break;
-                    case "qqPlaylistDetail":result=qqAuth.fetchPlaylistDetail(a.getString("id"),a.optString("accountUin",""));break;
+                    case "qqPlaylistDetail":result=qqAuth.fetchPlaylistDetail(a.getString("id"),a.optString("accountUin",""),a.optBoolean("publicRead",false));break;
                     case "qqLyric":result=qqAuth.fetchLyrics(a.getString("mid"));break;
                     case "qqHome":result=qqAuth.fetchHome();break;
                     case "qqExplore":result=qqAuth.fetchExplore(a.optString("category","推荐歌单"),a.optInt("offset",0));break;
@@ -469,9 +486,6 @@ public class MainActivity extends Activity {
                     case "qqAlbumDetail":result=qqAuth.fetchAlbumDetail(a.getString("mid"));break;
                     case "qqArtistDetail":result=qqAuth.fetchArtistDetail(a.getString("mid"));break;
                     case "qqComments":result=qqAuth.fetchComments(a.getLong("id"),a.optInt("page",0));break;
-                    case "qqPrivateSessions":result=qqAuth.fetchPrivateSessions(a.optInt("size",30));break;
-                    case "qqPrivateMessages":result=qqAuth.fetchPrivateMessages(a.optString("sessionId",""),a.optString("userId",""),a.optInt("size",50));break;
-                    case "qqSendPrivateMessage":result=qqAuth.sendPrivateMessage(a.optString("sessionId",""),a.optString("userId",""),a.optString("text",""));break;
                     case "qqCreatePlaylist":result=qqAuth.createPlaylist(a.getString("name"));break;
                     case "qqDeletePlaylist":result=qqAuth.deletePlaylist(a.getInt("dirid"));break;
                     case "qqUpdatePlaylist":result=qqAuth.updatePlaylistInfo(a.getInt("dirid"),a.optString("name",""),a.optString("desc",""));break;

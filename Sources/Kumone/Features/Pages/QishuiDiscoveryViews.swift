@@ -209,25 +209,26 @@ struct QishuiHomeView: View {
     }
 
     /// 内嵌成「多平台推荐」板块时，以汽水音乐自己的身份拉首页数据。
-    private func asSelf<T>(_ body: () async throws -> T) async rethrows -> T {
-        try await ProviderPlatformOverride.run(as: embedded ? .qishui : nil, body)
+    @MainActor private func asSelf<T>(_ body: () async throws -> T) async rethrows -> T {
+        try await ProviderPlatformOverride.runHome(as: embedded ? .qishui : nil, body)
     }
+
+    private var recommendationScope: String { ProviderPlatformOverride.homeScope(for: .qishui) }
 
     var body: some View {
         if embedded {
             homeContent
         } else if showsMultiPlatformFeed {
             // 多平台形态：推荐页就是按设置顺序排的块列表，当前平台也是其中一块。
-            ScrollView { HomeFeedBlocksShelf() }
-                .navigationTitle("推荐")
+            HomeFeedBlocksShelf()
                 .refreshable {
-                    await asSelf { await model.load(scope: account.offlineScope, force: true) }
+                    await asSelf { await model.load(scope: recommendationScope, force: true) }
                 }
         } else {
             ScrollView { homeContent }
                 .navigationTitle("推荐")
                 .refreshable {
-                    await asSelf { await model.load(scope: account.offlineScope, force: true) }
+                    await asSelf { await model.load(scope: recommendationScope, force: true) }
                 }
         }
     }
@@ -245,11 +246,11 @@ struct QishuiHomeView: View {
                 if shows(ExtraHomeSectionKey.qishuiRadios) {
                     radiosSection
                 }
-                PlayerClearanceSpacer()
+                if !embedded { PlayerClearanceSpacer() }
             }
         .padding(.top, embedded ? 0 : 12)
-        .task(id: account.offlineScope ?? "") {
-            await asSelf { await model.load(scope: account.offlineScope) }
+        .task(id: recommendationScope) {
+            await asSelf { await model.load(scope: recommendationScope) }
         }
     }
 
@@ -333,13 +334,13 @@ struct QishuiHomeView: View {
                 ScrollView(.horizontal, showsIndicators: false) {
                     LazyHStack(alignment: .top, spacing: 14) {
                         ForEach(model.toplists) { item in
-                            NavigationLink(value: Destination.chartPlaylist(item.id)) {
+                            NavigationLink(value: Destination.recommendedPlaylist(item.id, .qishui, chart: true)) {
                                 ExtraCoverCard(
                                     coverURL: item.coverImgUrl?.resizedImageURL(640),
                                     title: item.name,
                                     subtitle: item.updateFrequency
                                 ) {
-                                    ExtraDiscoveryPlayback.playPlaylist(item.id, player: player)
+                                    ExtraDiscoveryPlayback.playPlaylist(item.id, player: player, sourcePlatform: .qishui)
                                 }
                             }
                             .buttonStyle(.plain)
@@ -370,13 +371,13 @@ struct QishuiHomeView: View {
                 ScrollView(.horizontal, showsIndicators: false) {
                     LazyHStack(alignment: .top, spacing: 14) {
                         ForEach(model.radios) { radio in
-                            NavigationLink(value: Destination.playlist(radio.id)) {
+                            NavigationLink(value: Destination.recommendedPlaylist(radio.id, .qishui)) {
                                 ExtraCoverCard(
                                     coverURL: radio.coverURL?.resizedImageURL(640),
                                     title: radio.name,
                                     subtitle: radio.creator?.nickname
                                 ) {
-                                    ExtraDiscoveryPlayback.playPlaylist(radio.id, player: player)
+                                    ExtraDiscoveryPlayback.playPlaylist(radio.id, player: player, sourcePlatform: .qishui)
                                 }
                             }
                             .buttonStyle(.plain)
@@ -456,32 +457,34 @@ struct KugouHomeView: View {
     }
 
     /// 内嵌成「多平台推荐」板块时，以酷狗音乐自己的身份拉首页数据。
-    private func asSelf<T>(_ body: () async throws -> T) async rethrows -> T {
-        try await ProviderPlatformOverride.run(as: embedded ? .kugou : nil, body)
+    @MainActor private func asSelf<T>(_ body: () async throws -> T) async rethrows -> T {
+        try await ProviderPlatformOverride.runHome(as: embedded ? .kugou : nil, body)
     }
+
+    private var recommendationScope: String { ProviderPlatformOverride.homeScope(for: .kugou) }
 
     var body: some View {
         if embedded {
             homeContent
         } else if showsMultiPlatformFeed {
             // 多平台形态：推荐页就是按设置顺序排的块列表，当前平台也是其中一块。
-            ScrollView { HomeFeedBlocksShelf() }
-                .navigationTitle("推荐")
+            HomeFeedBlocksShelf()
                 .refreshable {
-                    await asSelf { await model.load(scope: account.offlineScope, force: true) }
+                    await asSelf { await model.load(scope: recommendationScope, force: true) }
                 }
         } else {
             ScrollView { homeContent }
                 .navigationTitle("推荐")
                 .refreshable {
-                    await asSelf { await model.load(scope: account.offlineScope, force: true) }
+                    await asSelf { await model.load(scope: recommendationScope, force: true) }
                 }
         }
     }
 
     private var homeContent: some View {
         LazyVStack(alignment: .leading, spacing: Theme.Layout.sectionSpacing) {
-                if shows(HomeSupplement.daily.rawValue) || shows(HomeSupplement.privateFM.rawValue) {
+                if account.activePlatform == .kugou,
+                   shows(HomeSupplement.daily.rawValue) || shows(HomeSupplement.privateFM.rawValue) {
                     ExtraFeatureShortcutsRow(
                         showsDaily: shows(HomeSupplement.daily.rawValue),
                         showsFM: shows(HomeSupplement.privateFM.rawValue),
@@ -493,7 +496,7 @@ struct KugouHomeView: View {
                     ProgressView().frame(maxWidth: .infinity, minHeight: 200)
                 } else if let error = model.errorMessage, model.data.playlists.isEmpty && model.data.toplists.isEmpty {
                     ErrorStateView(message: error) {
-                        Task { await asSelf { await model.load(scope: account.offlineScope, force: true) } }
+                        Task { await asSelf { await model.load(scope: recommendationScope, force: true) } }
                     }
                     .padding(.horizontal, Theme.Layout.contentInset)
                 } else {
@@ -510,10 +513,10 @@ struct KugouHomeView: View {
                         ExtraSongShelf(title: "小众宝藏", tracks: model.data.hiddenGems)
                     }
                     if shows(HomeFeedSlot.charts.rawValue), !model.data.toplists.isEmpty {
-                        ExtraToplistShelf(title: "排行榜", toplists: model.data.toplists)
+                        ExtraToplistShelf(title: "排行榜", toplists: model.data.toplists, platform: .kugou)
                     }
                     if shows(HomeFeedSlot.recommendedPlaylists.rawValue), !model.data.playlists.isEmpty {
-                        ExtraPlaylistShelf(title: "推荐歌单", playlists: model.data.playlists)
+                        ExtraPlaylistShelf(title: "推荐歌单", playlists: model.data.playlists, platform: .kugou)
                     }
                     if shows(HomeSupplement.newAlbums.rawValue), !model.data.newAlbums.isEmpty {
                         ExtraAlbumShelf(title: "新碟上架", albums: model.data.newAlbums)
@@ -522,11 +525,11 @@ struct KugouHomeView: View {
                         ExtraArtistShelf(title: "推荐歌手", artists: model.data.topArtists)
                     }
                 }
-                PlayerClearanceSpacer()
+                if !embedded { PlayerClearanceSpacer() }
             }
         .padding(.top, embedded ? 0 : 12)
-        .task(id: account.offlineScope ?? "") {
-            await asSelf { await model.load(scope: account.offlineScope) }
+        .task(id: recommendationScope) {
+            await asSelf { await model.load(scope: recommendationScope) }
         }
     }
 }
@@ -737,32 +740,34 @@ struct BodianHomeView: View {
     }
 
     /// 内嵌成「多平台推荐」板块时，以波点音乐自己的身份拉首页数据。
-    private func asSelf<T>(_ body: () async throws -> T) async rethrows -> T {
-        try await ProviderPlatformOverride.run(as: embedded ? .bodian : nil, body)
+    @MainActor private func asSelf<T>(_ body: () async throws -> T) async rethrows -> T {
+        try await ProviderPlatformOverride.runHome(as: embedded ? .bodian : nil, body)
     }
+
+    private var recommendationScope: String { ProviderPlatformOverride.homeScope(for: .bodian) }
 
     var body: some View {
         if embedded {
             homeContent
         } else if showsMultiPlatformFeed {
             // 多平台形态：推荐页就是按设置顺序排的块列表，当前平台也是其中一块。
-            ScrollView { HomeFeedBlocksShelf() }
-                .navigationTitle("推荐")
+            HomeFeedBlocksShelf()
                 .refreshable {
-                    await asSelf { await model.load(scope: account.offlineScope, force: true) }
+                    await asSelf { await model.load(scope: recommendationScope, force: true) }
                 }
         } else {
             ScrollView { homeContent }
                 .navigationTitle("推荐")
                 .refreshable {
-                    await asSelf { await model.load(scope: account.offlineScope, force: true) }
+                    await asSelf { await model.load(scope: recommendationScope, force: true) }
                 }
         }
     }
 
     private var homeContent: some View {
         LazyVStack(alignment: .leading, spacing: Theme.Layout.sectionSpacing) {
-                if shows(HomeSupplement.daily.rawValue) || shows(HomeSupplement.privateFM.rawValue) {
+                if account.activePlatform == .bodian,
+                   shows(HomeSupplement.daily.rawValue) || shows(HomeSupplement.privateFM.rawValue) {
                     ExtraFeatureShortcutsRow(
                         showsDaily: shows(HomeSupplement.daily.rawValue),
                         showsFM: shows(HomeSupplement.privateFM.rawValue),
@@ -774,7 +779,7 @@ struct BodianHomeView: View {
                     ProgressView().frame(maxWidth: .infinity, minHeight: 200)
                 } else if let error = model.errorMessage, model.data.toplists.isEmpty && model.data.encounterSongs.isEmpty {
                     ErrorStateView(message: error) {
-                        Task { await asSelf { await model.load(scope: account.offlineScope, force: true) } }
+                        Task { await asSelf { await model.load(scope: recommendationScope, force: true) } }
                     }
                     .padding(.horizontal, Theme.Layout.contentInset)
                 } else {
@@ -785,23 +790,23 @@ struct BodianHomeView: View {
                         ExtraSongShelf(title: "心动收藏相似推荐", tracks: model.data.similarSongs)
                     }
                     if shows(HomeFeedSlot.charts.rawValue), !model.data.toplists.isEmpty {
-                        ExtraToplistShelf(title: "排行榜", toplists: model.data.toplists)
+                        ExtraToplistShelf(title: "排行榜", toplists: model.data.toplists, platform: .bodian)
                     }
                     if shows(ExtraHomeSectionKey.bodianPersonalPlaylists), !model.data.personalPlaylists.isEmpty {
-                        ExtraPlaylistShelf(title: "个性化歌单", playlists: model.data.personalPlaylists)
+                        ExtraPlaylistShelf(title: "个性化歌单", playlists: model.data.personalPlaylists, platform: .bodian)
                     }
                     if shows(ExtraHomeSectionKey.bodianTreasurePlaylists), !model.data.treasurePlaylists.isEmpty {
-                        ExtraPlaylistShelf(title: "宝藏歌单库", playlists: model.data.treasurePlaylists)
+                        ExtraPlaylistShelf(title: "宝藏歌单库", playlists: model.data.treasurePlaylists, platform: .bodian)
                     }
                     if shows(ExtraHomeSectionKey.bodianThemePlaylists), !model.data.themePlaylists.isEmpty {
-                        ExtraPlaylistShelf(title: "你的主题歌单", playlists: model.data.themePlaylists)
+                        ExtraPlaylistShelf(title: "你的主题歌单", playlists: model.data.themePlaylists, platform: .bodian)
                     }
                 }
-                PlayerClearanceSpacer()
+                if !embedded { PlayerClearanceSpacer() }
             }
         .padding(.top, embedded ? 0 : 12)
-        .task(id: account.offlineScope ?? "") {
-            await asSelf { await model.load(scope: account.offlineScope) }
+        .task(id: recommendationScope) {
+            await asSelf { await model.load(scope: recommendationScope) }
         }
     }
 }
@@ -1116,9 +1121,9 @@ private struct QishuiExploreCategoryView: View {
 
 private enum ExtraDiscoveryPlayback {
     @MainActor
-    static func playPlaylist(_ id: Int, player: PlayerService) {
+    static func playPlaylist(_ id: Int, player: PlayerService, sourcePlatform: MusicPlatform? = nil) {
         Task {
-            guard let detail = try? await MusicAPI.playlistDetail(id: id) else { return }
+            guard let detail = try? await MusicAPI.playlistDetail(id: id, sourcePlatform: sourcePlatform) else { return }
             let tracks = detail.playlist.tracks
             guard !tracks.isEmpty else { return }
             player.play(tracks: tracks, source: .playlist(id),
@@ -1228,6 +1233,7 @@ private struct ExtraSongShelf: View {
 private struct ExtraToplistShelf: View {
     let title: LocalizedStringKey
     let toplists: [ToplistItem]
+    let platform: MusicPlatform
     @EnvironmentObject private var player: PlayerService
 
     var body: some View {
@@ -1238,12 +1244,12 @@ private struct ExtraToplistShelf: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(alignment: .top, spacing: 14) {
                     ForEach(toplists) { item in
-                        NavigationLink(value: Destination.chartPlaylist(item.id)) {
+                        NavigationLink(value: Destination.recommendedPlaylist(item.id, platform, chart: true)) {
                             ExtraCoverCard(
                                 coverURL: item.coverImgUrl?.resizedImageURL(640),
                                 title: item.name
                             ) {
-                                ExtraDiscoveryPlayback.playPlaylist(item.id, player: player)
+                                ExtraDiscoveryPlayback.playPlaylist(item.id, player: player, sourcePlatform: platform)
                             }
                         }
                         .buttonStyle(.plain)
@@ -1258,6 +1264,7 @@ private struct ExtraToplistShelf: View {
 private struct ExtraPlaylistShelf: View {
     let title: LocalizedStringKey
     let playlists: [PlaylistSummary]
+    let platform: MusicPlatform
     @EnvironmentObject private var player: PlayerService
 
     var body: some View {
@@ -1268,12 +1275,12 @@ private struct ExtraPlaylistShelf: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(alignment: .top, spacing: 14) {
                     ForEach(playlists) { item in
-                        NavigationLink(value: Destination.playlist(item.id)) {
+                        NavigationLink(value: Destination.recommendedPlaylist(item.id, platform)) {
                             ExtraCoverCard(
                                 coverURL: item.coverURL?.resizedImageURL(640),
                                 title: item.name
                             ) {
-                                ExtraDiscoveryPlayback.playPlaylist(item.id, player: player)
+                                ExtraDiscoveryPlayback.playPlaylist(item.id, player: player, sourcePlatform: platform)
                             }
                         }
                         .buttonStyle(.plain)

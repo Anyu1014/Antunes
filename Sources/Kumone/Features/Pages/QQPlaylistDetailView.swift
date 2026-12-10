@@ -11,6 +11,7 @@ struct QQPlaylistDetailView: View {
     var credentialsOverride: [String: String]?
     var accountUinOverride: String?
     var ownerNameOverride: String?
+    var publicRead = false
     @Environment(\.dismiss) private var dismiss
     @ObservedObject private var qqAuth = QQMusicAuth.shared
     @ObservedObject private var downloads = DownloadManager.shared
@@ -47,7 +48,7 @@ struct QQPlaylistDetailView: View {
     #if os(iOS)
     private var coverPreference = CollectionCoverPreference()
     #endif
-    private let player = PlayerService.shared
+    @ObservedObject private var player = PlayerService.shared
 
     private var cacheKey: String {
         playlist.isToplist ? "top-\(playlist.id)" : playlist.id
@@ -64,7 +65,7 @@ struct QQPlaylistDetailView: View {
     }
 
     /// 其他账号的歌单只读（即便 id 恰好和当前账号的歌单重名）。
-    private var isOtherAccountPlaylist: Bool { credentialsOverride != nil }
+    private var isOtherAccountPlaylist: Bool { credentialsOverride != nil || (publicRead && !qqAuth.isLoggedIn) }
 
     private var isOwnPlaylist: Bool {
         !isOtherAccountPlaylist && effectiveDirID > 0
@@ -90,8 +91,16 @@ struct QQPlaylistDetailView: View {
     }
 
     @MainActor
-    init(playlist: QQMusicAuth.PlaylistSummary) {
+    init(playlist: QQMusicAuth.PlaylistSummary,
+         credentialsOverride: [String: String]? = nil,
+         accountUinOverride: String? = nil,
+         ownerNameOverride: String? = nil,
+         publicRead: Bool = false) {
         self.playlist = playlist
+        self.credentialsOverride = credentialsOverride
+        self.accountUinOverride = accountUinOverride
+        self.ownerNameOverride = ownerNameOverride
+        self.publicRead = publicRead
         let key = playlist.isToplist ? "top-\(playlist.id)" : playlist.id
         let auth = QQMusicAuth.shared
         let liked = playlist.dirid == 201 || auth.likedPlaylist?.id == playlist.id
@@ -201,8 +210,8 @@ struct QQPlaylistDetailView: View {
             editSheetContent
         }
         .task(id: playlist.id) {
-            if isOtherAccountPlaylist {
-                // 别的账号的歌单不进本机 QQ 缓存，直接按凭证拉一次。
+            if isOtherAccountPlaylist || publicRead {
+                // 推荐页按来源账号或游客读取，不读取当前会话的旧快照。
                 await load()
                 return
             }
@@ -241,6 +250,27 @@ struct QQPlaylistDetailView: View {
                 coverURL: URL(string: effectiveCoverURL),
                 style: gradientStyle,
                 portraitSquareCover: true,
+                coverFlowItems: gradientStyle == .coverFlow ? orderedTracks.enumerated().map { index, track in
+                    CoverFlowStripItem(id: String(track.id),
+                                       coverURL: track.album.picUrl?.resizedImageURL(768),
+                                       title: track.name,
+                                       subtitle: track.artistNames)
+                } : [],
+                coverFlowOpen: { index in
+                    guard orderedTracks.indices.contains(index) else { return }
+                    player.play(tracks: orderedTracks, source: .none, startAt: orderedTracks[index])
+                },
+                locateCurrent: {
+                    filterText = ""
+                    showSearch = false
+                    searchFocused = false
+                    guard let id = player.currentTrack?.id else { return }
+                    locateTrackID = id
+                    locateRequest += 1
+                },
+                canLocateCurrent: player.currentTrack.map { track in
+                    orderedTracks.contains { $0.id == track.id }
+                } ?? false,
                 title: isLikedPlaylist ? "我喜欢的音乐" : playlist.name,
                 author: creatorDisplayName,
                 description: descriptionText.isEmpty ? nil : descriptionText,
@@ -268,6 +298,7 @@ struct QQPlaylistDetailView: View {
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                         Spacer(minLength: 4)
+                        shuffleButton()
                         selectToggleButton()
                         downloadButton(compact: true)
                     }
@@ -286,13 +317,16 @@ struct QQPlaylistDetailView: View {
                 .id("playlistTop")
             }
             .overlay {
-                GeometryReader { geo in
-                    let clearance = miniPlayerFrame.map { max(0, geo.frame(in: .global).maxY - $0.minY) }
-                        ?? floatingChromeClearance ?? Theme.Layout.playerChromeClearance
-                    currentTrackLocator
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
-                        .padding(.trailing, 16)
-                        .padding(.bottom, clearance + 24)
+                // 横屏交给 GradientCollectionPage 的导航栏定位键，右下角这颗收起来。
+                if !wide {
+                    GeometryReader { geo in
+                        let clearance = miniPlayerFrame.map { max(0, geo.frame(in: .global).maxY - $0.minY) }
+                            ?? floatingChromeClearance ?? Theme.Layout.playerChromeClearance
+                        currentTrackLocator
+                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+                            .padding(.trailing, 16)
+                            .padding(.bottom, clearance + 24)
+                    }
                 }
             }
         } else if wide {
@@ -506,6 +540,8 @@ struct QQPlaylistDetailView: View {
                     .buttonStyle(.pressable)
                     .disabled(tracks.isEmpty)
 
+                    shuffleButton()
+
                     selectToggleButton()
 
                     downloadButton(compact: true)
@@ -553,6 +589,26 @@ struct QQPlaylistDetailView: View {
             locateRequest += 1
         }
         #endif
+    }
+
+    /// 随机播放整张歌单：从随机一首开始，队列保持随机顺序。
+    private func shuffleButton() -> some View {
+        Button {
+            guard !orderedTracks.isEmpty else { return }
+            if !player.shuffleEnabled { player.toggleShuffle() }
+            player.play(tracks: orderedTracks, source: .none, startAt: orderedTracks.randomElement())
+        } label: {
+            Image(systemName: "shuffle")
+                .font(.system(size: 18, weight: .medium))
+                .symbolRenderingMode(.monochrome)
+                .foregroundStyle(player.shuffleEnabled ? Theme.accent : Color.primary)
+                .frame(width: 38, height: 38)
+                .background(.primary.opacity(0.06), in: Circle())
+        }
+        .buttonStyle(.pressable)
+        .disabled(orderedTracks.isEmpty)
+        .accessibilityLabel("随机播放")
+        .accessibilityIdentifier("qq-playlist-shuffle")
     }
 
     private func selectToggleButton() -> some View {
@@ -835,7 +891,7 @@ struct QQPlaylistDetailView: View {
         do {
             let detail = playlist.isToplist
                 ? try await qqAuth.fetchToplistDetail(topId: playlist.id)
-                : try await qqAuth.fetchPlaylistDetail(dissid: playlist.id)
+                : try await qqAuth.fetchPlaylistDetail(dissid: playlist.id, publicRead: publicRead)
             tracks = detail.tracks
             playCount = detail.playCount
             if !isLikedPlaylist {

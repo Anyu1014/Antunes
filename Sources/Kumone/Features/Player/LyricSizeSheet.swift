@@ -29,10 +29,10 @@ struct LyricSizeSheet: View {
                 Text("我遇见谁 会有怎样的对白")
                     .font(LyricFont.swiftUIFont(size: 27 * CGFloat(settings.lyricsScale), weight: .bold, rounded: false))
                     .foregroundStyle(settings.lyricInk ?? .primary)
-                    .multilineTextAlignment(.center)
+                    .multilineTextAlignment(settings.lyricsAlignment.textAlignment)
                     .lineLimit(2)
                     .minimumScaleFactor(0.55)
-                    .frame(maxWidth: .infinity)
+                    .frame(maxWidth: .infinity, alignment: settings.lyricsAlignment.frameAlignment)
                     .frame(minHeight: 76)
                     .padding(.horizontal, 24)
                     .animation(.easeOut(duration: 0.12), value: settings.lyricsScale)
@@ -62,6 +62,14 @@ struct LyricSizeSheet: View {
                 .padding(.horizontal, 24)
 
                 List {
+                    Section("对齐") {
+                        Picker("歌词对齐", selection: $settings.lyricsAlignment) {
+                            ForEach(LyricsAlignment.allCases) { option in
+                                Text(option.displayName).tag(option)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                    }
                     Section("字体") {
                         HStack {
                             Text("歌词字体")

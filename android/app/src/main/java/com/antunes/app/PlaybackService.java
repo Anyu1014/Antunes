@@ -37,6 +37,8 @@ public class PlaybackService extends Service {
     static volatile PlaybackService current;
     static final String EVENT = "com.antunes.app.PLAYBACK";
     private static final long AUDIO_CACHE_MAX_BYTES = 512L * 1024 * 1024;
+    /** 自定义音源播放过的缓存索引：同一首歌 + 同一选中档位，下次直接复用本机缓存，先出声再说。 */
+    private static final String CUSTOM_CACHE_INDEX = "custom_cache_index.json";
     private static SimpleCache mediaCache;
 
     ExoPlayer player;
@@ -253,6 +255,32 @@ public class PlaybackService extends Service {
                                    null, null, p.getString("lastUrlCacheKey",""), at, false);
                     changed();
                 }
+            } else if ("customSource".equals(action)) {
+                // 面板选档：服务可能是被这次点击拉起来的，所以音源信息随 Intent 一起带进来。
+                try {
+                    long wantId = intent.getLongExtra("trackId", 0);
+                    String rawTrack = intent.getStringExtra("trackJson");
+                    // 冷启动时队列可能还没恢复：用 Intent 带的这一首兜底。
+                    if ((queue == null || queue.length() == 0) && rawTrack != null) {
+                        queue = new JSONArray().put(new JSONObject(rawTrack));
+                        index = 0;
+                    }
+                    for (int i = 0; queue != null && i < queue.length(); i++) {
+                        JSONObject t = queue.optJSONObject(i);
+                        if (t != null && t.optLong("id") == wantId) { index = i; break; }
+                    }
+                    JSONObject trackNow = queue == null ? null : queue.optJSONObject(index);
+                    String pickedUrl = intent.getStringExtra("customUrl");
+                    CustomSourceManager.ResolvedStream picked = pickedUrl == null || pickedUrl.isEmpty() ? null
+                            : new CustomSourceManager.ResolvedStream(pickedUrl,
+                                    intent.getStringExtra("customServed"),
+                                    intent.getStringExtra("customScript"),
+                                    intent.getStringExtra("customPlatform"),
+                                    intent.getBooleanExtra("customFlac", false));
+                    if (trackNow != null) {
+                        switchCustomSource(trackNow, picked, intent.getStringExtra("customQuality"));
+                    }
+                } catch (Exception ignored) { }
             } else if ("next".equals(action)) next(1, false);
             else if ("previous".equals(action)) next(-1, false);
             else if ("toggle".equals(action)) { if (isPlaying()) pause(); else resume(); }
@@ -552,30 +580,191 @@ public class PlaybackService extends Service {
         return qqAuth.isLoggedIn() ? "qq" : "netease";
     }
 
+    static String customCacheKey(String platform, long trackId, String quality) {
+        return "custom_" + platform + "_" + trackId + "_" + cacheQuality(quality);
+    }
+
+    private File customCacheFile() { return new File(getFilesDir(), CUSTOM_CACHE_INDEX); }
+
+    private JSONObject customCacheIndex() {
+        try {
+            File file = customCacheFile();
+            if (!file.isFile()) return new JSONObject();
+            return new JSONObject(new String(java.nio.file.Files.readAllBytes(file.toPath()), java.nio.charset.StandardCharsets.UTF_8));
+        } catch (Exception ignored) { return new JSONObject(); }
+    }
+
+    private void saveCustomCacheIndex(JSONObject index) {
+        try {
+            File tmp = new File(getFilesDir(), CUSTOM_CACHE_INDEX + ".tmp");
+            java.nio.file.Files.write(tmp.toPath(), index.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            if (!tmp.renameTo(customCacheFile())) { customCacheFile().delete(); tmp.renameTo(customCacheFile()); }
+        } catch (Exception ignored) {}
+    }
+
+    /** 上次同档位播过的自定义音源缓存；只有整首都落在 SimpleCache 里才算命中。 */
+    private JSONObject customCacheHit(JSONObject track, String quality) {
+        JSONObject entry = customCacheIndex().optJSONObject(track.optLong("id") + "|" + cacheQuality(quality));
+        if (entry == null) return null;
+        String key = entry.optString("key");
+        if (key.isEmpty()) return null;
+        try {
+            SimpleCache cache = sharedCache(this);
+            long length = ContentMetadata.getContentLength(cache.getContentMetadata(key));
+            if (length <= 1024 || !cache.isCached(key, 0, length)) return null;
+        } catch (Exception ignored) { return null; }
+        return entry;
+    }
+
+    private void rememberCustomCache(JSONObject track, String quality, String key,
+                                     CustomSourceManager.ResolvedStream stream) {
+        JSONObject index = customCacheIndex();
+        try {
+            index.put(track.optLong("id") + "|" + cacheQuality(quality), new JSONObject()
+                    .put("key", key)
+                    .put("url", stream.url)
+                    .put("script", stream.scriptName)
+                    .put("platform", stream.sourcePlatform)
+                    .put("quality", stream.quality)
+                    .put("flac", stream.isFlac)
+                    .put("at", System.currentTimeMillis()));
+            saveCustomCacheIndex(index);
+        } catch (Exception ignored) {}
+    }
+
     private boolean playCustomFile(JSONObject track, String owner, PlaybackSources sources, long token, long session,
-                                   long seek, String quality, CustomSourceManager.ResolvedStream selection) throws Exception {
+                                   long seek, String quality, CustomSourceManager.ResolvedStream selection) {
         if (customSources == null) return false;
-        var file = customSources.acquireAudio(track, quality, owner, selection, api, qqAuth, extraAuth);
+        // 同曲同档位播过、而且整首都在本机缓存里：直接用它起播，不取链也不探测。
+        JSONObject cached = customCacheHit(track, quality);
+        if (BuildConfig.DEBUG) android.util.Log.d("AntunesCache", "lookup id=" + track.optLong("id") + " q=" + quality + " hit=" + (cached != null));
+        // 优先用「整首已落盘」的本地文件：不取链、不联网、随便拖进度条。
+        try {
+            var warm = customSources.cachedAudio(track, quality, owner);
+            if (warm != null) {
+                var audio = warm.audio();
+                boolean hitLocal = handler.post(() -> {
+                    if (token != generation || session != api.sessionEpoch() || sources.mode() != PlaybackSources.Mode.CUSTOM ||
+                            !owner.equals(OfflineDownload.owner(api, qqAuth, extraAuth))) {
+                        warm.close();
+                        if (token == generation) { loading = false; releaseTransitionWakeLock(); changed(); }
+                        return;
+                    }
+                    servedQuality = audio.quality();
+                    servedPlatform = audio.script();
+                    servedSourcePlatform = audio.platform();
+                    borrowedPlatform = true;
+                    playedLocal = true;
+                    changed();
+                    startExoPlayer(token, Uri.fromFile(audio.file()).toString(), true,
+                            audio.flac() ? MimeTypes.AUDIO_FLAC : null, null, null, null, seek, false);
+                    if (player != null) customPlaybackFile = warm; else warm.close();
+                });
+                if (hitLocal) {
+                    if (BuildConfig.DEBUG) android.util.Log.d("AntunesCache", "local hit " + audio.file().getName());
+                    return true;
+                }
+                warm.close();
+            }
+        } catch (Exception ignored) { }
+        // 进程重启后内存索引为空，但文件还在：索引里记着路径，直接放文件。
+        JSONObject saved = customCacheIndex().optJSONObject(track.optLong("id") + "|" + cacheQuality(quality));
+        String savedPath = saved == null ? "" : saved.optString("file", "");
+        if (!savedPath.isEmpty()) {
+            java.io.File local = new java.io.File(savedPath);
+            if (local.isFile() && local.length() > 1024) {
+                final String localQuality = saved.optString("served", quality);
+                final String localScript = saved.optString("script", "");
+                final String localPlatform = saved.optString("platform", "");
+                final boolean localFlac = saved.optBoolean("flac", local.getName().endsWith(".flac"));
+                boolean played = handler.post(() -> {
+                    if (token != generation || session != api.sessionEpoch() || sources.mode() != PlaybackSources.Mode.CUSTOM ||
+                            !owner.equals(OfflineDownload.owner(api, qqAuth, extraAuth))) {
+                        if (token == generation) { loading = false; releaseTransitionWakeLock(); changed(); }
+                        return;
+                    }
+                    servedQuality = localQuality;
+                    servedPlatform = localScript;
+                    servedSourcePlatform = localPlatform;
+                    borrowedPlatform = true;
+                    playedLocal = true;
+                    changed();
+                    startExoPlayer(token, Uri.fromFile(local).toString(), true,
+                            localFlac ? MimeTypes.AUDIO_FLAC : null, null, null, null, seek, false);
+                });
+                if (played) return true;
+            }
+        }
+        if (cached != null) {
+            final String cachedKey = cached.optString("key"), cachedUrl = cached.optString("url");
+            final String cachedQuality = cached.optString("quality", quality);
+            final String cachedScript = cached.optString("script", "");
+            final String cachedPlatform = cached.optString("platform", "");
+            final String cachedMime = cached.optBoolean("flac", false) ? MimeTypes.AUDIO_FLAC : null;
+            boolean hit = handler.post(() -> {
+                if (token != generation || session != api.sessionEpoch() || sources.mode() != PlaybackSources.Mode.CUSTOM ||
+                        !owner.equals(OfflineDownload.owner(api, qqAuth, extraAuth))) {
+                    if (token == generation) { loading = false; releaseTransitionWakeLock(); changed(); }
+                    return;
+                }
+                servedQuality = cachedQuality;
+                servedPlatform = cachedScript;
+                servedSourcePlatform = cachedPlatform;
+                borrowedPlatform = true;
+                playedLocal = false;
+                changed();
+                startExoPlayer(token, cachedUrl, false, cachedMime, null, null, cachedKey, seek, false);
+            });
+            if (hit) return true;
+        }
+        // 命中的音源直接流播：先出声再谈落盘，不再等整曲下载完。
+        CustomSourceManager.ResolvedStream stream = selection;
+        if (stream == null) {
+            stream = customSources.bestAvailable(track, quality, api, qqAuth, extraAuth);
+        }
+        if (stream == null) return false;
+        final CustomSourceManager.ResolvedStream chosen = stream;
+        final String cacheKey = customCacheKey(chosen.sourcePlatform, track.optLong("id"), quality);
         boolean enqueued = handler.post(() -> {
             if (token != generation || session != api.sessionEpoch() || sources.mode() != PlaybackSources.Mode.CUSTOM ||
                     !owner.equals(OfflineDownload.owner(api, qqAuth, extraAuth))) {
-                file.close();
                 if (token == generation) { loading = false; releaseTransitionWakeLock(); changed(); }
                 return;
             }
-            var audio = file.audio();
-            servedQuality = audio.quality();
-            servedPlatform = audio.script();
-            servedSourcePlatform = audio.platform();
+            servedQuality = chosen.quality;
+            servedPlatform = chosen.scriptName;
+            servedSourcePlatform = chosen.sourcePlatform;
             borrowedPlatform = true;
             playedLocal = false;
             changed();
-            startExoPlayer(token, Uri.fromFile(audio.file()).toString(), true,
-                    audio.flac() ? MimeTypes.AUDIO_FLAC : null, null, null, null, seek, false);
-            if (player != null) customPlaybackFile = file;
-            else file.close();
+            // alternate=false 才会写进 SimpleCache：这一遍播完，同档位下次直接命中。
+            startExoPlayer(token, chosen.url, false, chosen.isFlac ? MimeTypes.AUDIO_FLAC : null,
+                    null, null, cacheKey, seek, false);
+            rememberCustomCache(track, quality, cacheKey, chosen);
+            if (BuildConfig.DEBUG) android.util.Log.d("AntunesCache", "remember key=" + cacheKey);
+            // 边听边把整首落到本地文件：下次同曲同档位直接命中，不再取链。
+            final String warmQuality = quality, warmOwner = owner;
+            worker.execute(() -> {
+                try {
+                    var lease = customSources.acquireAudio(track, warmQuality, warmOwner, chosen, api, qqAuth, extraAuth);
+                    if (lease != null) {
+                        var audio = lease.audio();
+                        JSONObject index = customCacheIndex();
+                        index.put(track.optLong("id") + "|" + cacheQuality(warmQuality), new JSONObject()
+                                .put("file", audio.file().getAbsolutePath())
+                                .put("served", audio.quality())
+                                .put("script", audio.script())
+                                .put("platform", audio.platform())
+                                .put("flac", audio.flac())
+                                .put("at", System.currentTimeMillis()));
+                        saveCustomCacheIndex(index);
+                        if (BuildConfig.DEBUG) android.util.Log.d("AntunesCache", "warmed " + audio.file().getName());
+                        // 文件在 trim 时会被回收，这里保留租约直到下一次播放结束前不删。
+                        lease.close();
+                    }
+                } catch (Exception ignored) { }
+            });
         });
-        if (!enqueued) file.close();
         return enqueued;
     }
 
