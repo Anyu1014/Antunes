@@ -69,16 +69,16 @@ assert.equal(await ctx.detailPage(),album);
 for(const h of [playlist,album]){
   assert.match(h,/class="collection-gradient"/);
   assert.match(h,/class="collection-top"[\s\S]*?aria-label="(?:歌单|专辑)内搜索"/);
-  assert(/class="collection-top-actions">[\s\S]*?aria-label="播放全部"[\s\S]*?aria-label="收藏"[\s\S]*?aria-label="(?:歌单|专辑)内搜索"/.test(h),
-    'top-right action order must be play, favorite, search');
+  assert(/class="collection-top-actions">[\s\S]*?aria-label="随机播放"[\s\S]*?aria-label="播放全部"[\s\S]*?aria-label="收藏"[\s\S]*?aria-label="(?:歌单|专辑)内搜索"/.test(h),
+    'top-right action order must be shuffle, play, favorite, search');
   assert.match(h,/aria-label="播放全部"><svg><\/svg><\/button>/);
   assert(!h.includes('分享')&&!h.includes('排序和更多')&&!h.includes('评论'));
 }
 for(const [html,wantGlass] of [[playlist,true],[album,false]]){
   const toolbar=html.slice(html.indexOf('class="collection-top"'),html.indexOf('class="collection-hero"'));
   const classes=[...toolbar.matchAll(/<button class="([^"]*)"/g)].map(m=>m[1].split(/\s+/));
-  assert.equal(classes.length,4);
-  assert(classes.every(tokens=>tokens.includes('glass')===wantGlass),'only the four playlist toolbar buttons must use glass');
+  assert.equal(classes.length,5);
+  assert(classes.every(tokens=>tokens.includes('glass')===wantGlass),'only the playlist toolbar buttons must use glass');
 }
 assert(classic.includes(ctx.playlistRowsHTML(tracks)));
 assert(playlist.includes(ctx.playlistRowsHTML(tracks)),'playlist rows must be the same HTML as classic');
@@ -296,7 +296,7 @@ const trailingStops=[...iosEdgeFade.matchAll(/\.init\(color: \.(clear|black)(?:\
   .map(m=>[Number(m[3]),m[1]==='clear'?0:Number(m[2]??1)]).filter(([pos])=>pos>=.5);
 const solidStops=landscapePlaylistSolid.match(/--collection-trailing-fade:([^;]+);/)[1];
 assert.deepEqual(maskStops(solidStops),[[0,1],...trailingStops],'match iOS right/bottom fade without restoring top/left fade');
-assert.match(ios,/ToolbarItemGroup\(placement: \.topBarTrailing\)[\s\S]*?action: play[\s\S]*?favorite\?\(\)[\s\S]*?action: search/);
+assert.match(ios,/ToolbarItemGroup\(placement: \.topBarTrailing\)[\s\S]*?action: shuffle[\s\S]*?action: play[\s\S]*?favorite\?\(\)[\s\S]*?action: search/);
 const landscapeHero=ios.slice(ios.indexOf('private func landscapeHero'),ios.indexOf('private func edgeFade'));
 assert.doesNotMatch(landscapeHero,/actionPills/);
 assert.match(landscapeHero,/collectionCopy[\s\S]*?height: copyHeight\(column: geo.size,[\s\S]*?alignment: \.bottom/);

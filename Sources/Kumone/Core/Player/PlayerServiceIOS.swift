@@ -183,7 +183,7 @@ final class PlayerService: ObservableObject {
     @Published private(set) var isFMMode = false
     @Published private(set) var fmUpcoming: [Track] = []
     private var fmRequestID: UUID?
-    private var activeQishuiScene: QishuiListeningScene?
+    @Published private(set) var activeQishuiScene: QishuiListeningScene?
     private var qishuiFeedState: QishuiFeedState?
     /// Where playback was most recently started from, newest first —
     /// surfaced as "Recently Played" in the Dock menu.
@@ -340,7 +340,10 @@ final class PlayerService: ObservableObject {
 
         #if os(iOS)
         do {
-            try AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, policy: .longFormAudio, options: [])
+            // 用默认 route-sharing policy。`.longFormAudio` 是给「整段长音频」准备的，
+            // 系统对它的后台生命周期管得更紧：锁屏连播一段时间后会把会话收回去，
+            // 之后 AVPlayer 还在但不再出声。音乐 App 走默认策略即可。
+            try AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, options: [])
             try AVAudioSession.sharedInstance().setActive(true)
         } catch {
             Self.resolveLog.warning("Failed to activate audio session: \(error.localizedDescription, privacy: .public)")
@@ -378,6 +381,8 @@ final class PlayerService: ObservableObject {
                 // FLAC 分支有自己的时钟；AVPlayer 没有 currentItem 时 time 会停在旧值，
                 // 两个时钟同时写 progress 就是「进度条在两首歌之间闪」。
                 guard self.flacPlayer == nil else { return }
+                // 切歌窗口里 engine 还挂在上一首上，这时候采时间会把进度条拽回去。
+                guard !self.isSwitchingTrack else { return }
                 let rawSeconds = time.seconds
                 guard rawSeconds.isFinite else { return }
                 let seconds = self.duration > 0 ? min(max(0, rawSeconds), self.duration) : max(0, rawSeconds)
@@ -492,6 +497,13 @@ final class PlayerService: ObservableObject {
             currentIndex = tracks.firstIndex(where: { $0.id == startTrack.id }) ?? 0
         }
         startPlaying(activeQueue[currentIndex])
+    }
+
+    func playShuffled(tracks: [Track], source: PlaySource, context: PlayContext? = nil) {
+        guard let first = tracks.randomElement() else { return }
+        // toggleShuffle() deliberately ignores radio mode; starting a collection leaves it.
+        shuffleEnabled = true
+        play(tracks: tracks, source: source, startAt: first, context: context)
     }
 
     func playTrack(_ track: Track) {
@@ -774,37 +786,40 @@ final class PlayerService: ObservableObject {
     // MARK: - Personal FM
 
     private var fmPrefersCurrentOfficial = false
+    private var radioPlatform: MusicPlatform?
+    private var fmRecent: [Int] = []
+    private var fmRejected: Set<Int> = []
+    private var qishuiPlayed: [QishuiPlayedMedia] = []
 
-    func startFM(preferCurrentOfficial: Bool? = nil) {
+    func startFM(preferCurrentOfficial: Bool? = nil, platform: MusicPlatform? = nil,
+                 scene: QishuiListeningScene? = nil) {
+        let target = platform ?? AccountStore.shared.activePlatform
+        let scene = target == .qishui ? (scene ?? .defaultRecommendation) : nil
+        if isFMMode, radioPlatform == target, activeQishuiScene == scene, isPlaying || fmRequestID != nil { return }
         beginPlaybackIntent()
-        guard fmRequestID == nil, !isFMMode || !isPlaying || activeQishuiScene != nil else { return }
-        recordRecent(.fm)
-        fmPrefersCurrentOfficial = preferCurrentOfficial ?? startsWithCurrentOfficial
-        activeQishuiScene = nil
-        qishuiFeedState = nil
-        isFMMode = true
-        shuffleEnabled = false
-        repeatMode = .off
-        queue = []
-        shuffledQueue = []
-        playNextList = []
-        currentIndex = -1
-        source = .none
-        Task { await fmAdvance() }
-    }
-
-    /// 汽水音乐推荐页「听歌模式」连续电台播放：保留当前模式并按页自动续播，不会播完一批就自动暂停。
-    func startQishuiScene(_ scene: QishuiListeningScene, initialTracks: [Track]) {
-        beginPlaybackIntent()
-        guard !initialTracks.isEmpty else { return }
-        initialTracks.forEach { ExtraPlatformRouter.shared.restore($0) }
-        recordRecent(PlayContext(kind: .fm, id: 0, name: scene.title))
+        pause()
+        resolveGeneration += 1
+        engine.replaceCurrentItem(with: nil)
+        stopFLAC()
+        releaseCurrentPlaybackResources()
+        currentTrack = nil
+        consecutiveFailures = 0
+        recordRecent(scene.map { PlayContext(kind: .fm, id: 0, name: $0.title) } ?? .fm)
+        radioPlatform = target
+        #if os(iOS)
+        // The station chooses the list; resolve its audio like ordinary recommendations.
+        fmPrefersCurrentOfficial = preferCurrentOfficial ?? true
+        #else
+        fmPrefersCurrentOfficial = target == AccountStore.shared.activePlatform && (preferCurrentOfficial ?? startsWithCurrentOfficial)
+        #endif
         activeQishuiScene = scene
-        var seed = QishuiMusicAPI.shared.feedState(.scene(scene))
-        seed.requestCount = 1
-        qishuiFeedState = seed
+        qishuiFeedState = nil
+        qishuiPlayed = []
+        fmRecent = []
+        fmRejected = []
+        fmUpcoming = []
         isFMMode = true
-        fmRequestID = nil
+        isBuffering = true
         shuffleEnabled = false
         repeatMode = .off
         queue = []
@@ -812,8 +827,6 @@ final class PlayerService: ObservableObject {
         playNextList = []
         currentIndex = -1
         source = .none
-        fmPrefersCurrentOfficial = startsWithCurrentOfficial
-        fmUpcoming = initialTracks
         Task { await fmAdvance() }
     }
 
@@ -826,56 +839,40 @@ final class PlayerService: ObservableObject {
     func fmTrash() {
         beginPlaybackIntent()
         guard isFMMode, let track = currentTrack else { return }
+        if fmRejected.count >= 256 { fmRejected.removeAll() }
+        fmRejected.insert(track.id)
+        fmUpcoming.removeAll { $0.id == track.id }
         let scope = offlineAccountScope
-        let isCustomScene = activeQishuiScene != nil || ExtraPlatformAuthStore.shared.activePlatform != nil
+        let netease = (radioPlatform ?? AccountStore.shared.activePlatform) == .netease && AccountStore.shared.hasAuthCookie
         Task {
             await fmAdvance()
-            guard scope == offlineAccountScope, !QQMusicAuth.shared.isActivePlatform, !isCustomScene else { return }
-            try? await MusicAPI.fmTrash(id: track.id)
+            if netease, scope == offlineAccountScope { try? await MusicAPI.fmTrash(id: track.id) }
         }
     }
 
-    private func fetchNextFMTracks() async -> [Track]? {
+    private func fetchNextFMTracks(for request: UUID, platform: MusicPlatform) async -> [Track] {
         if let scene = activeQishuiScene {
-            guard ExtraPlatformAuthStore.shared.activePlatform == .qishui else { return nil }
-            let state = qishuiFeedState ?? {
-                var s = QishuiMusicAPI.shared.feedState(.scene(scene))
-                s.requestCount = 1
-                return s
-            }()
-            let ticket = MusicProviderContext.shared.ticket
-            let played = [QishuiPlayedMedia(track: currentTrack, position: progress)].compactMap { $0 }
-            if let page = try? await QishuiMusicAPI.shared.feedPage(state, played: played),
-               MusicProviderContext.shared.ticket == ticket {
-                qishuiFeedState = page.state
-                let mapped = ExtraPlatformRouter.shared.tracks(page.songs)
-                if !mapped.isEmpty { return mapped }
+            let state = qishuiFeedState ?? QishuiMusicAPI.shared.feedState(.scene(scene))
+            let played = qishuiPlayed
+            do {
+                let page = try await ProviderPlatformOverride.runHome(as: .qishui) {
+                    try await QishuiMusicAPI.shared.feedPage(state, played: played)
+                }
+                guard fmRequestID == request else { return [] }
+                qishuiFeedState = page.state.hasMore && !page.songs.isEmpty ? page.state : nil
+                return ExtraPlatformRouter.shared.tracks(page.songs)
+            } catch {
+                if fmRequestID == request { qishuiFeedState = nil }
+                return []
             }
-            return try? await ExtraPlatformRouter.shared.qishuiSceneTracks(scene)
         }
-        if QQMusicAuth.shared.isActivePlatform {
-            let qqTracks = await QQMusicAuth.shared.fetchFMTracks()
-            return qqTracks.isEmpty ? nil : qqTracks
-        }
-        return try? await MusicAPI.personalFM()
-    }
-
-    private func appendFMTracks(_ more: [Track]) {
-        guard !more.isEmpty else { return }
-        var seen = Set(fmUpcoming.map(\.id))
-        if let cur = currentTrack?.id { seen.insert(cur) }
-        let fresh = more.filter { seen.insert($0.id).inserted }
-        if !fresh.isEmpty {
-            fmUpcoming.append(contentsOf: fresh)
-        } else {
-            let fallback = more.filter { $0.id != currentTrack?.id }
-            fmUpcoming.append(contentsOf: fallback.isEmpty ? more : fallback)
-        }
+        return (try? await RecommendationSongLists.load(platform, roaming: true).tracks) ?? []
     }
 
     private func fmAdvance() async {
         guard isFMMode, fmRequestID == nil else { return }
         if usesOfflineQueue {
+            isBuffering = false
             advanceOffline()
             return
         }
@@ -885,40 +882,51 @@ final class PlayerService: ObservableObject {
         let generation = resolveGeneration
         defer { if fmRequestID == request { fmRequestID = nil } }
 
-        func isCurrent(_ generation: Int) -> Bool {
+        func isCurrent() -> Bool {
             fmRequestID == request && isFMMode && scope == offlineAccountScope
                 && generation == resolveGeneration && !Task.isCancelled
         }
+        if activeQishuiScene != nil, let played = QishuiPlayedMedia(track: currentTrack, position: progress) {
+            qishuiPlayed.append(played)
+            if qishuiPlayed.count > 24 { qishuiPlayed.removeFirst() }
+        }
         if fmUpcoming.isEmpty {
+            isBuffering = true
+            beginBackgroundTransitionTask()
+            var fallback: [Track] = []
             for attempt in 0..<3 {
-                guard isCurrent(generation) else { return }
-                let tracks = await fetchNextFMTracks()
-                guard isCurrent(generation) else { return }
-                if let tracks, !tracks.isEmpty {
-                    fmUpcoming = tracks
+                guard isCurrent() else { return }
+                let tracks = await fetchNextFMTracks(for: request, platform: radioPlatform ?? AccountStore.shared.activePlatform)
+                guard isCurrent() else { return }
+                var seen = Set<Int>()
+                let available = tracks.filter { $0.id != currentTrack?.id && !fmRejected.contains($0.id) && seen.insert($0.id).inserted }
+                    .map { $0.preferringActiveOfficial(fmPrefersCurrentOfficial) }
+                if !available.isEmpty { fallback = available }
+                let fresh = available.filter { !fmRecent.contains($0.id) }
+                if !fresh.isEmpty {
+                    fmUpcoming = Array(fresh.prefix(30))
                     break
                 }
-                if attempt == 2 {
-                    ToastCenter.shared.show(String(localized: "获取私人漫游数据失败"))
-                    return
-                }
-                try? await Task.sleep(for: .seconds(1))
+                // A finite or stale Qishui feed must begin a new session, not end playback.
+                if activeQishuiScene != nil { qishuiFeedState = nil }
+                if attempt < 2, available.isEmpty { try? await Task.sleep(for: .milliseconds(350)) }
+                if !available.isEmpty, activeQishuiScene == nil { break }
             }
+            if fmUpcoming.isEmpty { fmUpcoming = Array(fallback.prefix(30)) }
         }
-        guard isCurrent(generation), !fmUpcoming.isEmpty else { return }
-        let track = fmUpcoming.removeFirst().preferringActiveOfficial(fmPrefersCurrentOfficial)
+        guard isCurrent() else { return }
+        guard !fmUpcoming.isEmpty else {
+            isBuffering = false
+            endBackgroundTransitionTask()
+            if engine.currentItem == nil || progress >= duration { isPlaying = false }
+            ToastCenter.shared.show(String(localized: "暂未取得下一首，请点击下一首重试"))
+            return
+        }
+        let track = fmUpcoming.removeFirst()
+        fmRecent.append(track.id)
+        if fmRecent.count > 64 { fmRecent.removeFirst(fmRecent.count - 64) }
         pendingAutoAdvance = true
         startPlaying(track)
-        fmRequestID = nil
-        if fmUpcoming.count <= 2 {
-            let playingGeneration = resolveGeneration
-            let sceneSnapshot = activeQishuiScene
-            let more = await fetchNextFMTracks()
-            guard fmRequestID == nil, isFMMode, scope == offlineAccountScope, !Task.isCancelled,
-                  playingGeneration == resolveGeneration, activeQishuiScene == sceneSnapshot,
-                  let more, !more.isEmpty else { return }
-            appendFMTracks(more)
-        }
     }
 
     // MARK: - Advancing
@@ -1071,8 +1079,15 @@ final class PlayerService: ObservableObject {
         if let pending = pendingCachedStream, pending.trackID != track.id { pendingCachedStream = nil }
         // 后台切歌时先申请短暂后台执行租约，防止停止上一首音频引擎到新歌网络取链起播之间的空窗被系统挂起。
         beginBackgroundTransitionTask()
-        engine.pause()
-        engine.replaceCurrentItem(with: nil)
+        // 切歌期间**不摘当前 item**。iOS 只在 App 持续输出音频时才不给后台进程挂起；
+        // 这里先 pause 再 replaceCurrentItem(nil) 等于主动开一段静音空窗，锁屏连播
+        // 几首后必然被挂起 —— 表现就是「锁屏播几首突然停、点锁屏播放没反应、要回 App」。
+        // 旧 item 继续出声，新 item 就绪时在 resolveAndLoad 尾部 replace + play。
+        // 旧 item 的结束回调要在这里摘掉，否则它在窗口里播完会再推一次队列。
+        if let old = endObserver {
+            NotificationCenter.default.removeObserver(old)
+            endObserver = nil
+        }
         stopFLAC()
         customPlaybackFile = nil
         offlineScan?.cancel()
@@ -1124,6 +1139,20 @@ final class PlayerService: ObservableObject {
         }
         Task {
             await loadLyrics(for: track, generation: generation)
+        }
+        if isFMMode, radioMetadataPlatform(for: track) == .netease,
+           track.album.picUrl?.isEmpty != false {
+            Task {
+                guard let details = try? await MusicAPI.songDetails(ids: [track.id], sourcePlatform: .netease),
+                      let official = details.songs.first(where: { $0.id == track.id }),
+                      generation == resolveGeneration, isFMMode,
+                      let current = currentTrack, current.id == track.id else { return }
+                let updated = current.preservingCover(from: official)
+                if updated.album.picUrl != current.album.picUrl {
+                    currentTrack = updated
+                    NowPlayingManager.shared.updateMetadata(for: updated, duration: duration)
+                }
+            }
         }
     }
 
@@ -1540,6 +1569,10 @@ final class PlayerService: ObservableObject {
             advanceToNext(userInitiated: false)
         } else {
             isPlaying = false
+            isSwitchingTrack = false
+            // 连续失败放弃：切歌期间旧 item 还在出声，这里必须真的停掉。
+            engine.pause()
+            engine.replaceCurrentItem(with: nil)
         }
     }
 
@@ -2383,8 +2416,28 @@ final class PlayerService: ObservableObject {
         }
     }
 
+    private func usesRadioLyrics(for track: Track) -> Bool {
+        isFMMode && currentTrack?.id == track.id
+    }
+
+    private func radioMetadataPlatform(for track: Track) -> MusicPlatform {
+        if let radioPlatform { return radioPlatform }
+        if let source = track.platformSong?.source, let provider = MusicPlatform(rawValue: source.rawValue) { return provider }
+        return QQMusicAuth.shared.trackMeta(for: track.id) == nil ? .netease : .qq
+    }
+
+    func availableLyricsSources(for track: Track) -> [LyricsSourcePreference] {
+        usesRadioLyrics(for: track) ? [.auto] : LyricsSourcePreference.allCases
+    }
+
+    func lyricsSource(for track: Track) -> LyricsSourcePreference {
+        usesRadioLyrics(for: track) ? .auto : FallbackLyricsService.source(for: track.id)
+    }
+
     func selectLyricsSource(_ source: LyricsSourcePreference, for track: Track) {
-        FallbackLyricsService.setSource(source, for: track.id)
+        if !usesRadioLyrics(for: track) {
+            FallbackLyricsService.setSource(source, for: track.id)
+        }
         guard currentTrack?.id == track.id else {
             ToastCenter.shared.show("已设为：\(source.title)")
             return
@@ -2411,8 +2464,9 @@ final class PlayerService: ObservableObject {
             }
         }
         let scope = offlineAccountScope
-        let manualSource = FallbackLyricsService.source(for: track.id)
-        if !forceReload && manualSource == .auto, let scope,
+        let radio = usesRadioLyrics(for: track)
+        let manualSource = lyricsSource(for: track)
+        if !forceReload && manualSource == .auto && (!radio || usesOfflineQueue), let scope,
            let saved = await OfflineMetadataStore.shared.lyrics(trackID: track.id, scope: scope),
            FallbackLyricsService.hasUsableLyrics(saved) {
             guard generation == resolveGeneration else { return false }
@@ -2424,19 +2478,36 @@ final class PlayerService: ObservableObject {
         if manualSource != .auto {
             response = await FallbackLyricsService.resolve(for: track, source: manualSource)
         } else {
-            if let qqMeta = QQMusicAuth.shared.trackMeta(for: track.id) {
+            if radio {
+                let platform = radioMetadataPlatform(for: track)
+                switch platform {
+                case .netease:
+                    response = try? await MusicAPI.withNeteaseRecommendationSession {
+                        try await MusicAPI.lyric(id: track.id)
+                    }
+                case .qq:
+                    if let meta = QQMusicAuth.shared.trackMeta(for: track.id) {
+                        response = await QQMusicAuth.shared.fetchLyrics(songmid: meta.mid)
+                    }
+                case .kugou, .qishui, .bodian:
+                    response = try? await ProviderPlatformOverride.runHome(as: platform) {
+                        try await ExtraPlatformRouter.shared.lyric(id: track.id)
+                    }
+                }
+            } else if let qqMeta = QQMusicAuth.shared.trackMeta(for: track.id) {
                 response = await QQMusicAuth.shared.fetchLyrics(songmid: qqMeta.mid)
             } else if QQMusicAuth.shared.isActivePlatform {
                 response = nil
             } else {
                 response = try? await MusicAPI.lyric(id: track.id)
             }
-            // 五平台统一自动配对规则：标记为没有歌词（暂无歌词）时，在五个可选歌词来源中分别配对；
-            // 找到歌词则自动将当前单曲的歌词来源改为命中的来源并记忆；五个来源均没有则保持默认（auto）不动。
+            // 官方暂无歌词时再自动配对；电台不改变单曲原有的手动来源设置。
             if !FallbackLyricsService.hasUsableLyrics(response) {
                 if let matched = await FallbackLyricsService.resolveWithSource(for: track) {
                     response = matched.response
-                    FallbackLyricsService.setSource(matched.source, for: track.id)
+                    if !radio, generation == resolveGeneration {
+                        FallbackLyricsService.setSource(matched.source, for: track.id)
+                    }
                 }
             }
         }
@@ -2752,7 +2823,7 @@ final class PlayerService: ObservableObject {
         beginPlaybackIntent()
         // Personal FM is a stream, not a fixed list — restart it in place.
         let preferred = startsWithCurrentOfficial
-        guard context.kind != .fm else { return startFM(preferCurrentOfficial: preferred) }
+        guard context.kind != .fm else { return startFM() }
         Task {
             do {
                 guard let resolved = try await resolve(context) else { return }

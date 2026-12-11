@@ -19,7 +19,9 @@ enum ProviderPlatformOverride {
     }
 
     @MainActor private static func homeAccount(for target: MusicPlatform) -> SavedPlaybackAccount? {
-        ExtraPlatformAuthStore.shared.savedPlaybackAccounts().first { $0.platform == target.source }
+        ExtraPlatformAuthStore.shared.savedPlaybackAccounts().first {
+            $0.platform == target.source && !AccountSessionHealth.isExpired(platform: target, id: $0.id)
+        }
     }
 
     @MainActor static func hasHomeAccount(for target: MusicPlatform) -> Bool {

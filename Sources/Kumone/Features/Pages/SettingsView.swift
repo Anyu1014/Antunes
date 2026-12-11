@@ -42,6 +42,17 @@ struct SettingsSheet: View {
 #endif
 
 struct SettingsView: View {
+    #if os(iOS)
+    @State private var wallpaperMenu = false
+    @State private var wallpaperTarget: WallpaperTarget?
+
+    private var wallpaperSummary: String {
+        let v = libraryWallpaper.isEmpty ? "竖屏未设置" : "竖屏已设置"
+        let h = libraryWallpaperLandscape.isEmpty ? "横屏未设置" : "横屏已设置"
+        return "\(v) · \(h)"
+    }
+    #endif
+
     @ObservedObject private var playbackSources = PlaybackSources.shared
     @ObservedObject private var customSources = CustomSourceStore.shared
     private var playbackSourceMode: Binding<String> {
@@ -62,6 +73,13 @@ struct SettingsView: View {
     @AppStorage("tabBarShowsLabels") private var showsTabBarLabels = false
     @AppStorage("librarySearchButton") private var librarySearchButton = true
     @AppStorage("bottomBarLyrics") private var bottomBarLyrics = true
+    @AppStorage("libraryGlass") private var libraryGlassOn = false
+    #if os(iOS)
+    // 「我的」页壁纸：横竖屏各存一张 JPEG，键名与安卓端 prefs 对应
+    @AppStorage("libraryWallpaper") private var libraryWallpaper = Data()
+    @AppStorage("libraryWallpaperLandscape") private var libraryWallpaperLandscape = Data()
+    @AppStorage("libraryWallpaperAllTabs") private var libraryWallpaperAllTabs = false
+    #endif
     @AppStorage("lyricBarAlignment") private var lyricBarAlignment = "center"
     @AppStorage("tabOrder") private var tabOrder = "home,explore,fm,search,library"
     @AppStorage("startTab") private var startTab = "library"
@@ -809,6 +827,54 @@ struct SettingsView: View {
                     Text("居右").tag("right")
                 }
                 Toggle("底栏文字", isOn: $showsTabBarLabels)
+                // 与安卓「外观」同序：底栏文字 → “我的”页玻璃 → 我的页搜索按钮。
+                // 只有一个开关：材质随设备自动选——iOS 26+ 液态玻璃，其余磨砂玻璃。
+                Toggle(isOn: $libraryGlassOn) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("“我的”页玻璃")
+                        Text("自动按设备选：iOS 26+ 液态玻璃，其余磨砂")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                if libraryGlassOn {
+                    Button { wallpaperMenu = true } label: {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("“我的”页壁纸").foregroundStyle(.primary)
+                                Text(wallpaperSummary).font(.caption).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.tertiary)
+                        }
+                    }
+                    .confirmationDialog("“我的”页壁纸", isPresented: $wallpaperMenu, titleVisibility: .visible) {
+                        Button(libraryWallpaper.isEmpty ? "选择竖屏壁纸" : "更换竖屏壁纸") { wallpaperTarget = .portrait }
+                        Button(libraryWallpaperLandscape.isEmpty ? "选择横屏壁纸" : "更换横屏壁纸") { wallpaperTarget = .landscape }
+                        // 两张各管各的方向，清除也分开
+                        if !libraryWallpaper.isEmpty {
+                            Button("清除竖屏壁纸", role: .destructive) { libraryWallpaper = Data() }
+                        }
+                        if !libraryWallpaperLandscape.isEmpty {
+                            Button("清除横屏壁纸", role: .destructive) { libraryWallpaperLandscape = Data() }
+                        }
+                        Button("取消", role: .cancel) {}
+                    }
+                    .sheet(item: $wallpaperTarget) { target in
+                        WallpaperCropView(target: target) { data in
+                            guard let data else { return }
+                            if target == .portrait { libraryWallpaper = data } else { libraryWallpaperLandscape = data }
+                        }
+                    }
+                    if !libraryWallpaper.isEmpty || !libraryWallpaperLandscape.isEmpty {
+                        Toggle(isOn: $libraryWallpaperAllTabs) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("壁纸用于其他板块页")
+                                Text("关闭时只在“我的”页显示").font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                }
                 Toggle("我的页搜索按钮", isOn: $librarySearchButton)
                 #endif
                 #if os(macOS)

@@ -1293,26 +1293,28 @@ final class ExtraPlatformRouter {
     }
 
     func kugouExplorePlaylists(sort: KugouMusicAPI.PlaylistSort) async throws -> [PlaylistSummary] {
-        guard activePlatform == .kugou else { throw MusicProviderError.unsupported }
-        let ticket = MusicProviderContext.shared.ticket
-        let lists = try await KugouMusicAPI.shared.sortedPlaylists(sort)
-        try MusicProviderContext.shared.check(ticket)
-        return try lists.map { try registerPlaylist($0) }
+        try await ProviderPlatformOverride.runHome(as: .kugou) {
+            let ticket = MusicProviderContext.shared.ticket
+            let lists = try await KugouMusicAPI.shared.sortedPlaylists(sort)
+            try MusicProviderContext.shared.check(ticket)
+            return try lists.map { try registerPlaylist($0) }
+        }
     }
 
     func bodianExplorePlaylists(category: String, limit: Int = 50, offset: Int = 0) async throws
         -> (playlists: [PlaylistSummary], hasMore: Bool) {
-        guard activePlatform == .bodian else { throw MusicProviderError.unsupported }
-        let ticket = MusicProviderContext.shared.ticket
-        if let catID = BodianMusicAPI.playlistCategories.first(where: { $0.name == category })?.id {
-            let page = try await BodianMusicAPI.shared.categoryPlaylists(catID, limit: limit, offset: offset)
+        try await ProviderPlatformOverride.runHome(as: .bodian) {
+            let ticket = MusicProviderContext.shared.ticket
+            if let catID = BodianMusicAPI.playlistCategories.first(where: { $0.name == category })?.id {
+                let page = try await BodianMusicAPI.shared.categoryPlaylists(catID, limit: limit, offset: offset)
+                try MusicProviderContext.shared.check(ticket)
+                return (try page.playlists.map { try registerPlaylist($0) }, page.hasMore)
+            }
+            if offset > 0 { return ([], false) }
+            let lists = try await BodianMusicAPI.shared.homePlaylists()
             try MusicProviderContext.shared.check(ticket)
-            return (try page.playlists.map { try registerPlaylist($0) }, page.hasMore)
+            return (try lists.map { try registerPlaylist($0) }, false)
         }
-        if offset > 0 { return ([], false) }
-        let lists = try await BodianMusicAPI.shared.homePlaylists()
-        try MusicProviderContext.shared.check(ticket)
-        return (try lists.map { try registerPlaylist($0) }, false)
     }
 
     func qishuiListeningScenes() async throws -> [QishuiListeningScene] {
@@ -1346,12 +1348,13 @@ final class ExtraPlatformRouter {
 
     func qishuiDiscoveryPlaylists(excluding exposureIDs: [UInt64]) async throws
         -> (playlists: [PlaylistSummary], exposureIDs: [UInt64], hasMore: Bool) {
-        guard activePlatform == .qishui else { throw MusicProviderError.unsupported }
-        let ticket = MusicProviderContext.shared.ticket
-        let page = try await QishuiMusicAPI.shared.discoveryPlaylists(excluding: exposureIDs)
-        try MusicProviderContext.shared.check(ticket)
-        let summaries = try page.items.map { try registerPlaylist($0) }
-        return (summaries, page.exposureIDs, page.hasMore)
+        try await ProviderPlatformOverride.runHome(as: .qishui) {
+            let ticket = MusicProviderContext.shared.ticket
+            let page = try await QishuiMusicAPI.shared.discoveryPlaylists(excluding: exposureIDs)
+            try MusicProviderContext.shared.check(ticket)
+            let summaries = try page.items.map { try registerPlaylist($0) }
+            return (summaries, page.exposureIDs, page.hasMore)
+        }
     }
 
     func subscribePlaylist(id: Int, subscribe: Bool) async throws {

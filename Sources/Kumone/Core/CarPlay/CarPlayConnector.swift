@@ -504,7 +504,7 @@ public final class CarPlayConnector: NSObject {
         case .daily:
             pushLibraryEntry(.daily, liked: nil)
         case .fm:
-            PlayerService.shared.startFM(preferCurrentOfficial: false)
+            PlayerService.shared.startFM()
         case .heartbeat:
             startHeartbeatMode()
         }
@@ -643,7 +643,7 @@ public final class CarPlayConnector: NSObject {
     private func handleFMTap() {
         let player = PlayerService.shared
         if !player.isFMMode {
-            player.startFM(preferCurrentOfficial: false)
+            player.startFM()
         } else if player.isPlaying {
             player.fmNext()
         } else {

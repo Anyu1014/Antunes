@@ -127,10 +127,10 @@ struct QQHomeView: View {
 
     private func homeBody(featureCardWidth: CGFloat, featureGap: CGFloat, columns: QQHomeColumn) -> some View {
         let shortcuts = HomeSupplement.shortcuts.filter { slot in
-            account.activePlatform == .qq && showsHomeSection(slot.rawValue)
+            showsHomeSection(slot.rawValue) && (slot != .heartbeat || account.activePlatform == .qq)
         }
         return LazyVStack(alignment: .leading, spacing: Theme.Layout.sectionSpacing) {
-            if columns != .right, qqAuth.homeAccountUin != "0", !shortcuts.isEmpty {
+            if columns != .right, !shortcuts.isEmpty {
                 featureCards(width: featureCardWidth, gap: featureGap, shortcuts: shortcuts)
                     .padding(.top, 8)
             }
@@ -255,12 +255,13 @@ struct QQHomeView: View {
             HStack(spacing: gap) {
                 Color.clear.frame(width: max(0, Theme.Layout.contentInset - 16), height: 1)
                 if shortcuts.contains(.daily) {
-                    NavigationLink(value: Destination.daily) {
+                    NavigationLink(value: Destination.recommendationSongs(.qq, roaming: false)) {
                         FeatureCard(
                             title: "每日推荐",
                             subtitle: "每天 30 首，发现好音乐",
                             icon: "calendar",
-                            coverURL: URL(string: newSongs.first?.album.picUrl ?? ""),
+                            gradient: Theme.brandCardColors(.qq),
+                            dailyPlatform: .qq,
                             showsDate: true,
                             width: width
                         )
@@ -270,19 +271,13 @@ struct QQHomeView: View {
 
                 if shortcuts.contains(.privateFM) {
                     Button {
-                        Task {
-                            let tracks = await qqAuth.fetchFMTracks()
-                            if !tracks.isEmpty {
-                                player.play(tracks: tracks, source: .none)
-                            }
-                        }
+                        player.startFM(platform: .qq)
                     } label: {
                         FeatureCard(
                             title: "私人漫游",
                             subtitle: "根据你的口味漫游好音乐",
                             icon: "wave.3.right.circle.fill",
-                            gradient: [Color(red: 0.16, green: 0.20, blue: 0.42),
-                                       Color(red: 0.36, green: 0.24, blue: 0.62)],
+                            gradient: Theme.brandCardColors(.qq),
                             width: width
                         )
                     }
@@ -327,7 +322,8 @@ struct QQExploreView: View {
     @State private var selected = "推荐歌单"
     @State private var playlists: [QQMusicAuth.PlaylistSummary]
     @State private var hasMore: Bool
-    @State private var isLoading = false
+    @State private var pending: UUID?
+    private var isLoading: Bool { pending != nil }
 
     @MainActor
     init() {
@@ -364,7 +360,7 @@ struct QQExploreView: View {
                     CardGrid {
                         ForEach(playlists) { item in
                             NavigationLink {
-                                QQPlaylistDetailView(playlist: item)
+                                QQPlaylistDetailView(playlist: item, publicRead: true)
                             } label: {
                                 CoverCardBody(
                                     coverURL: URL(string: item.coverURL),
@@ -393,20 +389,21 @@ struct QQExploreView: View {
             }
         }
         .navigationTitle("精选")
-        .task(id: selected) {
-            if let cached = qqAuth.cachedExplore(category: selected), !cached.isEmpty {
-                playlists = cached
-                hasMore = selected != "排行榜" && cached.count >= 30
-            }
+        .task(id: qqAuth.homeAccountUin + ":" + selected) {
+            playlists = qqAuth.cachedExplore(category: selected) ?? []
+            hasMore = selected != "排行榜" && playlists.count >= 30
             await load(append: false)
         }
     }
 
     private func load(append: Bool) async {
-        guard !isLoading else { return }
-        isLoading = true
+        guard !append || !isLoading else { return }
+        let request = UUID(), category = selected, account = qqAuth.homeAccountUin
+        pending = request
+        defer { if pending == request { pending = nil } }
         let offset = append ? playlists.count : 0
-        let res = await qqAuth.fetchExplore(category: selected, offset: offset)
+        let res = await qqAuth.fetchExplore(category: category, offset: offset)
+        guard !Task.isCancelled, pending == request, selected == category, qqAuth.homeAccountUin == account else { return }
         if append {
             let existing = Set(playlists.map(\.id))
             playlists += res.playlists.filter { !existing.contains($0.id) }
@@ -414,7 +411,6 @@ struct QQExploreView: View {
             playlists = res.playlists
         }
         hasMore = res.more
-        isLoading = false
     }
 }
 
@@ -471,7 +467,8 @@ struct QQAlbumDetailView: View {
                 author: detail?.album.artistName ?? album.artistName,
                 description: detail?.description.isEmpty == false ? detail?.description : nil,
                 canPlay: !songs.isEmpty,
-                play: { player.play(tracks: songs, source: .none) }
+                play: { player.play(tracks: songs, source: .none) },
+                shuffle: { player.playShuffled(tracks: songs, source: .none) }
             ) {
                 EmptyView()
             } rows: {
@@ -557,17 +554,24 @@ struct QQAlbumDetailView: View {
                 Spacer(minLength: 0)
             }
             if !songs.isEmpty {
-                Button {
-                    player.play(tracks: songs, source: .none)
-                } label: {
-                    Label("播放全部 (\(songs.count))", systemImage: "play.fill")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 20)
-                        .padding(.vertical, 10)
-                        .background(Theme.accentGradient, in: Capsule())
+                HStack(spacing: 10) {
+                    Button {
+                        player.play(tracks: songs, source: .none)
+                    } label: {
+                        Label("播放全部 (\(songs.count))", systemImage: "play.fill")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 20)
+                            .padding(.vertical, 10)
+                            .background(Theme.accentGradient, in: Capsule())
+                    }
+                    .buttonStyle(.pressable)
+                    #if os(iOS)
+                    CollectionShuffleButton(enabled: true) {
+                        player.playShuffled(tracks: songs, source: .none)
+                    }
+                    #endif
                 }
-                .buttonStyle(.pressable)
             }
         }
     }

@@ -161,6 +161,7 @@ struct AlbumDetailView: View {
                 isFavorite: isSubscribed, canPlay: !tracks.isEmpty,
                 play: { player.play(tracks: tracks, source: .album(albumID), context: .album(id: albumID, name: album.name)) },
                 favorite: account.isLoggedIn ? { toggleSubscribe() } : nil,
+                shuffle: { playShuffled(album) },
                 searchLabel: "在专辑内查找", search: search
             ) {
                 HStack(spacing: 10) {
@@ -190,6 +191,25 @@ struct AlbumDetailView: View {
                     }
                 }
             }
+        }
+    }
+
+    private func playShuffled(_ album: AlbumDetail) {
+        player.playShuffled(tracks: tracks, source: .album(albumID),
+                            context: .album(id: albumID, name: album.name))
+    }
+
+    @ViewBuilder private var collectionFavorite: some View {
+        if account.isLoggedIn {
+            Button { toggleSubscribe() } label: {
+                Image(systemName: isSubscribed ? "checkmark" : "plus")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(isSubscribed ? Theme.accent : .primary)
+                    .frame(width: 44, height: 44)
+                    .background { collectionRoundGlassSurface() }
+            }
+            .buttonStyle(.pressable)
+            .accessibilityLabel(isSubscribed ? "取消收藏专辑" : "收藏专辑")
         }
     }
 
@@ -346,6 +366,9 @@ struct AlbumDetailView: View {
 
             // Compact Action Bar
             HStack(spacing: 10) {
+                #if os(iOS)
+                collectionFavorite
+                #endif
                 Button {
                     player.play(tracks: tracks, source: .album(albumID),
                                 context: .album(id: albumID, name: album.name))
@@ -362,9 +385,15 @@ struct AlbumDetailView: View {
                     .shadow(color: Theme.accent.opacity(0.3), radius: 6, y: 2)
                 }
                 .buttonStyle(.pressable)
+                #if os(iOS)
+                CollectionShuffleButton(enabled: !tracks.isEmpty) {
+                    playShuffled(album)
+                }
+                #endif
 
                 DownloadCollectionButton(tracks: tracks, owner: "album:\(albumID)", name: album.name, compact: true)
 
+                #if os(macOS)
                 if account.isLoggedIn {
                     Button {
                         toggleSubscribe()
@@ -377,6 +406,7 @@ struct AlbumDetailView: View {
                     }
                     .buttonStyle(.pressable)
                 }
+                #endif
             }
         }
     }
@@ -437,6 +467,9 @@ struct AlbumDetailView: View {
                 Spacer(minLength: 4)
 
                 HStack(spacing: 10) {
+                    #if os(iOS)
+                    collectionFavorite
+                    #endif
                     Button {
                         player.play(tracks: tracks, source: .album(albumID),
                                 context: .album(id: albumID, name: album.name))
@@ -450,9 +483,15 @@ struct AlbumDetailView: View {
                             .shadow(color: Theme.accent.opacity(0.3), radius: 6, y: 2)
                     }
                     .buttonStyle(.pressable)
+                    #if os(iOS)
+                    CollectionShuffleButton(enabled: !tracks.isEmpty) {
+                        playShuffled(album)
+                    }
+                    #endif
 
                     DownloadCollectionButton(tracks: tracks, owner: "album:\(albumID)", name: album.name)
 
+                    #if os(macOS)
                     if account.isLoggedIn {
                         Button {
                             toggleSubscribe()
@@ -466,6 +505,7 @@ struct AlbumDetailView: View {
                         }
                         .buttonStyle(.pressable)
                     }
+                    #endif
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)

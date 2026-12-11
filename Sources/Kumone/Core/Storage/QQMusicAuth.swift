@@ -946,7 +946,7 @@ final class QQMusicAuth: ObservableObject {
 
     func cachedExplore(category: String) -> [PlaylistSummary]? {
         let safe = category.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? "default"
-        let file = Self.playlistCacheDir.appendingPathComponent("explore-\(safe).json")
+        let file = Self.playlistCacheDir.appendingPathComponent("explore-\(homeAccountUin)-\(safe).json")
         guard let data = try? Data(contentsOf: file),
               let list = try? JSONDecoder().decode([PlaylistSummary].self, from: data),
               !list.isEmpty
@@ -960,7 +960,7 @@ final class QQMusicAuth: ObservableObject {
         let dir = Self.playlistCacheDir
         if let data = try? JSONEncoder().encode(playlists) {
             try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-            try? data.write(to: dir.appendingPathComponent("explore-\(safe).json"), options: .atomic)
+            try? data.write(to: dir.appendingPathComponent("explore-\(homeAccountUin)-\(safe).json"), options: .atomic)
         }
     }
 
@@ -1454,15 +1454,16 @@ final class QQMusicAuth: ObservableObject {
     }
 
     func fetchExplore(category: String, offset: Int) async -> (playlists: [PlaylistSummary], more: Bool) {
+        let scope = homeAccountUin
         if category == "排行榜" {
             let list = await fetchTopLists()
-            if offset == 0 { storeCachedExplore(category: category, playlists: list) }
+            if offset == 0, scope == homeAccountUin, !Task.isCancelled { storeCachedExplore(category: category, playlists: list) }
             return (list, false)
         }
         let catId = Self.categoryId(for: category)
         let sortId = category == "精品歌单" ? 2 : 5
         let list = await fetchDissByTag(categoryId: catId, sortId: sortId, sin: offset, ein: offset + 29)
-        if offset == 0 { storeCachedExplore(category: category, playlists: list) }
+        if offset == 0, scope == homeAccountUin, !Task.isCancelled { storeCachedExplore(category: category, playlists: list) }
         return (list, list.count >= 30)
     }
 
@@ -1495,7 +1496,7 @@ final class QQMusicAuth: ObservableObject {
     }
 
     func cachedDailyTracks() -> [Track]? {
-        let scope = activeUin.isEmpty ? "0" : activeUin
+        let scope = homeAccountUin
         let file = Self.playlistCacheDir.appendingPathComponent("daily-\(scope)-\(Self.dailyDateKey()).json")
         guard let data = try? Data(contentsOf: file),
               let entries = try? JSONDecoder().decode([CachedTrackEntry].self, from: data),
@@ -1511,7 +1512,7 @@ final class QQMusicAuth: ObservableObject {
         if let cached = cachedDailyTracks(), !cached.isEmpty {
             return cached
         }
-        let scope = activeUin.isEmpty ? "0" : activeUin
+        let scope = homeAccountUin
         let dateKey = Self.dailyDateKey()
         let poolIDs = ["26", "27", "4", "62"]
         var combined: [Track] = []
@@ -1525,7 +1526,7 @@ final class QQMusicAuth: ObservableObject {
             }
             if combined.count >= 30 { break }
         }
-        guard !combined.isEmpty else { return [] }
+        guard !combined.isEmpty, scope == homeAccountUin else { return [] }
         let entries: [CachedTrackEntry] = combined.map { t in
             let meta = trackRegistry[t.id]
             return CachedTrackEntry(track: t, mid: meta?.mid ?? "", mediaMid: meta?.mediaMid ?? "")

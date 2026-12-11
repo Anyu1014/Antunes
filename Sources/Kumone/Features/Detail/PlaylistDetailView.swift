@@ -241,6 +241,17 @@ struct PlaylistDetailView: View {
                 if !isLandscape || !showsGradient {
                     searchToolbar(searchProxy, usesGradient: gradientStyle != nil)
                 }
+                if !(showsGradient && isLandscape && gradientStyle == .coverFlow) {
+                    ToolbarItem(placement: .principal) {
+                        Text(isSearchActive
+                             ? String(localized: "搜索歌单内歌曲")
+                             : (model.detail?.name ?? ""))
+                            .font(.headline)
+                            .lineLimit(1)
+                            .opacity(headerStuck || isSearchActive ? 1 : 0)
+                            .animation(.easeInOut(duration: 0.18), value: headerStuck)
+                    }
+                }
             }
         }
         .navigationTitle("")
@@ -248,17 +259,6 @@ struct PlaylistDetailView: View {
         .toolbarBackground(.hidden, for: .navigationBar)
         .progressiveTopBarInLandscape()
         .background(Platform.windowBackgroundColor.ignoresSafeArea())
-        .toolbar {
-            ToolbarItem(placement: .principal) {
-                Text(isSearchActive
-                     ? String(localized: "搜索歌单内歌曲")
-                     : (model.detail?.name ?? ""))
-                    .font(.headline)
-                    .lineLimit(1)
-                    .opacity(headerStuck || isSearchActive ? 1 : 0)
-                    .animation(.easeInOut(duration: 0.18), value: headerStuck)
-            }
-        }
         .scrollDismissesKeyboard(.interactively)
         #endif
     }
@@ -400,6 +400,7 @@ struct PlaylistDetailView: View {
             isFavorite: detail.subscribed, canPlay: !playable.isEmpty,
             play: { player.play(tracks: playable, source: .playlist(playlistID), context: .playlist(id: playlistID, name: detail.name)) },
             favorite: !isOwnPlaylist && canUseCurrentAccount && account.isLoggedIn ? { toggleSubscribe(detail) } : nil,
+            shuffle: { playShuffled(detail) },
             search: search
         ) {
             if isSelecting {
@@ -412,9 +413,6 @@ struct PlaylistDetailView: View {
                     if isNeteaseLikedPlaylist {
                         heartbeatCircleButton()
                     }
-                    // 随机播放：有心动时夹在心动与选择之间，没有心动就直接挨着选择；
-                    // 进选择态后整行被 selectionBar 顶掉，这颗按钮随之隐藏。
-                    shuffleButton(detail)
                     selectToggleButton()
                     downloadButton(detail, compact: true)
                 }
@@ -880,6 +878,7 @@ struct PlaylistDetailView: View {
                 selectionBar(detail)
             } else {
             HStack(spacing: 10) {
+                collectionFavorite(detail)
                 Button {
                     player.play(tracks: playable, source: .playlist(playlistID),
                                 context: model.detail.map { .playlist(id: playlistID, name: $0.name) })
@@ -899,6 +898,7 @@ struct PlaylistDetailView: View {
                 }
                 .buttonStyle(.pressable)
                 .disabled(playable.isEmpty)
+                shuffleButton(detail)
 
                 if isNeteaseLikedPlaylist {
                     heartbeatCircleButton()
@@ -908,18 +908,6 @@ struct PlaylistDetailView: View {
 
                 downloadButton(detail, compact: true)
 
-                if !isNeteaseLikedPlaylist, !isOwnPlaylist, canUseCurrentAccount, account.isLoggedIn {
-                    Button {
-                        toggleSubscribe(detail)
-                    } label: {
-                        Image(systemName: detail.subscribed ? "star.fill" : "star")
-                            .font(.system(size: 15, weight: .semibold))
-                            .foregroundStyle(detail.subscribed ? Color(red: 0.95, green: 0.72, blue: 0.02) : .primary)
-                            .frame(width: 38, height: 38)
-                            .background(.primary.opacity(0.06), in: Circle())
-                    }
-                    .buttonStyle(.pressable)
-                }
                 currentTrackLocator
             }
             }
@@ -1023,6 +1011,9 @@ struct PlaylistDetailView: View {
 
     private func regularActions(_ detail: PlaylistDetail) -> some View {
         HStack(spacing: 10) {
+            #if os(iOS)
+            collectionFavorite(detail)
+            #endif
             Button {
                 player.play(tracks: playable, source: .playlist(playlistID),
                             context: .playlist(id: playlistID, name: detail.name))
@@ -1054,7 +1045,9 @@ struct PlaylistDetailView: View {
                         .background(.primary.opacity(0.06), in: Capsule())
                 }
                 .buttonStyle(.pressable)
-            } else if !isOwnPlaylist, canUseCurrentAccount, account.isLoggedIn {
+            }
+            #if os(macOS)
+            if !isLikedList, !isOwnPlaylist, canUseCurrentAccount, account.isLoggedIn {
                 Button {
                     toggleSubscribe(detail)
                 } label: {
@@ -1067,6 +1060,7 @@ struct PlaylistDetailView: View {
                 }
                 .buttonStyle(.pressable)
             }
+            #endif
 
             downloadButton(detail)
 
@@ -1141,24 +1135,30 @@ struct PlaylistDetailView: View {
         .accessibilityIdentifier("playlist-heartbeat-button")
     }
 
-    /// 随机播放整张歌单：从随机一首开始，队列保持随机顺序。
-    private func shuffleButton(_ detail: PlaylistDetail) -> some View {
-        Button {
-            guard !playable.isEmpty else { return }
-            if !player.shuffleEnabled { player.toggleShuffle() }
-            player.play(tracks: playable, source: .playlist(playlistID), startAt: playable.randomElement(),
-                        context: .playlist(id: playlistID, name: detail.name))
-        } label: {
-            Image(systemName: "shuffle")
-                .font(.system(size: 18, weight: .medium))
-                .symbolRenderingMode(.monochrome)
-                .foregroundStyle(player.shuffleEnabled ? Theme.accent : Color.primary)
-                .frame(width: 38, height: 38)
-                .background(.primary.opacity(0.06), in: Circle())
+    @ViewBuilder
+    private func collectionFavorite(_ detail: PlaylistDetail) -> some View {
+        if !isNeteaseLikedPlaylist, !isOwnPlaylist, canUseCurrentAccount, account.isLoggedIn {
+            Button { toggleSubscribe(detail) } label: {
+                Image(systemName: detail.subscribed ? "star.fill" : "star")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(detail.subscribed ? Color(red: 0.95, green: 0.72, blue: 0.02) : .primary)
+                    .frame(width: 44, height: 44)
+                    .background { collectionRoundGlassSurface() }
+            }
+            .buttonStyle(.pressable)
+            .accessibilityLabel(detail.subscribed ? "取消收藏歌单" : "收藏歌单")
         }
-        .buttonStyle(.pressable)
-        .disabled(playable.isEmpty)
-        .accessibilityLabel("随机播放")
+    }
+
+    private func playShuffled(_ detail: PlaylistDetail) {
+        player.playShuffled(tracks: playable, source: .playlist(playlistID),
+                            context: .playlist(id: playlistID, name: detail.name))
+    }
+
+    private func shuffleButton(_ detail: PlaylistDetail) -> some View {
+        CollectionShuffleButton(enabled: !playable.isEmpty) {
+            playShuffled(detail)
+        }
         .accessibilityIdentifier("playlist-shuffle")
     }
 

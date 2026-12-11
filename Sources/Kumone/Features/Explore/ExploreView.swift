@@ -12,10 +12,6 @@ final class ExploreViewModel: ObservableObject {
         "学习", "工作", "运动", "驾车", "夜晚",
     ]
 
-    static let extraCategories: [String] = [
-        "推荐歌单", "排行榜",
-    ]
-
     @Published var selectedCategory = "全部"
     @Published var playlists: [PlaylistSummary] = []
     @Published var toplists: [ToplistItem] = []
@@ -27,11 +23,9 @@ final class ExploreViewModel: ObservableObject {
     private var loadTask: Task<Void, Never>?
     private var loadVersion = 0
 
-    func syncScope(_ scope: String?, isExtra: Bool) async {
+    func syncScope(_ scope: String?) async {
         if loadedScope == scope && (!playlists.isEmpty || !toplists.isEmpty) { return }
         loadedScope = scope
-        let targetCat = isExtra ? "推荐歌单" : (Self.categories.contains(selectedCategory) ? selectedCategory : "全部")
-        selectedCategory = targetCat
         playlists = []
         toplists = []
         offset = 0
@@ -66,17 +60,23 @@ final class ExploreViewModel: ObservableObject {
 
         switch category {
         case "排行榜":
-            let lists = try? await MusicAPI.toplists()
+            let lists = try? await MusicAPI.withNeteaseRecommendationSession {
+                try await MusicAPI.toplists(provider: .netease)
+            }
             guard isCurrent() else { return }
             if let lists { toplists = lists }
             hasMore = false
         case "推荐歌单":
-            let result = try? await MusicAPI.personalizedPlaylists(limit: 100)
+            let result = try? await MusicAPI.withNeteaseRecommendationSession {
+                try await MusicAPI.personalizedPlaylists(limit: 100, provider: .netease)
+            }
             guard isCurrent() else { return }
             if let result { playlists = result }
             hasMore = false
         case "精品歌单":
-            let result = try? await MusicAPI.highQualityPlaylists(before: highQualityBefore)
+            let result = try? await MusicAPI.withNeteaseRecommendationSession {
+                try await MusicAPI.highQualityPlaylists(before: highQualityBefore, provider: .netease)
+            }
             guard isCurrent() else { return }
             if let result {
                 let existing = Set(playlists.map(\.id))
@@ -87,7 +87,9 @@ final class ExploreViewModel: ObservableObject {
                 hasMore = false
             }
         default:
-            let result = try? await MusicAPI.topPlaylists(category: category, offset: offset)
+            let result = try? await MusicAPI.withNeteaseRecommendationSession {
+                try await MusicAPI.topPlaylists(category: category, offset: offset, provider: .netease)
+            }
             guard isCurrent() else { return }
             if let result {
                 let existing = Set(playlists.map(\.id))
@@ -102,34 +104,53 @@ final class ExploreViewModel: ObservableObject {
 }
 
 struct ExploreView: View {
+    @EnvironmentObject private var account: AccountStore
+    @State private var selectedPlatform: MusicPlatform?
+
+    var body: some View {
+        let platform = selectedPlatform ?? account.activePlatform
+        VStack(spacing: 0) {
+            DiscoveryPlatformTabs(platforms: MusicPlatform.allCases, selected: platform, label: "精选与探索平台") {
+                selectedPlatform = $0
+            }
+            Group {
+                switch platform {
+                case .netease: NeteaseExploreView()
+                case .qq: QQExploreView()
+                case .qishui: QishuiExploreView()
+                case .kugou: KugouExploreView()
+                case .bodian: BodianExploreView()
+                }
+            }
+            .id(platform)
+        }
+        .navigationTitle(platform.isExtraPlatform ? "探索" : "精选")
+    }
+}
+
+private struct NeteaseExploreView: View {
     @ObservedObject private var model = ExploreViewModel.shared
     @EnvironmentObject private var player: PlayerService
     @EnvironmentObject private var account: AccountStore
-    @ObservedObject private var qqAuth = QQMusicAuth.shared
-    @ObservedObject private var extraAuth = ExtraPlatformAuthStore.shared
+
+    private var scope: String {
+        if account.hasAuthCookie { return account.offlineScope ?? "netease:active" }
+        return "netease:\(SavedNeteaseSession.shared.homeAccountID.map(String.init) ?? "guest")"
+    }
 
     var body: some View {
-        if qqAuth.isLoggedIn && !account.hasAuthCookie {
-            QQExploreView()
-        } else if extraAuth.activePlatform == .qishui && !account.hasAuthCookie {
-            QishuiExploreView()
-        } else if extraAuth.activePlatform == .kugou && !account.hasAuthCookie {
-            KugouExploreView()
-        } else if extraAuth.activePlatform == .bodian && !account.hasAuthCookie {
-            BodianExploreView()
-        } else {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 20) {
                 categoryChips
                     .padding(.top, 8)
 
                 if model.selectedCategory == "排行榜" {
-                    ToplistGrid(toplists: model.toplists)
+                    ToplistGrid(toplists: model.toplists, sourcePlatform: .netease)
                         .padding(.horizontal, Theme.Layout.contentInset)
                 } else {
                     CardGrid {
                         ForEach(Array(model.playlists.enumerated()), id: \.element.id) { index, playlist in
-                            NavigationLink(value: Destination.playlist(playlist.id)) {
+                            NavigationLink(value: Destination.recommendedPlaylist(playlist.id, .netease)) {
                                 CoverCardBody(
                                     coverURL: playlist.coverURL?.resizedImageURL(576),
                                     title: playlist.name,
@@ -163,19 +184,16 @@ struct ExploreView: View {
                 PlayerClearanceSpacer()
             }
         }
-        .navigationTitle("精选")
-        .task(id: account.offlineScope) {
-            await model.syncScope(account.offlineScope, isExtra: extraAuth.isLoggedIn)
-        }
+        .task(id: scope) {
+            await model.syncScope(scope)
         }
     }
 
     private var categoryChips: some View {
-        let activeCategories = extraAuth.isLoggedIn ? ExploreViewModel.extraCategories : ExploreViewModel.categories
-        return ScrollView(.horizontal, showsIndicators: false) {
+        ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
                 Spacer().frame(width: Theme.Layout.contentInset - 8)
-                ForEach(activeCategories, id: \.self) { category in
+                ForEach(ExploreViewModel.categories, id: \.self) { category in
                     Button {
                         model.select(category)
                     } label: {
@@ -192,11 +210,11 @@ struct ExploreView: View {
 
     private func playPlaylist(_ id: Int) {
         Task {
-            guard let detail = try? await MusicAPI.playlistDetail(id: id) else { return }
+            guard let detail = try? await MusicAPI.playlistDetail(id: id, sourcePlatform: .netease) else { return }
             var tracks = detail.playlist.tracks
             if tracks.isEmpty {
                 let ids = detail.playlist.trackIds.map(\.id)
-                tracks = (try? await MusicAPI.songDetails(ids: Array(ids.prefix(500))))?.songs ?? []
+                tracks = (try? await MusicAPI.songDetails(ids: Array(ids.prefix(500)), sourcePlatform: .netease))?.songs ?? []
             }
             player.play(tracks: tracks, source: .playlist(id),
                         context: .playlist(id: id, name: detail.playlist.name))
@@ -208,6 +226,7 @@ struct ExploreView: View {
 
 struct ToplistGrid: View {
     let toplists: [ToplistItem]
+    var sourcePlatform: MusicPlatform? = nil
 
     var body: some View {
         LazyVGrid(
@@ -215,7 +234,7 @@ struct ToplistGrid: View {
             alignment: .leading, spacing: 20
         ) {
             ForEach(toplists) { toplist in
-                NavigationLink(value: Destination.chartPlaylist(toplist.id)) {
+                NavigationLink(value: sourcePlatform.map { Destination.recommendedPlaylist(toplist.id, $0, chart: true) } ?? .chartPlaylist(toplist.id)) {
                     HStack(spacing: 14) {
                         CachedAsyncImage(url: toplist.coverImgUrl?.resizedImageURL(256))
                             .frame(width: 110, height: 110)

@@ -29,6 +29,14 @@ struct CollectionCoverPreference: DynamicProperty {
     }
 }
 
+struct CoverFlowSurfacePreference: PreferenceKey {
+    static let defaultValue = false
+
+    static func reduce(value: inout Bool, nextValue: () -> Bool) {
+        value = value || nextValue()
+    }
+}
+
 /// Shared composition for playlist and album detail pages.
 struct GradientCollectionPage<Tools: View, Rows: View>: View {
     let width: CGFloat
@@ -36,7 +44,7 @@ struct GradientCollectionPage<Tools: View, Rows: View>: View {
     let coverURL: URL?
     let style: CollectionGradientStyle
     var portraitSquareCover = false
-    /// 横屏 Cover Flow 的封面来源；空数组表示这个页面不提供 Cover Flow。
+    /// 横屏 Cover Flow 的封面来源；空歌单保留导航标题和状态提示。
     var coverFlowItems: [CoverFlowStripItem] = []
     var coverFlowFocus: (Int) -> Void = { _ in }
     var coverFlowOpen: (Int) -> Void = { _ in }
@@ -53,6 +61,7 @@ struct GradientCollectionPage<Tools: View, Rows: View>: View {
     var canPlay = true
     let play: () -> Void
     var favorite: (() -> Void)? = nil
+    let shuffle: () -> Void
     var searchLabel: LocalizedStringKey = "在歌单内查找"
     var search: (() -> Void)? = nil
     @ViewBuilder var tools: () -> Tools
@@ -93,6 +102,7 @@ struct GradientCollectionPage<Tools: View, Rows: View>: View {
         canPlay: Bool = true,
         play: @escaping () -> Void,
         favorite: (() -> Void)? = nil,
+        shuffle: @escaping () -> Void,
         searchLabel: LocalizedStringKey = "在歌单内查找",
         search: (() -> Void)? = nil,
         @ViewBuilder tools: @escaping () -> Tools,
@@ -117,6 +127,7 @@ struct GradientCollectionPage<Tools: View, Rows: View>: View {
         self.canPlay = canPlay
         self.play = play
         self.favorite = favorite
+        self.shuffle = shuffle
         self.searchLabel = searchLabel
         self.search = search
         self.tools = tools
@@ -172,9 +183,27 @@ struct GradientCollectionPage<Tools: View, Rows: View>: View {
         return max(1, Int((width / coverHeight * 100).rounded()))
     }
 
+    private var showsCoverFlow: Bool {
+        landscapeLeftWidth != nil && style == .coverFlow && portraitSquareCover
+    }
+
+    private var artworkColorScheme: ColorScheme? {
+        showsCoverFlow || !hasPalette ? nil : (palette.isLight ? .light : .dark)
+    }
+
+    private var surface: Color {
+        showsCoverFlow ? (systemColorScheme == .dark ? Color.black : Color.white)
+            : (hasPalette ? palette.primary : Platform.windowBackgroundColor)
+    }
+
     var body: some View {
         Group {
-            if landscapeLeftWidth != nil && style == .coverFlow && !coverFlowItems.isEmpty {
+            if showsCoverFlow && coverFlowItems.isEmpty {
+                ScrollView {
+                    collectionSongs
+                    PlayerClearanceSpacer()
+                }
+            } else if showsCoverFlow {
                 // 整页就是那一排封面：列表与文字块都收起，只剩 Cover Flow。
                 // 下方给播放控制器留出的高度通过 bottomInset 交给几何计算，
                 // 这样封面、反光和标题不会被底栏压住。
@@ -196,10 +225,6 @@ struct GradientCollectionPage<Tools: View, Rows: View>: View {
                                               coverFlowOpen(index)
                                           }
                                       })
-                    // 参考实现的台面就是纯黑/纯白，不跟封面调色；标题按反色显示。
-                    .background(systemColorScheme == .dark ? Color.black : Color.white)
-                    // 歌单名走导航栏的 principal 位置：和返回键同一行自动居中，
-                    // 不再靠自己算 44pt 带子（导航栏高度随系统/玻璃样式变化，算不准）。
                     .ignoresSafeArea()
                 }
             } else if let fallbackLeftWidth = landscapeLeftWidth {
@@ -263,24 +288,26 @@ struct GradientCollectionPage<Tools: View, Rows: View>: View {
                 .ignoresSafeArea(.container, edges: .top)
             }
         }
-        .background((hasPalette ? palette.primary : Platform.windowBackgroundColor).ignoresSafeArea())
-        .environment(\.colorScheme, hasPalette ? (palette.isLight ? .light : .dark) : systemColorScheme)
+        .background(surface.ignoresSafeArea())
+        .environment(\.colorScheme, artworkColorScheme ?? systemColorScheme)
+        .preference(key: CoverFlowSurfacePreference.self, value: showsCoverFlow)
         .toolbarBackground(.hidden, for: .navigationBar)
-        .modifier(CollectionNavigationBarScheme(scheme: hasPalette ? (palette.isLight ? .light : .dark) : nil))
+        .modifier(CollectionNavigationBarScheme(scheme: artworkColorScheme))
         .compatSymmetricTopEdgeEffect()
         .toolbar {
-            if landscapeLeftWidth != nil && style == .coverFlow {
+            if showsCoverFlow {
                 ToolbarItem(placement: .principal) {
-                    Text(title)
-                        .font(.system(size: 17, weight: .semibold))
+                    Text(title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? String(localized: "歌单") : title)
+                        .font(.headline)
                         .foregroundStyle(systemColorScheme == .dark ? Color.white : Color.black)
                         .lineLimit(1)
+                        .minimumScaleFactor(0.65)
                         .accessibilityAddTraits(.isHeader)
                 }
             }
             if landscapeLeftWidth != nil {
                 ToolbarItemGroup(placement: .topBarTrailing) {
-                    if style == .coverFlow {
+                    if showsCoverFlow {
                         // 和安卓一致：当前歌曲在这张歌单里时，右上角出现定位键，
                         // 点了把整排封面滚到它。
                         Button {
@@ -308,6 +335,13 @@ struct GradientCollectionPage<Tools: View, Rows: View>: View {
                         .allowsHitTesting(canLocateCurrent)
                         .accessibilityIdentifier("collection-locate-current")
                     }
+                    Button(action: shuffle) {
+                        Label("随机播放", systemImage: "shuffle")
+                    }
+                    .labelStyle(.iconOnly)
+                    .tint(player.shuffleEnabled ? Theme.accent : nil)
+                    .disabled(!canPlay)
+                    .accessibilityIdentifier("collection-shuffle")
                     Button(action: play) {
                         Label("播放全部", systemImage: "play.fill")
                     }
@@ -571,29 +605,42 @@ struct GradientCollectionPage<Tools: View, Rows: View>: View {
         let playForeground = hasPalette ? palette.primary : Platform.windowBackgroundColor
         let playBackground = hasPalette ? heroAccent : Color.primary.opacity(0.18)
         let favoriteBackground = hasPalette ? palette.secondary.opacity(0.12) : Color.primary.opacity(0.08)
+        // 排布与安卓 heroPills 一致：播放居中，收藏在左、随机在右，两颗粒都是正圆。
         return HStack(spacing: 10) {
-            Button(action: play) {
-                Image(systemName: "play.fill")
-                    .foregroundStyle(playForeground)
-                    .frame(width: 90, height: 44)
-                    .background(playBackground, in: Capsule())
-            }
-            .disabled(!canPlay)
-            .opacity(canPlay ? 1 : 0.5)
-            .accessibilityLabel("播放全部")
             Button { favorite?() } label: {
                 Image(systemName: isFavorite ? "heart.fill" : "heart")
                     .foregroundStyle(isFavorite ? (Theme.isQQActive ? Theme.heartColor : (hasPalette ? palette.secondary : Color.primary)) : Color.primary)
-                    .frame(width: 90, height: 44)
-                    .background(favoriteBackground, in: Capsule())
+                    .frame(width: 44, height: 44)
+                    .background { collectionRoundGlassSurface(fallback: favoriteBackground) }
             }
             .disabled(favorite == nil)
             .opacity(favorite == nil ? 0.5 : 1)
             .accessibilityLabel(isFavorite ? "取消收藏" : "收藏")
+            Button(action: play) {
+                Image(systemName: "play.fill")
+                    .foregroundStyle(playForeground)
+                    .frame(width: 90, height: 44)
+                    .background { playPillSurface(playBackground) }
+            }
+            .disabled(!canPlay)
+            .opacity(canPlay ? 1 : 0.5)
+            .accessibilityLabel("播放全部")
+            CollectionShuffleButton(enabled: canPlay, fallback: favoriteBackground, action: shuffle)
         }
         .font(.system(size: 21, weight: .medium))
         .buttonStyle(.pressable)
         .padding(.top, 6)
+    }
+
+    /// 播放胶囊：底材同样换成液态玻璃，但把封面取到的强调色作为 tint 带进去，
+    /// 所以颜色还是跟着封面走，只是从实心变成了玻璃。
+    @ViewBuilder
+    private func playPillSurface(_ accent: Color) -> some View {
+        if #available(iOS 26.0, *) {
+            Rectangle().fill(.clear).glassEffect(.regular.tint(accent).interactive(), in: Capsule())
+        } else {
+            Capsule().fill(accent)
+        }
     }
 
     private var squarePlaylistHero: some View {
@@ -658,6 +705,38 @@ struct GradientCollectionPage<Tools: View, Rows: View>: View {
                 }
                 .frame(width: width, height: coverHeight)
         }
+    }
+}
+
+/// 收藏和随机共用同一种圆形玻璃；旧系统保留半透明填充。
+@ViewBuilder
+func collectionRoundGlassSurface(fallback: Color = Color.primary.opacity(0.06)) -> some View {
+    if #available(iOS 26.0, *) {
+        Circle().fill(.clear).glassEffect(.regular.interactive(), in: Circle())
+    } else {
+        Circle().fill(fallback)
+    }
+}
+
+struct CollectionShuffleButton: View {
+    let enabled: Bool
+    @ObservedObject private var player = PlayerService.shared
+    var fallback: Color = Color.primary.opacity(0.06)
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: "shuffle")
+                .font(.system(size: 18, weight: .medium))
+                .foregroundStyle(player.shuffleEnabled ? Theme.accent : Color.primary)
+                .frame(width: 44, height: 44)
+                .background { collectionRoundGlassSurface(fallback: fallback) }
+        }
+        .buttonStyle(.pressable)
+        .disabled(!enabled)
+        .opacity(enabled ? 1 : 0.5)
+        .accessibilityLabel("随机播放")
+        .accessibilityIdentifier("collection-shuffle")
     }
 }
 

@@ -35,7 +35,6 @@ final class HomeViewModel: ObservableObject {
     @Published var toplists: [ToplistItem] = []
     @Published var newAlbums: [AlbumSummary] = []
     @Published var topArtists: [ArtistSummary] = []
-    @Published var dailyFirstCover: String?
 
     private(set) var loadedAccountID: Int?
     private(set) var loadedScope: String?
@@ -70,7 +69,6 @@ final class HomeViewModel: ObservableObject {
             newAlbums = []
             topArtists = []
             sections = []
-            dailyFirstCover = nil
         }
         loadedAccountID = accountID
         loadedScope = scope
@@ -84,7 +82,6 @@ final class HomeViewModel: ObservableObject {
         async let blocksTask = try? MusicAPI.homepageBlocks()
         async let albumsTask = try? MusicAPI.newAlbums(limit: 20)
         async let artistsTask = try? MusicAPI.topArtists()
-        async let dailyTask: String? = owner == nil ? nil : (try? await MusicAPI.dailyRecommendSongs())?.first?.album.picUrl
 
         let primary = HomeFeed.sections(from: await blocksTask ?? [])
         guard isCurrent() else { return }
@@ -134,11 +131,7 @@ final class HomeViewModel: ObservableObject {
         radarPlaylists = radar
         state = playlists.isEmpty && newAlbums.isEmpty && sections.isEmpty
             ? .error(String(localized: "网络连接失败")) : .loaded
-        let dailyCover = await dailyTask
-        if isCurrent() {
-            dailyFirstCover = dailyCover
-            if case .loaded = state { didFinishLoad = true }
-        }
+        if isCurrent(), case .loaded = state { didFinishLoad = true }
     }
 
     /// 官方榜里挑出来放在首页的那几个。
@@ -265,8 +258,10 @@ struct HomeView: View {
         }
     }
 
-    private var neteaseSignedIn: Bool {
-        neteaseOnly ? SavedNeteaseSession.shared.homeAccountID != nil : account.hasAuthCookie
+    private var homeShortcuts: [HomeSupplement] {
+        HomeSupplement.shortcuts.filter {
+            showsHomeSection($0.rawValue) && ($0 != .heartbeat || account.hasAuthCookie)
+        }
     }
 
     private var embeddedBody: some View {
@@ -283,19 +278,31 @@ struct HomeView: View {
     @ViewBuilder
     private func stateBody(_ size: CGSize) -> some View {
         if model.loadedAccountID != account.authenticatedAccountID || model.loadedScope != account.offlineScope {
-            loadingBody
+            unloadedBody { loadingBody }
         } else {
             switch model.state {
             case .idle, .loading:
-                loadingBody
+                unloadedBody { loadingBody }
             case .error(let message):
-                ErrorStateView(message: message) {
-                    Task { await model.load(accountID: account.authenticatedAccountID, scope: account.offlineScope, force: true) }
+                unloadedBody {
+                    ErrorStateView(message: message) {
+                        Task { await model.load(accountID: account.authenticatedAccountID, scope: account.offlineScope, force: true, neteaseOnly: neteaseOnly) }
+                    }
+                    .frame(minHeight: 400)
                 }
-                .frame(minHeight: 400)
             case .loaded:
                 loadedBody(cardSize: singleColumnCardSize(size))
             }
+        }
+    }
+
+    private func unloadedBody<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: Theme.Layout.sectionSpacing) {
+            if !homeShortcuts.isEmpty {
+                featureCards(width: FeatureCard.designWidth, gap: 16, shortcuts: homeShortcuts)
+                    .padding(.top, 8)
+            }
+            content()
         }
     }
 
@@ -376,14 +383,9 @@ struct HomeView: View {
         let artistRowHeight = Theme.Layout.artistShelfHeight
         #endif
         let visibleSections = model.sections.filter { showsHomeSection($0.slot.rawValue) }
-        let shortcuts = HomeSupplement.shortcuts.filter { slot in
-            account.activePlatform == .netease && showsHomeSection(slot.rawValue)
-        }
         return LazyVStack(alignment: .leading, spacing: Theme.Layout.sectionSpacing) {
-            // Anonymous users go straight to recommended playlists;
-            // the login entry lives in the sidebar / 我的 tab only.
-            if !shortcuts.isEmpty, columns != .right, neteaseSignedIn {
-                featureCards(width: featureCardWidth, gap: featureGap, shortcuts: shortcuts)
+            if !homeShortcuts.isEmpty, columns != .right {
+                featureCards(width: featureCardWidth, gap: featureGap, shortcuts: homeShortcuts)
                     .padding(.top, 8)
             }
 
@@ -537,14 +539,13 @@ struct HomeView: View {
             HStack(spacing: gap) {
                 Color.clear.frame(width: max(0, Theme.Layout.contentInset - 16), height: 1)
                 if shortcuts.contains(.daily) {
-                    NavigationLink {
-                        DailySongsView(neteaseOnly: neteaseOnly)
-                    } label: {
+                    NavigationLink(value: Destination.recommendationSongs(.netease, roaming: false)) {
                         FeatureCard(
                             title: "每日推荐",
                             subtitle: "根据你的口味生成",
                             icon: "calendar",
-                            coverURL: model.dailyFirstCover?.resizedImageURL(512),
+                            gradient: Theme.brandCardColors(.netease),
+                            dailyPlatform: .netease,
                             showsDate: true,
                             width: width
                         )
@@ -554,14 +555,13 @@ struct HomeView: View {
 
                 if shortcuts.contains(.privateFM) {
                     Button {
-                        player.startFM()
+                        player.startFM(platform: .netease)
                     } label: {
                         FeatureCard(
                             title: "私人漫游",
                             subtitle: "从喜欢的歌开始漫游",
                             icon: "wave.3.right.circle.fill",
-                            gradient: [Color(red: 0.16, green: 0.20, blue: 0.42),
-                                       Color(red: 0.36, green: 0.24, blue: 0.62)],
+                            gradient: Theme.brandCardColors(.netease),
                             width: width
                         )
                     }
@@ -725,10 +725,11 @@ struct FeatureCard: View {
     let title: LocalizedStringKey
     let subtitle: LocalizedStringKey
     let icon: String
-    var coverURL: URL?
     var gradient: [Color] = [Color(red: 0.75, green: 0.16, blue: 0.22),
                              Color(red: 0.95, green: 0.35, blue: 0.28)]
+    var dailyPlatform: MusicPlatform?
     var showsDate = false
+    @State private var artwork: PlatformImage?
     /// 卡片宽度。推荐页横屏时传入半栏内可分到的宽度，其余场合保持 230pt；
     /// 高度、内边距、圆角按 `width/230` 同比缩放，字号只按 `textK` 小幅收，
     /// 保证半屏里文字仍然读得清。
@@ -745,15 +746,17 @@ struct FeatureCard: View {
 
     var body: some View {
         ZStack(alignment: .bottomLeading) {
-            if let coverURL {
-                CachedAsyncImage(url: coverURL)
+            LinearGradient(colors: gradient, startPoint: .topLeading, endPoint: .bottomTrailing)
+            RadialGradient(colors: [.white.opacity(0.18), .clear],
+                           center: .topLeading, startRadius: 0, endRadius: 220)
+            if let artwork {
+                Image(platformImage: artwork)
+                    .resizable()
+                    .scaledToFill()
                     .frame(width: width, height: height)
-                LinearGradient(colors: [.black.opacity(0.1), .black.opacity(0.68)],
-                               startPoint: .top, endPoint: .bottom)
-            } else {
-                LinearGradient(colors: gradient, startPoint: .topLeading, endPoint: .bottomTrailing)
-                RadialGradient(colors: [.white.opacity(0.18), .clear],
-                               center: .topLeading, startRadius: 0, endRadius: 220)
+                    .clipped()
+                    .overlay(LinearGradient(colors: [.black.opacity(0.12), .black.opacity(0.68)],
+                                            startPoint: .top, endPoint: .bottom))
             }
 
             VStack(alignment: .leading, spacing: 3 * k) {
@@ -787,6 +790,17 @@ struct FeatureCard: View {
                 .strokeBorder(.white.opacity(0.12), lineWidth: 0.5)
         )
         .contentShape(Rectangle())
+        .task(id: dailyPlatform.map { RecommendationSongLists.scope(for: $0) }) {
+            guard let platform = dailyPlatform else { return }
+            let scope = RecommendationSongLists.scope(for: platform)
+            artwork = nil
+            if let first = try? await RecommendationSongLists.load(platform, roaming: false).tracks.first,
+               let url = first.album.picUrl?.resizedImageURL(512) ?? first.platformSong?.coverURL {
+                let image = await ImageCache.shared.image(for: url)
+                guard !Task.isCancelled, scope == RecommendationSongLists.scope(for: platform) else { return }
+                artwork = image
+            }
+        }
     }
 }
 

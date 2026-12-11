@@ -234,7 +234,7 @@ struct DownloadedMusicView: View {
                     actionRow(tracks: tracks)
                     VStack(alignment: .leading, spacing: 8) {
                         downloadQueueButton
-                        playAllButton(tracks: tracks)
+                        collectionPlaybackButtons(tracks: tracks)
                     }
                 }
             }
@@ -255,7 +255,7 @@ struct DownloadedMusicView: View {
     private func actionRow(tracks: [Track]) -> some View {
         HStack(spacing: 10) {
             downloadQueueButton
-            playAllButton(tracks: tracks)
+            collectionPlaybackButtons(tracks: tracks)
         }
         .fixedSize(horizontal: true, vertical: false)
     }
@@ -277,6 +277,23 @@ struct DownloadedMusicView: View {
             .background(.primary.opacity(0.06), in: Capsule())
         }
         .buttonStyle(.pressable)
+    }
+
+    @ViewBuilder private func collectionPlaybackButtons(tracks: [Track]) -> some View {
+        #if os(iOS)
+        if collectionID != nil {
+            HStack(spacing: 10) {
+                playAllButton(tracks: tracks)
+                CollectionShuffleButton(enabled: !tracks.isEmpty) {
+                    player.playShuffled(tracks: tracks, source: .none)
+                }
+            }
+        } else {
+            playAllButton(tracks: tracks)
+        }
+        #else
+        playAllButton(tracks: tracks)
+        #endif
     }
 
     private func playAllButton(tracks: [Track]) -> some View {

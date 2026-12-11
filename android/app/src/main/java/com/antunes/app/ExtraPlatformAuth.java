@@ -211,7 +211,8 @@ final class ExtraPlatformAuth {
         if (active != null && platform.equals(active.optString("platform"))) return active;
         for (int i = 0; i < savedAccounts.length(); i++) {
             JSONObject o = savedAccounts.optJSONObject(i);
-            if (o != null && platform.equals(o.optString("platform"))) return o;
+            if (o != null && platform.equals(o.optString("platform"))
+                && !AccountSessionHealth.isExpired(appContext, platform, o.optString("id"))) return o;
         }
         return null;
     }
@@ -1456,7 +1457,7 @@ final class ExtraPlatformAuth {
                 } catch (Exception ignored) {}
             } else if ("qishui".equals(p)) {
                 try {
-                    JSONObject resp = fetchQishuiDiscoveryPlaylists(new JSONArray());
+                    JSONObject resp = fetchQishuiDiscoveryPlaylists(new JSONArray(), qishuiCookieFor(p));
                     JSONArray all = resp.optJSONArray("playlists");
                     if (all != null) playlists = all;
                 } catch (Exception ignored) {}
@@ -1490,15 +1491,14 @@ final class ExtraPlatformAuth {
         }
     }
 
-    JSONObject fetchExplore(String category, int offset, JSONArray exposureIds) throws Exception {
-        String p = activePlatform();
+    JSONObject fetchExplore(String category, int offset, JSONArray exposureIds, String platform) throws Exception {
+        String p = platform.isEmpty() ? activePlatform() : platform;
+        JSONObject creds = credentialsForPlatform(p);
         JSONObject out = new JSONObject();
         out.put("playlists", new JSONArray());
         out.put("more", false);
         boolean isRank = "排行榜".equals(category);
         if ("kugou".equals(p)) {
-            JSONObject rec = activeRecord();
-            JSONObject creds = rec != null ? rec.optJSONObject("credentials") : null;
             if (isRank) {
                 JSONArray charts = new JSONArray();
                 try {
@@ -1520,7 +1520,7 @@ final class ExtraPlatformAuth {
             }
         } else if ("bodian".equals(p)) {
             if (isRank) {
-                JSONObject resp = bodianCall("/api/service/home/bangNew", Collections.emptyMap(), null, "GET", false, false);
+                JSONObject resp = bodianCall("/api/service/home/bangNew", Collections.emptyMap(), null, "GET", false, creds);
                 out.put("playlists", parseBodianBangNew(resp));
             } else {
                 int catId = bodianCategoryId(category);
@@ -1528,7 +1528,7 @@ final class ExtraPlatformAuth {
                     Map<String, String> pr = new LinkedHashMap<>();
                     pr.put("pn", String.valueOf(Math.max(1, offset / 30 + 1)));
                     pr.put("rn", "30");
-                    JSONObject resp = bodianCall("/api/service/category/" + catId + "/playlist", pr, null, "GET", false, false);
+                    JSONObject resp = bodianCall("/api/service/category/" + catId + "/playlist", pr, null, "GET", false, creds);
                     JSONArray list = parseBodianPlaylists(resp);
                     out.put("playlists", list);
                     JSONObject data = resp.optJSONObject("data");
@@ -1537,7 +1537,7 @@ final class ExtraPlatformAuth {
                     out.put("more", rows != null && rows.length() > 0 &&
                         (total >= 0 ? (offset / 30 + 1) * 30 < total : rows.length() == 30));
                 } else {
-                    JSONObject resp = bodianCall("/api/service/finds/playlist", Collections.emptyMap(), null, "GET", false, false);
+                    JSONObject resp = bodianCall("/api/service/finds/playlist", Collections.emptyMap(), null, "GET", false, creds);
                     JSONArray list = parseBodianFindsPlaylists(resp);
                     out.put("playlists", list);
                     out.put("more", false);
@@ -1546,10 +1546,10 @@ final class ExtraPlatformAuth {
         } else if ("qishui".equals(p)) {
             if (isRank) {
                 JSONObject resp = null;
-                try { resp = qishuiPcPost("/luna/pc/discover", new JSONObject(), ""); } catch (Exception ignored) {}
+                try { resp = qishuiPcPost("/luna/pc/discover", new JSONObject(), qishuiCookieFor(p)); } catch (Exception ignored) {}
                 out.put("playlists", parseQishuiCharts(resp));
             } else {
-                return fetchQishuiDiscoveryPlaylists(exposureIds);
+                return fetchQishuiDiscoveryPlaylists(exposureIds, qishuiCookieFor(p));
             }
         }
         return out;
@@ -1859,8 +1859,23 @@ final class ExtraPlatformAuth {
         return out;
     }
 
+    JSONArray fetchQishuiRadioPage(String mode, int sceneId, long startedAt, int request, String cursor,
+                                  JSONArray played, JSONObject state) throws Exception {
+        JSONObject payload = new JSONObject()
+            .put("played_media", played).put("did_first_use_time", startedAt)
+            .put("is_first_request", request == 0).put("is_did_first_request", request == 0)
+            .put("feed_counts", new JSONObject().put("mix_session_count", request + 1));
+        if (!cursor.isEmpty()) payload.put("cursor", cursor);
+        if (sceneId >= 0) payload.put("feed_preference", new JSONObject().put("scene_mode_id", sceneId));
+        else if (!"default".equals(mode)) payload.put("feed_preference", new JSONObject().put("preference_mode", mode));
+        JSONObject result = qishuiPcPost("/luna/pc/feed/song-tab", payload, qishuiCookieFor("qishui"));
+        state.put("cursor", result.optString("next_cursor", result.optString("cursor", "")));
+        state.put("more", result.optBoolean("has_more", true));
+        return parseQishuiTracks(result);
+    }
+
     JSONArray fetchQishuiSceneFeed(String mode, int sceneId) throws Exception {
-        String cookie = activeQishuiCookie();
+        String cookie = qishuiCookieFor("qishui");
         // 必须走 /luna/pc/feed/song-tab + feed_preference，和 iOS 端一致：
         // 老接口 /luna/pc/feed 只认 sub_queue_type，返回的是通用推荐流，
         // 于是每个听歌模式播出来的都是同一批歌，和磁贴风格对不上。
@@ -1892,7 +1907,7 @@ final class ExtraPlatformAuth {
             JSONArray tracks = parseQishuiTracks(resp);
             if (tracks.length() > 0) return tracks;
         } catch (Exception ignored) {}
-        JSONArray fm = fetchFM();
+        JSONArray fm = fetchFM("qishui");
         if (fm.length() > 0) return fm;
         try {
             JSONObject chart = qishuiGet("/luna/pc/charts/7036274230471712007", qishuiChartQuery(), "");
@@ -1997,7 +2012,7 @@ final class ExtraPlatformAuth {
         return out;
     }
 
-    JSONObject fetchQishuiDiscoveryPlaylists(JSONArray exposureIds) throws Exception {
+    JSONObject fetchQishuiDiscoveryPlaylists(JSONArray exposureIds, String cookie) throws Exception {
         JSONArray exposure = new JSONArray();
         if (exposureIds != null) {
             for (int i = 0; i < exposureIds.length(); i++) {
@@ -2009,7 +2024,7 @@ final class ExtraPlatformAuth {
         payload.put("block_type", "discover_playlist_mix");
         payload.put("sub_channel_id", 0);
         payload.put("exposure_radio_list", exposure);
-        JSONObject body = qishuiPcPost("/luna/pc/discover/mix", payload, "");
+        JSONObject body = qishuiPcPost("/luna/pc/discover/mix", payload, cookie);
         JSONArray blocks = body.optJSONArray("inner_block");
         if (blocks == null) throw new IOException("汽水探索数据格式异常");
         JSONArray items = new JSONArray(), nextExposure = new JSONArray();
@@ -2035,11 +2050,10 @@ final class ExtraPlatformAuth {
         return new JSONObject().put("playlists", items).put("exposureIds", nextExposure).put("more", body.optBoolean("has_more"));
     }
 
-    JSONArray fetchDaily() throws Exception {
-        String p = activePlatform();
+    JSONArray fetchDaily(String platform) throws Exception {
+        String p = platform.isEmpty() ? activePlatform() : platform;
+        JSONObject creds = credentialsForPlatform(p);
         if ("kugou".equals(p)) {
-            JSONObject rec = activeRecord();
-            JSONObject creds = rec != null ? rec.optJSONObject("credentials") : null;
             try {
                 Map<String, String> pr = new LinkedHashMap<>();
                 pr.put("page", "1");
@@ -2060,21 +2074,20 @@ final class ExtraPlatformAuth {
                 Map<String, String> pr = new LinkedHashMap<>();
                 pr.put("index", "0");
                 pr.put("passRecName", "潮趣日推");
-                JSONObject resp = bodianCall("/api/service/home/aiPlaylistDetail", pr, null, "GET", true, false);
+                JSONObject resp = bodianCall("/api/service/home/aiPlaylistDetail", pr, null, "GET", true, creds);
                 JSONArray tracks = parseBodianTracks(resp);
                 if (tracks.length() > 0) return tracks;
             } catch (Exception ignored) {}
-            JSONObject resp = bodianCall("/api/service/daily/recommend", Collections.emptyMap(), null, "GET", true, false);
+            JSONObject resp = bodianCall("/api/service/daily/recommend", Collections.emptyMap(), null, "GET", true, creds);
             return parseBodianTracks(resp);
         }
         return new JSONArray();
     }
 
-    JSONArray fetchFM() throws Exception {
-        String p = activePlatform();
+    JSONArray fetchFM(String platform) throws Exception {
+        String p = platform.isEmpty() ? activePlatform() : platform;
+        JSONObject creds = credentialsForPlatform(p);
         if ("kugou".equals(p)) {
-            JSONObject rec = activeRecord();
-            JSONObject creds = rec != null ? rec.optJSONObject("credentials") : null;
             try {
                 Map<String, String> pr = new LinkedHashMap<>();
                 pr.put("page", "1");
@@ -2092,18 +2105,18 @@ final class ExtraPlatformAuth {
         }
         if ("bodian".equals(p)) {
             try {
-                JSONObject resp = bodianCall("/api/service/music/recommendList", Collections.emptyMap(), null, "GET", true, false);
+                JSONObject resp = bodianCall("/api/service/music/recommendList", Collections.emptyMap(), null, "GET", true, creds);
                 JSONArray tracks = parseBodianTracks(resp);
                 if (tracks.length() > 0) return tracks;
             } catch (Exception ignored) {}
-            JSONObject resp = bodianCall("/api/service/daily/recommend", Collections.emptyMap(), null, "GET", true, false);
+            JSONObject resp = bodianCall("/api/service/daily/recommend", Collections.emptyMap(), null, "GET", true, creds);
             return parseBodianTracks(resp);
         }
         if ("qishui".equals(p)) {
             try {
                 Map<String, String> pr = new LinkedHashMap<>(qishuiChartQuery());
                 pr.put("count", "20");
-                JSONObject resp = qishuiGet("/luna/pc/feed", pr, activeQishuiCookie());
+                JSONObject resp = qishuiGet("/luna/pc/feed", pr, qishuiCookieFor(p));
                 JSONArray tracks = parseQishuiTracks(resp);
                 if (tracks.length() > 0) return tracks;
             } catch (Exception ignored) {}

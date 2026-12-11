@@ -91,8 +91,8 @@ struct MainWindow: View {
             measuredDetail
         }
         .navigationSplitViewStyle(.balanced)
-        .overlay(alignment: .trailing) {
-            if settings.showMainWindowAmbientBackground {
+        .overlayPreferenceValue(CoverFlowSurfacePreference.self, alignment: .trailing) { isCoverFlow in
+            if settings.showMainWindowAmbientBackground && !isCoverFlow {
                 MainColumnAmbientOverlay(
                     geometry: mainColumnGeometry,
                     colors: artworkStore.colors,

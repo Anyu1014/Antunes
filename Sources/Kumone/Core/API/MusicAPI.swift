@@ -575,7 +575,7 @@ enum MusicAPI {
         return try await eapi(PlaylistDetailResponse.self, "/v6/playlist/detail", payload)
     }
 
-    @MainActor private static func withNeteaseRecommendationSession<T>(_ operation: () async throws -> T) async throws -> T {
+    @MainActor static func withNeteaseRecommendationSession<T>(_ operation: () async throws -> T) async throws -> T {
         let session = SavedNeteaseSession.shared
         let preferred = session.client() ?? (AccountStore.shared.hasAuthCookie ? MusicClient.shared : session.guestClient)
         do {
@@ -639,8 +639,8 @@ enum MusicAPI {
     }
 
     static func topPlaylists(category: String, order: String = "hot",
-                             limit: Int = 50, offset: Int = 0) async throws -> TopPlaylistResponse {
-        if await ExtraPlatformRouter.shared.activePlatform != nil {
+                             limit: Int = 50, offset: Int = 0, provider: MusicPlatform? = nil) async throws -> TopPlaylistResponse {
+        if provider != .netease, await ExtraPlatformRouter.shared.activePlatform != nil {
             let lists = offset == 0 ? try await ExtraPlatformRouter.shared.recommendedPlaylists(limit: limit) : []
             return TopPlaylistResponse(playlists: lists, total: lists.count, more: false)
         }
@@ -655,8 +655,8 @@ enum MusicAPI {
     }
 
     static func highQualityPlaylists(category: String = "全部", limit: Int = 50,
-                                     before: Int = 0) async throws -> HighQualityResponse {
-        if await ExtraPlatformRouter.shared.activePlatform != nil {
+                                     before: Int = 0, provider: MusicPlatform? = nil) async throws -> HighQualityResponse {
+        if provider != .netease, await ExtraPlatformRouter.shared.activePlatform != nil {
             let lists = before == 0 ? try await ExtraPlatformRouter.shared.recommendedPlaylists(limit: limit) : []
             return HighQualityResponse(playlists: lists, lasttime: nil, more: false)
         }
@@ -1180,8 +1180,8 @@ enum MusicAPI {
         let data: [Track]?
     }
 
-    static func personalFM() async throws -> [Track] {
-        if await ExtraPlatformRouter.shared.activePlatform != nil {
+    static func personalFM(provider: MusicPlatform? = nil) async throws -> [Track] {
+        if provider != .netease, await ExtraPlatformRouter.shared.activePlatform != nil {
             return try await ExtraPlatformRouter.shared.recommendations(fm: true)
         }
         return try await eapi(FMResponse.self, "/v1/radio/get").data ?? []

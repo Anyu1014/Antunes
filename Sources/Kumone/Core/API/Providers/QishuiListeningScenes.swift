@@ -89,6 +89,7 @@ extension QishuiMusicAPI {
             payload["is_first_request"] = first
             payload["is_did_first_request"] = first
             payload["feed_counts"] = ["mix_session_count": next.requestCount]
+            if !state.cursor.isEmpty { payload["cursor"] = state.cursor }
             if let id = scene.sceneID {
                 payload["feed_preference"] = ["scene_mode_id": id]
             } else if scene.id != QishuiListeningScene.defaultRecommendation.id {

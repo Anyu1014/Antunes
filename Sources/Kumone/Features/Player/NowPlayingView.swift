@@ -472,6 +472,21 @@ struct NowPlayingView: View {
                         IOSImmersiveLyricsColumn()
                             .contentShape(Rectangle())
                             .onTapGesture { handleImmersiveLyricsTap() }
+                            .simultaneousGesture(
+                                TapGesture().onEnded {
+                                    guard transportCollapsed, settings.hideTransportWhilePlaying else { return }
+                                    registerControlsActivity()
+                                }
+                            )
+                            .simultaneousGesture(
+                                DragGesture(minimumDistance: 12).onEnded { value in
+                                    guard transportCollapsed, settings.hideTransportWhilePlaying else { return }
+                                    let dy = value.translation.height
+                                    // 收起态下滑才把操控栏叫回来：上滑是往后面的词看，属于看歌词本身。
+                                    guard dy > 12, abs(dy) > abs(value.translation.width) else { return }
+                                    registerControlsActivity()
+                                }
+                            )
                     }
                     .transition(.opacity.combined(with: .scale(scale: 1.05)))
                     #else
@@ -571,6 +586,24 @@ struct NowPlayingView: View {
                     IOSImmersiveLyricsColumn(isVisible: showLyricsOnMobile)
                         .contentShape(Rectangle())
                         .onTapGesture { handleImmersiveLyricsTap() }
+                        // 歌词是 ScrollView，轻点常常被判成滚动准备而丢掉；收起态下
+                        // 再并行挂一次点按，只负责把操控栏叫回来。
+                        .simultaneousGesture(
+                            TapGesture().onEnded {
+                                guard transportCollapsed, settings.hideTransportWhilePlaying else { return }
+                                registerControlsActivity()
+                            }
+                        )
+                        // 收起态：向下拨（回看前面的词）才把操控栏叫回来；
+                        // 向上拨是往后面的词看，属于看歌词本身，不打断。
+                        .simultaneousGesture(
+                            DragGesture(minimumDistance: 12).onEnded { value in
+                                guard transportCollapsed, settings.hideTransportWhilePlaying else { return }
+                                let dy = value.translation.height
+                                guard dy > 12, abs(dy) > abs(value.translation.width) else { return }
+                                registerControlsActivity()
+                            }
+                        )
                 }
                 .opacity(showLyricsOnMobile ? 1 : 0)
                 .allowsHitTesting(showLyricsOnMobile)
@@ -697,7 +730,39 @@ struct NowPlayingView: View {
             .clipped()
             .allowsHitTesting(!transportCollapsed)
             .accessibilityHidden(transportCollapsed)
+            // 收起后整块高度是 0，外层 `contentShape` 的命中区也跟着变成 0，
+            // 手指落在原来操控栏的位置时什么都没接住。这里补一条从
+            // 这块 0 高度视图向上溢出的透明把手：不占布局、不进歌词的滚动视图，
+            // 点一下或上滑就能把操控栏叫回来。
+            .overlay(alignment: .bottom) {
+                if transportCollapsed {
+                    collapsedControlsHandle
+                }
+            }
     }
+
+    /// 收起态露出的一条透明把手，只负责把操控栏叫回来。
+    private var collapsedControlsHandle: some View {
+        Color.clear
+            .frame(height: Self.collapsedControlsHandleHeight)
+            .contentShape(Rectangle())
+            .onTapGesture { registerControlsActivity() }
+            .gesture(
+                DragGesture(minimumDistance: 12).onEnded { value in
+                    // 只认下滑：上滑留给歌词自己滚，横滑留给翻到评论页。
+                    guard value.translation.height > 12,
+                          abs(value.translation.height) > abs(value.translation.width) else { return }
+                    registerControlsActivity()
+                }
+            )
+            .accessibilityIdentifier("collapsedControlsHandle")
+            .accessibilityLabel("显示播放控制")
+            .accessibilityAddTraits(.isButton)
+            .accessibilityAction { registerControlsActivity() }
+    }
+
+    /// 收起态把手上探进歌词区的高度。
+    private static let collapsedControlsHandleHeight: CGFloat = 64
 
     /// 点歌词：收起状态下先把操控区拿回来，展开状态下才回封面。
     private func handleImmersiveLyricsTap() {
@@ -983,11 +1048,11 @@ struct NowPlayingView: View {
                 HStack {
                     PlaybackSourceMenu()
                     Menu {
-                    ForEach(LyricsSourcePreference.allCases) { source in
+                    ForEach(player.availableLyricsSources(for: track)) { source in
                         Button {
                             player.selectLyricsSource(source, for: track)
                         } label: {
-                            if FallbackLyricsService.source(for: track.id) == source {
+                            if player.lyricsSource(for: track) == source {
                                 Label(source.title, systemImage: "checkmark")
                             } else {
                                 Text(source.title)
@@ -1725,11 +1790,11 @@ private struct CompactTrackHeader: View {
                         PlaybackSourceMenu()
                         #endif
                         Menu {
-                            ForEach(LyricsSourcePreference.allCases) { source in
+                            ForEach(player.availableLyricsSources(for: track)) { source in
                                 Button {
                                     player.selectLyricsSource(source, for: track)
                                 } label: {
-                                    if FallbackLyricsService.source(for: track.id) == source {
+                                    if player.lyricsSource(for: track) == source {
                                         Label(source.title, systemImage: "checkmark")
                                     } else {
                                         Text(source.title)
@@ -2525,11 +2590,11 @@ private struct MinimalTrackInfoRow: View {
             PlaybackSourceMenu()
             #endif
             Menu {
-                ForEach(LyricsSourcePreference.allCases) { source in
+                ForEach(player.availableLyricsSources(for: track)) { source in
                     Button {
                         player.selectLyricsSource(source, for: track)
                     } label: {
-                        if FallbackLyricsService.source(for: track.id) == source {
+                        if player.lyricsSource(for: track) == source {
                             Label(source.title, systemImage: "checkmark")
                         } else {
                             Text(source.title)

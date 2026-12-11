@@ -29,6 +29,8 @@ import org.json.*;
 import java.io.*;
 import java.security.SecureRandom;
 import java.util.HashMap;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.*;
 
@@ -66,6 +68,37 @@ public class PlaybackService extends Service {
     final Handler handler = new Handler(Looper.getMainLooper());
     long lastPersistAt = 0;
     final ExecutorService worker = Executors.newSingleThreadExecutor();
+    private final ExecutorService radioWorker = Executors.newSingleThreadExecutor();
+    private RadioStation radio;
+    private boolean radioWaiting;
+    private boolean radioPaused;
+    private boolean radioAdvanceOnResume;
+    private int radioFailures;
+
+    private static final class RadioStation {
+        final String platform, sceneMode;
+        final int sceneId;
+        final long accountEpoch;
+        final RadioBuffer<JSONObject> buffer = new RadioBuffer<>(track -> track.optLong("id", 0));
+        long startedAt = System.currentTimeMillis() / 1000L;
+        int requests;
+        String cursor = "";
+        JSONArray played = new JSONArray();
+
+        RadioStation(String platform, String sceneMode, int sceneId, long accountEpoch) {
+            this.platform = platform;
+            this.sceneMode = sceneMode;
+            this.sceneId = sceneId;
+            this.accountEpoch = accountEpoch;
+        }
+
+        void restartFeed() {
+            startedAt = Math.max(startedAt + 1, System.currentTimeMillis() / 1000L);
+            requests = 0;
+            cursor = "";
+        }
+    }
+
     MusicApi api;
     QQMusicAuth qqAuth;
     ExtraPlatformAuth extraAuth;
@@ -202,7 +235,7 @@ public class PlaybackService extends Service {
             @Override public void onPlay() { resume(); }
             @Override public void onPause() { pause(); }
             @Override public void onSkipToNext() { next(1, false); }
-            @Override public void onSkipToPrevious() { next(-1, false); }
+            @Override public void onSkipToPrevious() { if (radio != null) nextRadio(true); else next(-1, false); }
             @Override public void onSeekTo(long pos) { seek(pos); }
             @Override public void onStop() { pause(); stopForeground(STOP_FOREGROUND_REMOVE); }
         }); session.setActive(true);
@@ -222,7 +255,14 @@ public class PlaybackService extends Service {
         showNotification();
         if (intent != null) {
             String action = intent.getStringExtra("action");
-            if ("queue".equals(action)) {
+            if ("radio".equals(action)) {
+                startRadio(intent.getStringExtra("radioPlatform"), intent.getStringExtra("sceneMode"),
+                           intent.getIntExtra("sceneId", -1));
+            } else if ("radioTrash".equals(action)) {
+                if (radio != null) nextRadio(true);
+            } else if ("queue".equals(action)) {
+                radio = null;
+                radioWaiting = false;
                 try {
                     JSONArray next = new JSONArray(intent.getStringExtra("queue"));
                     if (next.length() == 0 || next.length() > 2000) throw new Exception();
@@ -230,6 +270,7 @@ public class PlaybackService extends Service {
                     mode=intent.getStringExtra("mode"); load();
                 } catch (Exception e) { error="播放队列无效"; changed(); }
             } else if ("replaceQueue".equals(action)) {
+                if (radio != null) return START_NOT_STICKY;
                 try { JSONArray next = new JSONArray(intent.getStringExtra("queue")); if(next.length() > 0 && next.length() <= 2000) { queue = next; index = Math.max(0,Math.min(intent.getIntExtra("index",index),queue.length()-1));persist();changed(); } } catch(Exception e) { error="播放队列无效";changed(); }
             } else if ("reload".equals(action)) {
                 long resumePos = intent.hasExtra("value") ? Math.max(0, intent.getLongExtra("value", 0)) : currentPositionMs();
@@ -461,6 +502,7 @@ public class PlaybackService extends Service {
                 if (BuildConfig.DEBUG) android.util.Log.d("AntunesMatch","load failed: "+e);
                 handler.post(() -> {
                     if (token != generation) return;
+                    if (radio != null && !radioPaused && ++radioFailures < 5) { nextRadio(false); return; }
                     loading=false;
                     releaseTransitionWakeLock();
                     error = e.getMessage()==null ? "歌曲加载失败" : e.getMessage();
@@ -872,6 +914,7 @@ public class PlaybackService extends Service {
                 @Override public void onPlaybackStateChanged(int playbackState) {
                     if (exo != player || token != generation) return;
                     if (playbackState == Player.STATE_READY) {
+                        if (radio != null) radioFailures = 0;
                         boolean firstReady = !prepared;
                         prepared = true;
                         loading = false;
@@ -913,6 +956,7 @@ public class PlaybackService extends Service {
                         load(Math.max(initialSeekMs,currentPositionMs()),true,true,null);
                         return;
                     }
+                    if (radio != null && !radioPaused && ++radioFailures < 5) { nextRadio(false); return; }
                     prepared = false;
                     loading = false;
                     releaseTransitionWakeLock();
@@ -946,7 +990,175 @@ public class PlaybackService extends Service {
         }
     }
 
+    private void startRadio(String platform, String sceneMode, int sceneId) {
+        if (platform == null || !java.util.Set.of("netease","qq","kugou","qishui","bodian").contains(platform)) return;
+        generation++;
+        releasePlayer();
+        queue = new JSONArray();
+        index = 0;
+        radio = new RadioStation(platform, sceneMode == null ? "default" : sceneMode, sceneId, api.sessionEpoch());
+        radioWaiting = false;
+        radioFailures = 0;
+        radioPaused = false;
+        radioAdvanceOnResume = false;
+        nextRadio(false);
+    }
+
+    private void nextRadio(boolean reject) {
+        RadioStation station = radio;
+        if (station == null || radioWaiting) return;
+        radioPaused = false;
+        JSONObject currentTrack = queue.optJSONObject(index);
+        if (currentTrack != null && "qishui".equals(station.platform)) {
+            String id = currentTrack.optString("qishuiTrackId");
+            if (!id.isEmpty() && (currentPositionMs() > 0 || reject)) try {
+                station.played.put(new JSONObject().put("media_id", id).put("type", "track")
+                    .put("duration", currentDurationMs() / 1000L).put("played_mills", currentPositionMs()));
+                while (station.played.length() > 24) station.played.remove(0);
+            } catch (JSONException ignored) {}
+        }
+        if (reject) {
+            station.buffer.rejectCurrent();
+            if ("netease".equals(station.platform) && currentTrack != null && api.loggedIn()) {
+                long trackID = currentTrack.optLong("id");
+                radioWorker.execute(() -> {
+                    try {
+                        api.request("/radio/trash/add", new JSONObject().put("alg","RT").put("songId",String.valueOf(trackID))
+                            .put("time","25"), station.accountEpoch);
+                    } catch (Exception ignored) {}
+                });
+            }
+        }
+        JSONObject ready = station.buffer.next();
+        if (ready != null) { playRadioTrack(ready); return; }
+
+        radioWaiting = true;
+        radioAdvanceOnResume = true;
+        loading = true;
+        error = "";
+        acquireTransitionWakeLock();
+        changed();
+        radioWorker.execute(() -> {
+            List<JSONArray> pages = new ArrayList<>();
+            // Empty/end-of-feed pages get a fresh session rather than terminating the station.
+            for (int attempt = 0; attempt < 3; attempt++) {
+                if (Thread.currentThread().isInterrupted()) break;
+                try {
+                    JSONArray page = radioPage(station);
+                    if (page == null || page.length() == 0) continue;
+                    JSONArray normalized = new JSONArray();
+                    boolean fresh = false;
+                    for (int i=0;i<page.length();i++) {
+                        JSONObject raw = page.optJSONObject(i);
+                        if (raw == null) continue;
+                        JSONObject item = normalizeRadioTrack(raw, station.platform);
+                        normalized.put(item);
+                        fresh |= station.buffer.accepts(item, false);
+                    }
+                    pages.add(normalized);
+                    if (fresh || !"qishui".equals(station.platform)) break;
+                    station.restartFeed();
+                } catch (Exception ignored) {}
+            }
+            handler.post(() -> {
+                if (radio != station || station.accountEpoch != api.sessionEpoch()) return;
+                radioWaiting = false;
+                for (JSONArray page : pages) {
+                    for (int i=0;i<page.length();i++) { JSONObject item=page.optJSONObject(i); if(item!=null)station.buffer.offer(item,false); }
+                }
+                JSONObject next = radioPaused ? null : station.buffer.next();
+                if (next == null && !radioPaused) {
+                    // A provider can return the same picks (e.g. a public chart). Rotate them, except the current/rejected song.
+                    for (JSONArray page : pages) {
+                        for (int i=0;i<page.length();i++) { JSONObject item=page.optJSONObject(i); if(item!=null)station.buffer.offer(item,true); }
+                    }
+                    next = station.buffer.next();
+                }
+                if (next != null) playRadioTrack(next);
+                else {
+                    loading = false;
+                    if (!radioPaused) error = "暂未取得下一首，点击下一首重试";
+                    releaseTransitionWakeLock();
+                    showNotification(); changed();
+                }
+            });
+        });
+    }
+
+    private JSONArray radioPage(RadioStation station) throws Exception {
+        switch (station.platform) {
+            case "qishui":
+                JSONObject state = new JSONObject();
+                try {
+                    JSONArray page = extraAuth.fetchQishuiRadioPage(station.sceneMode, station.sceneId, station.startedAt,
+                                                                   station.requests, station.cursor, station.played, state);
+                    station.requests++;
+                    station.cursor = state.optString("cursor");
+                    if (page.length() == 0 || !state.optBoolean("more",true)) station.restartFeed();
+                    return page;
+                } catch (Exception error) {
+                    station.restartFeed();
+                    throw error;
+                }
+            case "qq": return qqAuth.fetchFM().optJSONArray("data");
+            case "kugou":
+            case "bodian":
+                try {
+                    JSONArray preferred = extraAuth.fetchFM(station.platform);
+                    if (preferred != null && preferred.length() > 0) return preferred;
+                } catch (Exception ignored) {}
+                JSONArray charts = extraAuth.fetchExplore("排行榜", 0, null, station.platform).optJSONArray("playlists");
+                JSONObject first = charts == null ? null : charts.optJSONObject(0);
+                return first == null ? null : extraAuth.fetchPlaylistDetail(first.optString("id"), true, "", "", 0, station.platform)
+                    .optJSONArray("tracks");
+            default:
+                JSONObject result = null;
+                try {
+                    if (api.loggedIn()) result = api.request("/v1/radio/get", new JSONObject(), station.accountEpoch);
+                    else {
+                        for (PlaybackSources.Account account : api.savedPlaybackAccounts()) {
+                            if (!AccountSessionHealth.isExpired(this, "netease", account.id())) {
+                                result = api.requestAs(Long.parseLong(account.id()), "/v1/radio/get", new JSONObject());
+                                break;
+                            }
+                        }
+                    }
+                } catch (Exception ignored) {}
+                JSONArray songs = result == null ? null : result.optJSONArray("data");
+                if (songs != null && songs.length() > 0) return songs;
+                JSONObject publicChart = api.request("/v6/playlist/detail",
+                    new JSONObject().put("id",19723756).put("n",30).put("s",0), station.accountEpoch).optJSONObject("playlist");
+                return publicChart == null ? null : publicChart.optJSONArray("tracks");
+        }
+    }
+
+    private static JSONObject normalizeRadioTrack(JSONObject raw, String platform) throws JSONException {
+        JSONObject song = raw.optJSONObject("simpleSong");
+        if (song == null) song = raw.optJSONObject("song");
+        if (song == null) song = raw;
+        if (!"netease".equals(platform)) return song;
+        JSONObject album = song.optJSONObject("al");
+        if (album == null) album = song.optJSONObject("album");
+        JSONArray artists = song.optJSONArray("ar");
+        if (artists == null) artists = song.optJSONArray("artists");
+        List<String> names = new ArrayList<>();
+        if (artists != null) for (int i=0;i<artists.length();i++) {
+            JSONObject artist = artists.optJSONObject(i);
+            if (artist != null && !artist.optString("name").isEmpty()) names.add(artist.optString("name"));
+        }
+        return song.put("platform", "netease").put("cover", album == null ? "" : album.optString("picUrl"))
+                   .put("artist", String.join(" / ", names)).put("duration", song.optLong("dt",song.optLong("duration")));
+    }
+
+    private void playRadioTrack(JSONObject track) {
+        radioAdvanceOnResume = false;
+        queue = new JSONArray().put(track);
+        index = 0;
+        load();
+    }
+
     void next(int direction, boolean ended) {
+        if (radio != null) { nextRadio(direction < 0); return; }
         if(queue.length()==0)return;
         if(ended && "single".equals(mode)) {seek(0);resume();return;}
         if("shuffle".equals(mode)&&direction>0&&queue.length()>1) index=(index+1+RANDOM.nextInt(queue.length()-1))%queue.length();
@@ -961,6 +1173,14 @@ public class PlaybackService extends Service {
     }
 
     void resume() {
+        if (radio != null) {
+            radioPaused = false;
+            if (radioWaiting) return;
+            if (radioAdvanceOnResume || (!loading && (player == null || player.getPlaybackState() == Player.STATE_ENDED))) {
+                nextRadio(false);
+                return;
+            }
+        }
         if(player==null) {if(queue.length()>0)load();return;}
         if(audio.requestAudioFocus(focus)!=AudioManager.AUDIOFOCUS_REQUEST_GRANTED){error="其他应用正在使用音频";changed();return;}
         applyVolume();   // 用户点播放就说明要听，若之前被压低过，这里一并恢复
@@ -977,6 +1197,8 @@ public class PlaybackService extends Service {
             return;
         }
         generation++;
+        radio = null;
+        radioWaiting = false;
         releasePlayer();
         queue = new JSONArray();
         index = 0;
@@ -1000,6 +1222,7 @@ public class PlaybackService extends Service {
     }
 
     void pause() {
+        if (radio != null) radioPaused = true;
         if (player != null) player.setPlayWhenReady(false);
         updateSnapshot();
         // 用户主动暂停要立刻落盘：定时落盘只在播放中跑，否则强停后读到的还是「正在播」，
@@ -1082,7 +1305,9 @@ public class PlaybackService extends Service {
 
     JSONObject state() {
         JSONObject s=new JSONObject();
-        try { s.put("queue",queue).put("index",index).put("playing",isPlaying()).put("loading",loading).put("error",error).put("mode",mode).put("sleepAt",sleepAt).put("position",currentPositionMs()).put("duration",currentDurationMs()).put("quality",servedQuality).put("platform",servedPlatform).put("sourcePlatform",servedSourcePlatform).put("borrowed",borrowedPlatform).put("local",playedLocal); } catch(Exception ignored){}
+        try { s.put("queue",queue).put("index",index).put("fm",radio != null).put("liveRadio",radio != null)
+            .put("radioPlatform",radio == null ? "" : radio.platform).put("radioScene",radio == null ? "" : radio.sceneMode)
+            .put("playing",isPlaying()).put("loading",loading).put("error",error).put("mode",mode).put("sleepAt",sleepAt).put("position",currentPositionMs()).put("duration",currentDurationMs()).put("quality",servedQuality).put("platform",servedPlatform).put("sourcePlatform",servedSourcePlatform).put("borrowed",borrowedPlatform).put("local",playedLocal); } catch(Exception ignored){}
         return s;
     }
 
@@ -1129,7 +1354,7 @@ public class PlaybackService extends Service {
         if(session==null)return;
         updateSession(); JSONObject t=queue.optJSONObject(index);
         Notification n=new Notification.Builder(this,"playback").setSmallIcon(R.drawable.ic_music).setContentTitle(t==null?"Antunes":t.optString("name")).setContentText(t==null?"Antunes":t.optString("artist")).setVisibility(Notification.VISIBILITY_PUBLIC).setOngoing(isPlaying()).setContentIntent(PendingIntent.getActivity(this,0,new Intent(this,MainActivity.class),PendingIntent.FLAG_IMMUTABLE|PendingIntent.FLAG_UPDATE_CURRENT))
-            .addAction(new Notification.Action.Builder(null,"上一首",pending("previous",1)).build())
+            .addAction(new Notification.Action.Builder(null,radio == null ? "上一首" : "不喜欢，换一首",pending(radio == null ? "previous" : "radioTrash",1)).build())
             .addAction(new Notification.Action.Builder(null,isPlaying()?"暂停":"播放",pending("toggle",2)).build())
             .addAction(new Notification.Action.Builder(null,"下一首",pending("next",3)).build())
             .setStyle(new Notification.MediaStyle().setMediaSession(session.getSessionToken()).setShowActionsInCompactView(0,1,2)).build();
@@ -1167,6 +1392,8 @@ public class PlaybackService extends Service {
     }
 
     @Override public void onDestroy(){
+        radio = null;
+        radioWorker.shutdownNow();
         persist();
         generation++;
         handler.removeCallbacksAndMessages(null);

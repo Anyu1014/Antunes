@@ -472,16 +472,6 @@ private struct LegacyGlassTabBar: View {
 
 // MARK: - Shared Liquid Glass Modifiers
 
-private struct NativeGlassCapsule: ViewModifier {
-    func body(content: Content) -> some View {
-        if #available(iOS 26.0, *) {
-            content.glassEffect(.regular.interactive(), in: Capsule())
-        } else {
-            content.background(Capsule().fill(.regularMaterial))
-        }
-    }
-}
-
 private struct NativeGlassCircle: ViewModifier {
     func body(content: Content) -> some View {
         if #available(iOS 26.0, *) {
@@ -506,7 +496,16 @@ private struct GlassMorphID: ViewModifier {
 }
 
 extension View {
-    func nativeGlassCapsule() -> some View { modifier(NativeGlassCapsule()) }
+    @ViewBuilder
+    func nativeGlass(in shape: some Shape) -> some View {
+        if #available(iOS 26.0, *) {
+            glassEffect(.regular.interactive(), in: shape)
+        } else {
+            background(shape.fill(.regularMaterial))
+        }
+    }
+
+    func nativeGlassCapsule() -> some View { nativeGlass(in: Capsule()) }
     func nativeGlassCircle() -> some View { modifier(NativeGlassCircle()) }
     func glassMorphID(_ id: String, in namespace: Namespace.ID) -> some View {
         modifier(GlassMorphID(id: id, namespace: namespace))

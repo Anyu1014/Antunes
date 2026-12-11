@@ -21,8 +21,7 @@ public struct IOSMainWindow: View {
     }
 
     @State private var selectedTab: IOSTab = .home
-    @State private var lyricsOpen = true
-    @AppStorage("bottomBarLyrics") private var bottomBarLyrics = true
+    @AppStorage("bottomBarLyrics") private var lyricsOpen = true
     @AppStorage("tabOrder") private var tabOrder = "home,explore,fm,search,library"
     @AppStorage("startTab") private var startTab = "library"
 
@@ -84,7 +83,6 @@ public struct IOSMainWindow: View {
             .modifier(PlaybackLifecycle())
             .onAppear {
                 applyStartupTab()
-                lyricsOpen = bottomBarLyrics
                 if !usesIPadSidebar { player.startsWithCurrentOfficial = followsCurrentOfficial }
             }
             .onChange(of: followsCurrentOfficial) { value in
@@ -101,7 +99,6 @@ public struct IOSMainWindow: View {
                 libraryPath.removeAll()
                 iPadPath.removeAll()
             }
-            .onChange(of: bottomBarLyrics) { new in lyricsOpen = new }
             .onChange(of: settings.homeSectionVisibility) { _ in ensureVisibleTab() }
             .onChange(of: tabOrder) { _ in ensureVisibleTab() }
             .task(priority: .utility) {
@@ -173,7 +170,12 @@ public struct IOSMainWindow: View {
             .animation(.spring(duration: 0.35), value: player.hasCurrentTrack)
     }
 
-    @ViewBuilder
+    // 壁纸要铺到各个板块页，所以 @AppStorage 提到这一层（page() 在这里铺底色）
+    @AppStorage("libraryGlass") private var libraryGlassOn = false
+    @AppStorage("libraryWallpaper") private var libraryWallpaper = Data()
+    @AppStorage("libraryWallpaperLandscape") private var libraryWallpaperLandscape = Data()
+    @AppStorage("libraryWallpaperAllTabs") private var libraryWallpaperAllTabs = false
+
     private var presentationRoot: some View {
         // 最外层永远先铺一页不透明底色：无论是板块页、播放页的
         // `.presentationBackground(.clear)`，还是从后台回来时几何尺寸短暂为 0，
@@ -264,8 +266,12 @@ public struct IOSMainWindow: View {
         #endif
     }
 
+    private var showsBottomNavigation: Bool {
+        !settings.onlyLibrarySection && (lyricsOpen || !settings.otherSectionsAllOff)
+    }
+
     private var usesIPadSidebar: Bool {
-        UIDevice.current.userInterfaceIdiom == .pad && !settings.onlyLibrarySection
+        UIDevice.current.userInterfaceIdiom == .pad && showsBottomNavigation
     }
 
     @ViewBuilder
@@ -274,8 +280,8 @@ public struct IOSMainWindow: View {
             MainWindow(path: $iPadPath)
         } else {
             tabInterface
-                .overlay {
-                    if settings.showMainWindowAmbientBackground {
+                .overlayPreferenceValue(CoverFlowSurfacePreference.self) { isCoverFlow in
+                    if settings.showMainWindowAmbientBackground && !isCoverFlow {
                         MainWindowAmbientBackground(
                             colors: artworkStore.colors,
                             intensity: settings.mainWindowAmbientBackgroundIntensity
@@ -398,23 +404,28 @@ public struct IOSMainWindow: View {
     private func customTabContent(size: CGSize) -> some View {
         Group {
             let isLandscape = size.width > size.height && size.width >= 500
-            let horizontal = isLandscape && player.hasCurrentTrack && (lyricsOpen || !settings.onlyLibrarySection)
+            let hasTrack = player.hasCurrentTrack
+            let showsBottomBar = showsBottomNavigation || (lyricsOpen && hasTrack)
+            let playerOnly = hasTrack && !showsBottomBar
+            let horizontal = isLandscape && hasTrack && showsBottomBar
+            let equalWidth = horizontal && !lyricsOpen
+            let sideInset: CGFloat = 18
+            let gap: CGFloat = 10
             let layout = horizontal
-                ? AnyLayout(HStackLayout(spacing: 10))
-                : AnyLayout(VStackLayout(spacing: 8))
-            // 横屏：底栏按 46:54 分，播放控制器右缘落在屏宽的 46%，
-            // 右侧歌词条按同一个 10pt 间距跟过去。18 是外层 .padding(.horizontal,18)。
-            let playerWidth = horizontal
-                ? max(240, size.width * 0.46 - 18)
-                : min(316, max(256, (size.width - 36) * 0.36))
+                ? AnyLayout(HStackLayout(spacing: gap))
+                : AnyLayout(VStackLayout(spacing: Theme.Layout.FloatingChrome.barSpacing))
+            // 横屏关歌词时平分；开歌词则保留原来的 46:54。
+            let playerWidth = equalWidth
+                ? max(0, (size.width - sideInset * 2 - gap) / 2)
+                : max(240, size.width * 0.46 - sideInset)
             let barHeight = Theme.Layout.FloatingChrome.tabBarHeight
             let bottomOffset: CGFloat = -14
             let landscapeBottomInset: CGFloat = 20
-            let chromeHeight = barHeight + (!horizontal && player.hasCurrentTrack
+            let chromeHeight = barHeight + (!horizontal && hasTrack && showsBottomBar
                 ? Theme.Layout.FloatingChrome.miniPlayerHeight + Theme.Layout.FloatingChrome.barSpacing : 0)
             let clearance = isReadingConversation
                 ? 0
-                : (player.hasCurrentTrack || !settings.onlyLibrarySection
+                : (hasTrack || showsBottomBar
                     ? chromeHeight + (isLandscape ? 0 : bottomOffset) + Theme.Layout.FloatingChrome.extraPadding
                     : Theme.Layout.scrollBreathingMargin)
 
@@ -447,9 +458,9 @@ public struct IOSMainWindow: View {
                 Group {
                 if !isReadingConversation {
                 layout {
-                    if player.hasCurrentTrack {
+                    if hasTrack {
                         IOSMiniPlayerBar(presentation: .legacyOverlay,
-                                         overlayHeight: horizontal ? barHeight : nil,
+                                         overlayHeight: horizontal || playerOnly ? barHeight : nil,
                                          morphNamespace: horizontal ? barGlass : nil)
                             .nowPlayingTransitionSource(in: nowPlayingTransition)
                             .frame(width: horizontal ? playerWidth : nil)
@@ -465,24 +476,26 @@ public struct IOSMainWindow: View {
                             .transition(.move(edge: .bottom).combined(with: .opacity))
                     }
 
-                    GeometryReader { bottom in
-                        // 底栏展开状态关在这一层：动画帧只重画底栏，不再带着
-                        // 上面四个板块的页面一起重算（卡死根因）。
-                        BottomBarSlot { expanded, morphing in
-                            bottomBar(width: bottom.size.width,
-                                      tabBarExpanded: expanded,
-                                      morphing: morphing,
-                                      // 横屏：两片玻璃要和迷你播放条待在同一个
-                                      // 容器里才会互相吸；容器由外层统一提供。
-                                      wrapsGlassContainer: !horizontal)
+                    if showsBottomBar {
+                        GeometryReader { bottom in
+                            // 底栏展开状态关在这一层：动画帧只重画底栏，不再带着
+                            // 上面四个板块的页面一起重算（卡死根因）。
+                            BottomBarSlot { expanded, morphing in
+                                bottomBar(width: bottom.size.width,
+                                          tabBarExpanded: expanded,
+                                          morphing: morphing,
+                                          // 横屏：两片玻璃要和迷你播放条待在同一个
+                                          // 容器里才会互相吸；容器由外层统一提供。
+                                          wrapsGlassContainer: !horizontal)
+                            }
                         }
+                        .frame(width: equalWidth ? playerWidth : nil, height: barHeight)
                     }
-                    .frame(height: barHeight)
                 }
                 // 横屏时播放控制器就在底栏左边一格，让它和歌词/板块胶囊进同一个
                 // 玻璃容器 —— 按住放大时它们会像原生底栏那样连出一道颈。
                 .modifier(PlayerGlassMerger(enabled: horizontal))
-                .padding(.horizontal, 18)
+                .padding(.horizontal, sideInset)
                 // 横屏从屏幕底量 20pt，和竖屏的 34pt 安全区减去 14pt 一致。
                 .padding(.bottom, isLandscape ? landscapeBottomInset : bottomOffset)
                 }
@@ -517,7 +530,7 @@ public struct IOSMainWindow: View {
                            wrapsGlassContainer: Bool = true) -> some View {
         let setExpanded: (Bool) -> Void = { tabsExpanded.wrappedValue = $0 }
         let hasTrack = player.hasCurrentTrack
-        let showsNav = !settings.onlyLibrarySection
+        let showsNav = showsBottomNavigation
         let lyricSlot = lyricsOpen && hasTrack
         // Android: the avatar only ever replaces the strip in the lyric state
         // (`lyricsBar && t && !tabsExpanded`). With no lyric strip there is
@@ -531,7 +544,9 @@ public struct IOSMainWindow: View {
         // 64pt, and with four or more tabs the strip folds to its「词」circle.
         let navWidth: CGFloat = {
             guard showsNav else { return 0 }
-            guard lyricSlot else { return min(intrinsicTabWidth, width) }
+            // 没有歌词条时整行铺满，和上面的播放条同宽：安卓 3~5 个板块也是
+            // `.tabs{flex:1}` 均分，不是按内容宽度收缩。
+            guard lyricSlot else { return width }
             if expanded {
                 return folded ? max(0, width - 74) : min(intrinsicTabWidth, max(0, width - 74))
             }
@@ -548,7 +563,7 @@ public struct IOSMainWindow: View {
         // 这样每一帧都不需要重排图标，也就不会出现从屏幕外滑进来的残影。
         let navTargetWidth: CGFloat = {
             guard showsNav else { return 0 }
-            guard lyricSlot else { return min(intrinsicTabWidth, width) }
+            guard lyricSlot else { return width }
             return folded ? max(0, width - 74) : min(intrinsicTabWidth, max(0, width - 74))
         }()
 
@@ -666,7 +681,7 @@ public struct IOSMainWindow: View {
     /// 「词」button and the pair packs to the right, 10pt apart.
     private func showsCollapsedLyric(tabBarExpanded: Bool) -> Bool {
         lyricsOpen && player.hasCurrentTrack && tabBarExpanded
-            && !settings.onlyLibrarySection && visibleTabItems.count >= 4
+            && showsBottomNavigation && visibleTabItems.count >= 4
     }
 
     private var tabBar: some View {
@@ -863,9 +878,18 @@ public struct IOSMainWindow: View {
         NavigationStack(path: binding(for: tab)) {
             content()
                 .appDestinations()
-                // 导航栈内部自己会铺一层白底，横屏时导航栏那一条就是它露出来的；
-                // 在这里铺同色底，顶栏区域才和页面同色（模糊仍叠在上面）。
-                .background(pageBackground(tab).ignoresSafeArea())
+                .background {
+                    // 在导航栈内把壁纸放在不透明底色上，否则底色会盖住壁纸。
+                    ZStack {
+                        pageBackground(tab)
+                        LibraryWallpaperBackground(
+                            portrait: libraryWallpaper,
+                            landscape: libraryWallpaperLandscape,
+                            enabled: libraryGlassOn && (libraryWallpaperAllTabs || tab == .library)
+                        )
+                    }
+                    .ignoresSafeArea()
+                }
                 .progressiveTopBarInLandscape()
         }
         .publishesWindowHorizontalInsets()
@@ -886,12 +910,13 @@ public struct IOSMainWindow: View {
         @ViewBuilder _ content: () -> Content
     ) -> some View {
         content()
-            // 铺到安全区外：横屏左右那两条和界面内同色。
-            .background(pageBackground(tab).ignoresSafeArea())
             .environment(\.pageBaseColor, pageBackground(tab))
             .opacity(activeTab == tab ? 1 : 0)
             .allowsHitTesting(activeTab == tab)
             .accessibilityHidden(activeTab != tab)
+            .transformPreference(CoverFlowSurfacePreference.self) {
+                if activeTab != tab { $0 = false }
+            }
             .zIndex(activeTab == tab ? 1 : 0)
     }
 
@@ -1306,6 +1331,7 @@ struct IOSMiniPlayerBar: View {
 
 struct IOSLibraryView: View {
     @AppStorage("librarySearchButton") private var librarySearchButton = true
+    @AppStorage("libraryGlass") private var libraryGlassOn = false
     @Binding var showLogin: Bool
     @EnvironmentObject private var account: AccountStore
     @ObservedObject private var extraAuth = ExtraPlatformAuthStore.shared
@@ -1878,9 +1904,69 @@ struct IOSLibraryView: View {
 
     @ViewBuilder
     private func libraryList(columns: HomeColumn) -> some View {
-        List {
+        if #available(iOS 26.0, *), libraryGlassOn {
+            glassLibrary(columns: columns)
+        } else {
+            List {
+                librarySections(columns: columns)
+                if columns != .left {
+                    Section {
+                        PlayerClearanceSpacer()
+                            .listRowBackground(Color.clear)
+                    }
+                }
+            }
+            .scrollContentBackground(libraryGlassOn ? .hidden : .automatic)
+            .modifier(LibraryRowSpacing(enabled: libraryGlassOn))
+        }
+    }
+
+    @available(iOS 26.0, *)
+    private func glassLibrary(columns: HomeColumn) -> some View {
+        // One glass surface per section, but no shared List row that can activate multiple links.
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 22) {
+                ForEach(sections: librarySections(columns: columns)) { section in
+                    if !section.content.isEmpty {
+                        VStack(alignment: .leading, spacing: 8) {
+                            if !section.header.isEmpty {
+                                HStack {
+                                    ForEach(section.header) { $0 }
+                                }
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 16)
+                                .accessibilityAddTraits(.isHeader)
+                            }
+
+                            VStack(spacing: 0) {
+                                ForEach(section.content) { row in
+                                    row.frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                                        .padding(.horizontal, 16)
+                                }
+                            }
+                            .padding(.vertical, section.header.isEmpty ? 8 : 0)
+                            .buttonStyle(LibraryGlassRowButtonStyle(showsChevron: !section.header.isEmpty))
+                            .navigationLinkIndicatorVisibility(.hidden)
+                            .glassEffect(.clear, in: RoundedRectangle(cornerRadius: 24))
+                        }
+                    }
+                }
+                if columns != .left {
+                    PlayerClearanceSpacer()
+                }
+            }
+            .padding(.horizontal, 20)
+            .padding(.top, 8)
+        }
+    }
+
+    @ViewBuilder
+    private func librarySections(columns: HomeColumn) -> some View {
+        Group {
             // Profile / Login header
             if columns != .right { Section {
+                Group {
                 SyncedLoginButtons()
                     // 打开「我的」时补刷一次会员状态：登录那次若失败（网络抖动、
                     // token 还没落盘），徽章会一直空着——和 Coda 的 refreshMemberships() 对齐。
@@ -1960,6 +2046,8 @@ struct IOSLibraryView: View {
                         .padding(.vertical, 6)
                     }
                 }
+                }
+                .libraryGlassRow(libraryGlassOn)
             }
             }
 
@@ -2022,6 +2110,7 @@ struct IOSLibraryView: View {
                                 EmptyView()
                             }
                         }
+                        .libraryGlassRow(libraryGlassOn)
                     }
                 }
                 let qqCreatedLists: [QQMusicAuth.PlaylistSummary] =
@@ -2033,6 +2122,7 @@ struct IOSLibraryView: View {
                         ForEach(orderedCreatedRows(isQQ: true)) { row in
                             libraryCreatedRow(row)
                         }
+                        .libraryGlassRow(libraryGlassOn)
                     } header: {
                         HStack {
                             Text("创建的歌单")
@@ -2074,6 +2164,7 @@ struct IOSLibraryView: View {
                                 }
                             }
                         }
+                        .libraryGlassRow(libraryGlassOn)
                     }
                 }
             }
@@ -2084,6 +2175,7 @@ struct IOSLibraryView: View {
                         ForEach(libraryRowOrder, id: \.self) { key in
                             libraryRow(key)
                         }
+                        .libraryGlassRow(libraryGlassOn)
                     }
                 }
 
@@ -2093,6 +2185,7 @@ struct IOSLibraryView: View {
                             ForEach(orderedCreatedRows(isQQ: false)) { row in
                                 libraryCreatedRow(row)
                             }
+                            .libraryGlassRow(libraryGlassOn)
                         } header: {
                             HStack {
                                 Text("创建的歌单")
@@ -2135,21 +2228,100 @@ struct IOSLibraryView: View {
                                 }
                             }
                         }
+                        .libraryGlassRow(libraryGlassOn)
                     }
-                }
-            }
-
-            if columns != .left {
-                Section {
-                    PlayerClearanceSpacer()
-                        .listRowBackground(Color.clear)
                 }
             }
         }
     }
 }
-#endif
 
+/// `listRowSpacing` 是 iOS 17 才有的 List 修饰符，低版本保持默认间距。
+private struct LibraryRowSpacing: ViewModifier {
+    let enabled: Bool
+    func body(content: Content) -> some View {
+        if #available(iOS 17.0, *) {
+            content.listRowSpacing(enabled ? 0 : nil)
+        } else {
+            content
+        }
+    }
+}
+
+/// 一整页的壁纸层：横屏只认横屏那张、竖屏只认竖屏那张（与安卓 var(--lib-wall-p)/var(--lib-wall-l) 一一对应），
+/// 上面压一层纱保证卡片上的字在花哨壁纸上也读得清。
+struct LibraryWallpaperBackground: View {
+    let portrait: Data
+    let landscape: Data
+    let enabled: Bool
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        GeometryReader { geo in
+            let landscapeMode = geo.size.width > geo.size.height
+            let data = landscapeMode ? landscape : portrait
+            if enabled, let image = LibraryWallpaperCache.image(data) {
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: geo.size.width, height: geo.size.height)
+                    .clipped()
+                    .overlay(colorScheme == .dark ? Color.black.opacity(0.34) : Color.white.opacity(0.26))
+            }
+        }
+        .ignoresSafeArea()
+        .allowsHitTesting(false)
+    }
+}
+
+/// 壁纸 Data → UIImage 的解码缓存：body 每帧重算时不重复解码几 MB 的 JPEG。
+enum LibraryWallpaperCache {
+    private static let cache = NSCache<NSString, UIImage>()
+    static func image(_ data: Data) -> UIImage? {
+        guard !data.isEmpty else { return nil }
+        let key = "\(data.count)-\(data.hashValue)" as NSString
+        if let hit = cache.object(forKey: key) { return hit }
+        guard let image = UIImage(data: data) else { return nil }
+        cache.setObject(image, forKey: key)
+        return image
+    }
+}
+
+private struct LibraryGlassRowButtonStyle: ButtonStyle {
+    let showsChevron: Bool
+
+    func makeBody(configuration: Configuration) -> some View {
+        HStack(spacing: 8) {
+            configuration.label
+            Spacer(minLength: 0)
+            if showsChevron {
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.tertiary)
+                    .accessibilityHidden(true)
+            }
+        }
+        .frame(minHeight: 44)
+        .foregroundStyle(.primary)
+        .contentShape(Rectangle())
+        .opacity(configuration.isPressed ? 0.7 : 1)
+    }
+}
+
+private extension View {
+    @ViewBuilder func libraryGlassRow(_ on: Bool) -> some View {
+        if #available(iOS 26.0, *) {
+            self
+        } else if on {
+            listRowBackground(Rectangle().fill(.thinMaterial))
+                .listRowSeparator(.hidden)
+                .listSectionSeparator(.hidden)
+        } else {
+            self
+        }
+    }
+}
+#endif
 
 /// 迷你播放器下方的歌词条：两排，整句按宽度折行；逐字进度走过上面那一排时
 /// 整条上滑一行，下一句顺势接上（和安卓端 `.lyric-bar` 是同一套行为）。

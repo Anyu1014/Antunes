@@ -34,6 +34,8 @@ public class MainActivity extends Activity {
     private static final int PLAYLIST_COVER_REQUEST=42;
     private static final int CUSTOM_SOURCE_PICK_REQUEST=43;
     private static final int LYRIC_FONT_REQUEST=44;
+    // <input type=file> 的选图结果（壁纸等），回调对象是 WebView 给的 ValueCallback
+    private static final int WEB_FILE_CHOOSER_REQUEST=45;
     private String coverPickerRequest;
     private long coverPickerSession;
     private String customSourcePickerRequest;
@@ -77,6 +79,8 @@ public class MainActivity extends Activity {
         web.loadUrl("https://app.kumone.local/");
         ui.post(tick);
     }
+    private android.webkit.ValueCallback<android.net.Uri[]> webFileChooserCallback;
+
     private void initMainWebView(){
         if(destroyed||rootContainer==null)return;
         if(web!=null){
@@ -94,6 +98,23 @@ public class MainActivity extends Activity {
         settings.setMediaPlaybackRequiresUserGesture(true);settings.setSupportMultipleWindows(false);
         WebView.setWebContentsDebuggingEnabled(BuildConfig.DEBUG);
         w.addJavascriptInterface(new Bridge(),"KumoneNative");
+        // 只接管 <input type=file>：WebView 默认不实现文件选择，不设这个回调时页面上选图点了没反应。
+        w.setWebChromeClient(new android.webkit.WebChromeClient(){
+            @Override public boolean onShowFileChooser(WebView view,android.webkit.ValueCallback<android.net.Uri[]> callback,FileChooserParams params){
+                if(webFileChooserCallback!=null){webFileChooserCallback.onReceiveValue(null);}
+                webFileChooserCallback=callback;
+                try{
+                    Intent pick=new Intent(Intent.ACTION_GET_CONTENT);
+                    pick.addCategory(Intent.CATEGORY_OPENABLE);
+                    pick.setType("image/*");
+                    startActivityForResult(Intent.createChooser(pick,"选择图片"),WEB_FILE_CHOOSER_REQUEST);
+                }catch(Exception e){
+                    webFileChooserCallback=null;
+                    return false;
+                }
+                return true;
+            }
+        });
         w.setWebViewClient(new WebViewClient(){
             @Override public boolean shouldOverrideUrlLoading(WebView view,WebResourceRequest req){return !"app.kumone.local".equals(req.getUrl().getHost());}
             @Override public WebResourceResponse shouldInterceptRequest(WebView view,WebResourceRequest req){
@@ -455,10 +476,10 @@ public class MainActivity extends Activity {
                         result=new JSONObject().put("playlists",other).put("count",other.length()).put("accounts",accounts).put("errors",errs.toString());
                         break;
                     }
-                    case "extraExplore":result=extraAuth.fetchExplore(a.optString("category","推荐歌单"),a.optInt("offset",0),a.optJSONArray("exposureIds"));break;
+                    case "extraExplore":result=extraAuth.fetchExplore(a.optString("category","推荐歌单"),a.optInt("offset",0),a.optJSONArray("exposureIds"),a.optString("platform",""));break;
                     case "extraQishuiSceneFeed":result=extraAuth.fetchQishuiSceneFeed(a.optString("mode","default"),a.optInt("sceneId",-1));break;
-                    case "extraDaily":result=extraAuth.fetchDaily();break;
-                    case "extraFm":result=extraAuth.fetchFM();break;
+                    case "extraDaily":result=extraAuth.fetchDaily(a.optString("platform",""));break;
+                    case "extraFm":result=extraAuth.fetchFM(a.optString("platform",""));break;
                     case "extraRank":result=extraAuth.fetchRank(a.optBoolean("week",true));break;
                     case "extraCloud":result=extraAuth.fetchCloud();break;
                     case "extraLibrary":result=extraAuth.fetchLibrary();break;
@@ -581,6 +602,19 @@ public class MainActivity extends Activity {
 
     @Override protected void onActivityResult(int code,int result,Intent data){
         super.onActivityResult(code,result,data);
+        if(code==WEB_FILE_CHOOSER_REQUEST){
+            if(webFileChooserCallback!=null){
+                android.net.Uri[] picked=null;
+                if(result==RESULT_OK&&data!=null){
+                    android.net.Uri one=data.getData();
+                    if(one!=null)picked=new android.net.Uri[]{one};
+                    else if(data.getClipData()!=null&&data.getClipData().getItemCount()>0)picked=new android.net.Uri[]{data.getClipData().getItemAt(0).getUri()};
+                }
+                webFileChooserCallback.onReceiveValue(picked);
+                webFileChooserCallback=null;
+            }
+            return;
+        }
         if(code==LYRIC_FONT_REQUEST&&lyricFontRequest!=null){
             String request=lyricFontRequest;lyricFontRequest=null;
             if(result!=RESULT_OK||data==null||data.getData()==null){reply(request,null,null);return;}
@@ -698,7 +732,7 @@ public class MainActivity extends Activity {
 
     void control(JSONObject a){
         String action=a.optString("action");
-        if(!Set.of("queue","replaceQueue","toggle","pause","next","previous","seek","mode","sleep","remove","reload","resumeCached").contains(action))return;
+        if(!Set.of("radio","radioTrash","queue","replaceQueue","toggle","pause","next","previous","seek","mode","sleep","remove","reload","resumeCached").contains(action))return;
         Intent intent=new Intent(this,PlaybackService.class).putExtra("action",action).putExtra("value",a.optLong("value",0)).putExtra("mode",a.optString("mode","list"));
         if(action.equals("queue")||action.equals("replaceQueue")){JSONArray q=a.optJSONArray("queue");if(q==null||q.length()==0)return;intent.putExtra("queue",q.toString()).putExtra("index",a.optInt("index",0));}
         // 手动换档位：这一次跳过本地文件，按新档位重新取网络地址。
@@ -706,7 +740,13 @@ public class MainActivity extends Activity {
             intent.putExtra("force",a.optBoolean("force",true));
             if(a.has("quality"))intent.putExtra("quality",MusicApi.normalizeQuality(a.optString("quality")));
         }
-        if(PlaybackService.current==null&&!action.equals("queue"))return;
+        if(action.equals("radio")){
+            String platform=a.optString("platform");
+            if(!Set.of("netease","qq","kugou","qishui","bodian").contains(platform))return;
+            intent.putExtra("radioPlatform",platform).putExtra("sceneMode",a.optString("sceneMode","default"))
+                  .putExtra("sceneId",a.optInt("sceneId",-1));
+        }
+        if(PlaybackService.current==null&&!action.equals("queue")&&!action.equals("radio"))return;
         if(Build.VERSION.SDK_INT>=33&&checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)!=android.content.pm.PackageManager.PERMISSION_GRANTED)requestPermissions(new String[]{android.Manifest.permission.POST_NOTIFICATIONS},11);
         try{startForegroundService(intent);}catch(Exception e){evaluate("window.dispatchEvent(new CustomEvent('native-error',{detail:'播放服务启动失败'}));");}
     }

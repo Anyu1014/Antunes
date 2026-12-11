@@ -104,7 +104,9 @@ struct HomeFeedBlocksShelf: View {
             if grouping == .horizontal,
                let active = ordered.first(where: { $0 == selectedPlatform }) ?? ordered.first {
                 VStack(spacing: 0) {
-                    platformTabs(selected: active)
+                    DiscoveryPlatformTabs(platforms: ordered.map(\.platform), selected: active.platform, label: "推荐平台") {
+                        selectedPlatform = HomeFeedBlock(rawValue: $0.rawValue)
+                    }
                     ScrollView {
                         VStack(spacing: 0) {
                             embeddedHome(active.platform)
@@ -124,32 +126,6 @@ struct HomeFeedBlocksShelf: View {
             }
         }
         .navigationTitle("推荐")
-    }
-
-    private func platformTabs(selected: HomeFeedBlock) -> some View {
-        HStack(spacing: 6) {
-            ForEach(ordered) { block in
-                let active = block == selected
-                Button {
-                    selectedPlatform = block
-                } label: {
-                    Text(block.platform.shortBadge)
-                        .font(.system(size: 13, weight: active ? .semibold : .medium))
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.8)
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 30)
-                        .foregroundStyle(active ? .white : .secondary)
-                        .background(active ? Theme.accent : Color.primary.opacity(0.06), in: Capsule())
-                }
-                .buttonStyle(.plain)
-                .accessibilityAddTraits(active ? .isSelected : [])
-            }
-        }
-        .padding(.horizontal, Theme.Layout.contentInset)
-        .padding(.vertical, 6)
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel("推荐平台")
     }
 
     // MARK: 平台推荐
@@ -203,6 +179,33 @@ struct HomeFeedBlocksShelf: View {
 
 }
 
+struct DiscoveryPlatformTabs: View {
+    let platforms: [MusicPlatform]
+    let selected: MusicPlatform
+    let label: String
+    let select: (MusicPlatform) -> Void
 
-
-
+    var body: some View {
+        HStack(spacing: 6) {
+            ForEach(platforms) { platform in
+                let active = platform == selected
+                Button { select(platform) } label: {
+                    Text(platform.shortBadge)
+                        .font(.system(size: 13, weight: active ? .semibold : .medium))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 30)
+                        .foregroundStyle(active ? .white : .secondary)
+                        .background(active ? Theme.brandCardColors(platform)[1] : Color.primary.opacity(0.06), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(active ? .isSelected : [])
+            }
+        }
+        .padding(.horizontal, Theme.Layout.contentInset)
+        .padding(.vertical, 6)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(label)
+    }
+}

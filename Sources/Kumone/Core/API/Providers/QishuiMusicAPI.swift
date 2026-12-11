@@ -506,7 +506,7 @@ final class QishuiMusicAPI: ObservableObject {
         ], payload: [
             "block_type": "discover_playlist_mix", "sub_channel_id": channel,
             "exposure_radio_list": exposureIDs
-        ], cookie: "")
+        ], cookie: channel == 0 ? nil : "")
         guard let blocks = body["inner_block"] as? [[String: Any]] else { throw QishuiError.invalidResponse }
         return (blocks, Self.boolean(body["has_more"]))
     }

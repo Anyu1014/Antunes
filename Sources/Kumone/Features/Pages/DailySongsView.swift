@@ -6,13 +6,20 @@ struct DailySongsView: View {
     @State private var errorMessage: String?
 
     private let player = PlayerService.shared
-    private let neteaseOnly: Bool
+    private let requestedPlatform: MusicPlatform?
+    private let roaming: Bool
     @EnvironmentObject private var account: AccountStore
+    @State private var publicList = false
+
+    private var platform: MusicPlatform { requestedPlatform ?? account.activePlatform }
+    private var title: LocalizedStringKey { roaming ? "私人漫游" : "每日推荐" }
+    private var receipt: PlayContext? { !roaming && platform == account.activePlatform ? .daily : nil }
 
     @MainActor
-    init(neteaseOnly: Bool = false) {
-        self.neteaseOnly = neteaseOnly
-        if !neteaseOnly, !AccountStore.shared.hasAuthCookie && QQMusicAuth.shared.isLoggedIn,
+    init(platform: MusicPlatform? = nil, roaming: Bool = false) {
+        requestedPlatform = platform
+        self.roaming = roaming
+        if !roaming, (platform ?? AccountStore.shared.activePlatform) == .qq,
            let cached = QQMusicAuth.shared.cachedDailyTracks(), !cached.isEmpty {
             _tracks = State(initialValue: cached)
             _isLoading = State(initialValue: false)
@@ -28,24 +35,24 @@ struct DailySongsView: View {
             VStack(alignment: .leading, spacing: 20) {
                 header
                     .padding(.horizontal, Theme.Layout.contentInset)
-                    .padding(.top, 16)
+                    .padding(.top, 8)
+                    .padding(.bottom, 8)
                 if isLoading {
                     ProgressView().frame(maxWidth: .infinity, minHeight: 300)
                 } else if let errorMessage {
                     ErrorStateView(message: errorMessage) { Task { await load() } }
                         .frame(minHeight: 300)
                 } else if tracks.isEmpty {
-                    EmptyStateView(icon: "calendar.badge.clock", title: "暂无每日推荐",
-                                   subtitle: "多听几首歌培养口味，每天 6:00 更新")
+                    EmptyStateView(icon: "music.note.list", title: "暂无歌曲")
                         .frame(minHeight: 300)
                 }
             }
         } rows: { layout in
             TrackListView(
                 tracks: displayed,
-                source: .daily,
-                context: .daily,
-                recommendationContext: .daily,
+                source: receipt == nil ? .none : .daily,
+                context: receipt,
+                recommendationContext: !roaming && !publicList && platform == .netease && account.hasAuthCookie ? .daily : nil,
                 onRecommendationReplaced: { rejected, replacement in
                     tracks.replaceRecommendation(rejected, with: replacement)
                 },
@@ -55,12 +62,9 @@ struct DailySongsView: View {
         } footer: {
             PlayerClearanceSpacer()
         }
-        .navigationTitle("每日推荐")
-        .task {
-            if tracks.isEmpty {
-                await load()
-            }
-        }
+        .navigationTitle(title)
+        .compatInlineNavigationTitle()
+        .task { await load() }
     }
 
     @ViewBuilder
@@ -74,26 +78,31 @@ struct DailySongsView: View {
 
     /// On a phone the banner art took a third of the screen before the first
     /// song; the page keeps its date, title and 播放全部 without it.
+    private var dailySubtitle: LocalizedStringKey {
+        if publicList { return "\(platform.displayName) · 公开榜单" }
+        if platform == .qishui && !roaming { return "汽水音乐 · 默认推荐流" }
+        return "\(platform.displayName)"
+    }
+
     private var plainHeader: some View {
-        HStack(alignment: .bottom, spacing: 12) {
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 6) {
-                    Image(systemName: "calendar")
-                        .font(.system(size: 13, weight: .semibold))
-                    Text(dateString)
-                        .font(.system(size: 13, weight: .medium))
-                }
-                .foregroundStyle(.secondary)
-                Text("每日推荐")
-                    .font(.system(size: 26, weight: .bold))
-                Text("根据你的音乐口味 · 每天 6:00 更新")
-                    .font(.system(size: 12))
-                    .foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .firstTextBaseline, spacing: 10) {
+                Text(dailySubtitle)
+                Spacer(minLength: 4)
+                if !roaming { Text(dateString) }
             }
+            .font(.subheadline)
+            .foregroundStyle(.secondary)
 
-            Spacer(minLength: 8)
-
-            playAllButton
+            if !tracks.isEmpty, errorMessage == nil {
+                HStack(spacing: 12) {
+                    playAllButton
+                    Spacer(minLength: 4)
+                    Text("\(tracks.count) 首")
+                        .font(.subheadline.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+            }
         }
     }
 
@@ -115,9 +124,9 @@ struct DailySongsView: View {
                             .font(.system(size: 14, weight: .medium))
                             .opacity(0.85)
                     }
-                    Text("每日推荐")
+                    Text(title)
                         .font(.system(size: 30, weight: .bold))
-                    Text("根据你的音乐口味 · 每天 6:00 更新")
+                    Text(dailySubtitle)
                         .font(.system(size: 12))
                         .opacity(0.7)
                 }
@@ -135,14 +144,15 @@ struct DailySongsView: View {
 
     private var playAllButton: some View {
         Button {
-            player.play(tracks: tracks, source: .daily, context: .daily)
+            player.play(tracks: tracks, source: receipt == nil ? .none : .daily, context: receipt)
         } label: {
             Label("播放全部", systemImage: "play.fill")
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(.white)
                 .padding(.horizontal, 18)
-                .padding(.vertical, 9)
-                .background(Theme.accentGradient, in: Capsule())
+                .frame(minHeight: 44)
+                .background(LinearGradient(colors: Theme.brandCardColors(platform),
+                                           startPoint: .topLeading, endPoint: .bottomTrailing), in: Capsule())
                 .shadow(color: .black.opacity(0.3), radius: 6, y: 2)
         }
         .buttonStyle(.pressable)
@@ -157,29 +167,140 @@ struct DailySongsView: View {
     }
 
     private func load() async {
-        if !neteaseOnly, !account.hasAuthCookie && QQMusicAuth.shared.isLoggedIn {
-            if tracks.isEmpty { isLoading = true }
-            errorMessage = nil
-            tracks = await QQMusicAuth.shared.fetchDailyTracks()
-            isLoading = false
-            return
-        }
-        // 激活的是别的平台时，网易云会话是空的；改用保存的网易云账号取每日推荐，
-        // 这样多平台推荐页里那块「每日推荐」点进来也有内容（与安卓一致）。
-        let savedNetease = SavedNeteaseSession.shared.client()
-        guard (neteaseOnly ? savedNetease != nil || account.hasAuthCookie : account.isLoggedIn || savedNetease != nil) else {
-            isLoading = false
-            errorMessage = String(localized: "登录后才能查看每日推荐")
-            return
-        }
-        isLoading = true
+        let target = platform
+        isLoading = tracks.isEmpty
         errorMessage = nil
+        defer { isLoading = false }
+
         do {
-            tracks = try await MusicAPI.dailyRecommendSongs(provider: neteaseOnly ? .netease : nil, using: savedNetease)
-            isLoading = false
+            let result = try await RecommendationSongLists.load(target, roaming: roaming)
+            guard !Task.isCancelled, platform == target else { return }
+            tracks = result.tracks
+            publicList = result.publicList
         } catch {
-            isLoading = false
-            errorMessage = error.localizedDescription
+            if !Task.isCancelled { errorMessage = "暂未取得该平台歌曲" }
         }
+    }
+}
+
+@MainActor
+enum RecommendationSongLists {
+    struct Result {
+        let tracks: [Track]
+        let publicList: Bool
+    }
+
+    private struct Entry {
+        let id: UUID
+        let scope: String
+        let day: Date
+        let result: Task<Result, Error>
+        var expires: Date = .distantFuture
+    }
+
+    private static var daily: [MusicPlatform: Entry] = [:]
+    private static var day: Date { Calendar.current.startOfDay(for: Date().addingTimeInterval(-6 * 3600)) }
+
+    static func scope(for platform: MusicPlatform) -> String {
+        switch platform {
+        case .netease:
+            if AccountStore.shared.hasAuthCookie { return AccountStore.shared.offlineScope ?? "active" }
+            return SavedNeteaseSession.shared.homeAccountID.map(String.init) ?? "guest"
+        case .qq: return QQMusicAuth.shared.homeAccountUin
+        case .kugou, .qishui, .bodian: return ProviderPlatformOverride.homeScope(for: platform)
+        }
+    }
+
+    static func load(_ platform: MusicPlatform, roaming: Bool) async throws -> Result {
+        if roaming { return try await fetch(platform, roaming: true) }
+        let scope = scope(for: platform)
+        if let existing = daily[platform], existing.scope == scope, existing.day == day, existing.expires > .now {
+            return try await existing.result.value
+        }
+        let entry = Entry(id: UUID(), scope: scope, day: day, result: Task {
+            let result = try await fetch(platform, roaming: false)
+            guard scope == Self.scope(for: platform) else { throw CancellationError() }
+            return result
+        })
+        daily[platform] = entry
+        do {
+            let result = try await entry.result.value
+            if daily[platform]?.id == entry.id {
+                if result.tracks.isEmpty { daily[platform] = nil }
+                else if result.publicList { daily[platform]?.expires = .now.addingTimeInterval(300) }
+            }
+            return result
+        } catch {
+            if daily[platform]?.id == entry.id { daily[platform] = nil }
+            throw error
+        }
+    }
+
+    private static func fetch(_ target: MusicPlatform, roaming: Bool) async throws -> Result {
+        let preferred: [Track]
+        switch target {
+        case .netease:
+            preferred = (try? await MusicAPI.withNeteaseRecommendationSession {
+                if roaming { return try await MusicAPI.personalFM(provider: .netease) }
+                return try await MusicAPI.dailyRecommendSongs(provider: .netease)
+            }) ?? []
+        case .qq:
+            preferred = roaming ? await QQMusicAuth.shared.fetchFMTracks() : await QQMusicAuth.shared.fetchDailyTracks()
+        case .qishui:
+            if roaming {
+                preferred = (try? await ProviderPlatformOverride.runHome(as: .qishui) {
+                    try await ExtraPlatformRouter.shared.qishuiSceneTracks(.defaultRecommendation)
+                }) ?? []
+            } else {
+                preferred = (try? await qishuiDailyTracks(scope: ProviderPlatformOverride.homeScope(for: .qishui))) ?? []
+            }
+        case .kugou, .bodian:
+            preferred = (try? await ProviderPlatformOverride.runHome(as: target) {
+                try await ExtraPlatformRouter.shared.recommendations(fm: roaming)
+            }) ?? []
+        }
+        if !preferred.isEmpty { return Result(tracks: preferred, publicList: false) }
+
+        let id: Int?
+        switch target {
+        case .netease: id = roaming ? 19_723_756 : 3_778_678
+        case .qq: id = nil // Its regular recommendation source is already public charts.
+        case .kugou, .bodian, .qishui:
+            id = try await ProviderPlatformOverride.runHome(as: target) {
+                try await ExtraPlatformRouter.shared.topLists().first?.id
+            }
+        }
+        let fallback = if let id {
+            try await MusicAPI.playlistDetail(id: id, sourcePlatform: target).playlist.tracks
+        } else {
+            [Track]()
+        }
+        return Result(tracks: Array(fallback.prefix(30)), publicList: true)
+    }
+
+    private struct DailySnapshot: Codable {
+        let day: Date
+        let tracks: [Track]
+    }
+
+    private static func qishuiDailyTracks(scope: String) async throws -> [Track] {
+        let day = Self.day
+        let key = "home.qishui.daily.\(scope)"
+        let defaults = UserDefaults.standard
+        if let data = defaults.data(forKey: key),
+           let cached = try? JSONDecoder().decode(DailySnapshot.self, from: data), cached.day == day {
+            cached.tracks.forEach { ExtraPlatformRouter.shared.restore($0) }
+            return cached.tracks
+        }
+        var seen = Set<Int>()
+        let fresh = try await ProviderPlatformOverride.runHome(as: .qishui) {
+            try await ExtraPlatformRouter.shared.qishuiSceneTracks(.defaultRecommendation)
+        }.filter { seen.insert($0.id).inserted }
+        try Task.checkCancellation()
+        guard ProviderPlatformOverride.homeScope(for: .qishui) == scope else { throw CancellationError() }
+        if !fresh.isEmpty, let data = try? JSONEncoder().encode(DailySnapshot(day: day, tracks: fresh)) {
+            defaults.set(data, forKey: key)
+        }
+        return fresh
     }
 }

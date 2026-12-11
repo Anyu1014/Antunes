@@ -37,19 +37,10 @@ final class ExtraExploreCache: ObservableObject {
     }
 
     @Published private(set) var entries: [String: Entry] = [:]
-    private var activeScope: String?
     private var inFlight: Set<String> = []
 
-    func syncScope(_ scope: String?) {
-        if scope != activeScope {
-            activeScope = scope
-            entries = [:]
-            inFlight = []
-        }
-    }
-
     func key(platform: MusicPlatform, category: String) -> String {
-        "\(platform.rawValue):\(category)"
+        "\(platform.rawValue):\(ProviderPlatformOverride.homeScope(for: platform)):\(category)"
     }
 
     func entry(platform: MusicPlatform, category: String) -> Entry? {
@@ -103,8 +94,6 @@ final class QishuiHomeViewModel: ObservableObject {
     @Published var radiosError: String?
     @Published var isLoadingRadios = false
 
-    @Published var activeSceneMode: String? = QishuiListeningScene.defaultRecommendation.mode
-    @Published var pendingSceneMode: String?
 
     private var loadedScope: String?
     private var fetchedAt: Date?
@@ -168,21 +157,7 @@ final class QishuiHomeViewModel: ObservableObject {
         }
     }
 
-    func playScene(_ scene: QishuiListeningScene) {
-        guard pendingSceneMode == nil else { return }
-        pendingSceneMode = scene.mode
-        Task {
-            defer { if pendingSceneMode == scene.mode { pendingSceneMode = nil } }
-            do {
-                let songs = try await ExtraPlatformRouter.shared.qishuiSceneTracks(scene)
-                guard !songs.isEmpty else { return }
-                activeSceneMode = scene.mode
-                PlayerService.shared.startQishuiScene(scene, initialTracks: songs)
-            } catch {
-                if !(error is CancellationError) { scenesError = error.localizedDescription }
-            }
-        }
-    }
+
 }
 
 struct QishuiHomeView: View {
@@ -235,8 +210,6 @@ struct QishuiHomeView: View {
 
     private var homeContent: some View {
         LazyVStack(alignment: .leading, spacing: Theme.Layout.sectionSpacing) {
-                // 「多平台推荐」板块：已开启平台的内容（本平台在别人的页面里出现，自己的页面不重复）。
-
                 if shows(ExtraHomeSectionKey.qishuiListeningModes) {
                     listeningModesSection
                 }
@@ -273,7 +246,7 @@ struct QishuiHomeView: View {
                                     icon: modeIcon(for: scene.mode),
                                     status: modeStatus(of: scene)
                                 ) {
-                                    model.playScene(scene)
+                                    player.startFM(platform: .qishui, scene: scene)
                                 }
                             }
                         }
@@ -313,9 +286,8 @@ struct QishuiHomeView: View {
     }
 
     private func modeStatus(of scene: QishuiListeningScene) -> ListeningModeCard.Status {
-        if model.pendingSceneMode == scene.mode { return .loading }
-        if model.activeSceneMode == scene.mode, player.isFMMode {
-            return .current(isPlaying: player.isPlaying)
+        if player.isFMMode, player.activeQishuiScene?.mode == scene.mode {
+            return player.isBuffering ? .loading : .current(isPlaying: player.isPlaying)
         }
         return .idle
     }
@@ -397,7 +369,6 @@ final class KugouHomeViewModel: ObservableObject {
     static let shared = KugouHomeViewModel()
 
     @Published var data = ExtraPlatformRouter.KugouHomeData()
-    @Published var dailyFirstCover: String?
     @Published var isLoading = false
     @Published var errorMessage: String?
 
@@ -408,7 +379,6 @@ final class KugouHomeViewModel: ObservableObject {
         if scope != loadedScope {
             loadedScope = scope
             data = .init()
-            dailyFirstCover = nil
             errorMessage = nil
             fetchedAt = nil
         }
@@ -421,11 +391,7 @@ final class KugouHomeViewModel: ObservableObject {
         errorMessage = nil
         defer { isLoading = false }
         do {
-            async let discoveryTask = ExtraPlatformRouter.shared.kugouHomeDiscovery()
-            async let dailyTask: String? = (try? await MusicAPI.dailyRecommendSongs())?.first?.album.picUrl
-            let (fresh, cover) = try await (discoveryTask, dailyTask)
-            data = fresh
-            dailyFirstCover = cover
+            data = try await ExtraPlatformRouter.shared.kugouHomeDiscovery()
             fetchedAt = Date()
         } catch {
             if !(error is CancellationError) { errorMessage = error.localizedDescription }
@@ -483,12 +449,11 @@ struct KugouHomeView: View {
 
     private var homeContent: some View {
         LazyVStack(alignment: .leading, spacing: Theme.Layout.sectionSpacing) {
-                if account.activePlatform == .kugou,
-                   shows(HomeSupplement.daily.rawValue) || shows(HomeSupplement.privateFM.rawValue) {
+                if shows(HomeSupplement.daily.rawValue) || shows(HomeSupplement.privateFM.rawValue) {
                     ExtraFeatureShortcutsRow(
+                        platform: .kugou,
                         showsDaily: shows(HomeSupplement.daily.rawValue),
-                        showsFM: shows(HomeSupplement.privateFM.rawValue),
-                        dailyCoverURL: model.dailyFirstCover
+                        showsFM: shows(HomeSupplement.privateFM.rawValue)
                     )
                 }
 
@@ -568,7 +533,6 @@ private struct ExtraExploreShelf: View {
     let category: String
     let fetch: () async throws -> (playlists: [PlaylistSummary], hasMore: Bool)
     let onOpenAll: () -> Void
-    @EnvironmentObject private var account: AccountStore
     @EnvironmentObject private var player: PlayerService
     @ObservedObject private var cache = ExtraExploreCache.shared
     @State private var isLoading = false
@@ -583,8 +547,8 @@ private struct ExtraExploreShelf: View {
             SectionHeader(title: LocalizedStringKey(category), action: onOpenAll)
                 .padding(.horizontal, Theme.Layout.contentInset)
 
-            if playlists.isEmpty, let error = errorMessage {
-                ErrorStateView(message: error) { Task { await load(force: true) } }
+            if playlists.isEmpty, errorMessage != nil {
+                ErrorStateView(message: "暂未取得歌单") { Task { await load(force: true) } }
                     .padding(.horizontal, Theme.Layout.contentInset)
             } else if playlists.isEmpty && isLoading {
                 ProgressView().frame(maxWidth: .infinity, minHeight: 120)
@@ -592,12 +556,12 @@ private struct ExtraExploreShelf: View {
                 ScrollView(.horizontal, showsIndicators: false) {
                     LazyHStack(alignment: .top, spacing: 14) {
                         ForEach(playlists) { playlist in
-                            NavigationLink(value: Destination.playlist(playlist.id)) {
+                            NavigationLink(value: Destination.recommendedPlaylist(playlist.id, platform)) {
                                 ExtraCoverCard(
                                     coverURL: playlist.coverURL?.resizedImageURL(640),
                                     title: playlist.name
                                 ) {
-                                    ExtraDiscoveryPlayback.playPlaylist(playlist.id, player: player)
+                                    ExtraDiscoveryPlayback.playPlaylist(playlist.id, player: player, sourcePlatform: platform)
                                 }
                             }
                             .buttonStyle(.plain)
@@ -607,8 +571,7 @@ private struct ExtraExploreShelf: View {
                 }
             }
         }
-        .task(id: account.offlineScope ?? "") {
-            cache.syncScope(account.offlineScope)
+        .task(id: ProviderPlatformOverride.homeScope(for: platform)) {
             await load(force: false)
         }
     }
@@ -625,6 +588,7 @@ private struct ExtraExploreShelf: View {
         }
         do {
             let page = try await fetch()
+            guard !Task.isCancelled, k == cache.key(platform: platform, category: category) else { return }
             cache.store(platform: platform, category: category, playlists: page.playlists, hasMore: page.hasMore)
         } catch {
             if !(error is CancellationError) { errorMessage = error.localizedDescription }
@@ -643,12 +607,12 @@ private struct KugouExploreCategoryView: View {
             LazyVStack(alignment: .leading, spacing: 20) {
                 CardGrid {
                     ForEach(playlists) { playlist in
-                        NavigationLink(value: Destination.playlist(playlist.id)) {
+                        NavigationLink(value: Destination.recommendedPlaylist(playlist.id, .kugou)) {
                             ExtraCoverCard(
                                 coverURL: playlist.coverURL?.resizedImageURL(640),
                                 title: playlist.name
                             ) {
-                                ExtraDiscoveryPlayback.playPlaylist(playlist.id, player: player)
+                                ExtraDiscoveryPlayback.playPlaylist(playlist.id, player: player, sourcePlatform: .kugou)
                             }
                         }
                         .buttonStyle(.plain)
@@ -680,7 +644,6 @@ final class BodianHomeViewModel: ObservableObject {
     static let shared = BodianHomeViewModel()
 
     @Published var data = ExtraPlatformRouter.BodianHomeData()
-    @Published var dailyFirstCover: String?
     @Published var isLoading = false
     @Published var errorMessage: String?
 
@@ -691,7 +654,6 @@ final class BodianHomeViewModel: ObservableObject {
         if scope != loadedScope {
             loadedScope = scope
             data = .init()
-            dailyFirstCover = nil
             errorMessage = nil
             fetchedAt = nil
         }
@@ -704,11 +666,7 @@ final class BodianHomeViewModel: ObservableObject {
         errorMessage = nil
         defer { isLoading = false }
         do {
-            async let discoveryTask = ExtraPlatformRouter.shared.bodianHomeDiscovery()
-            async let dailyTask: String? = (try? await MusicAPI.dailyRecommendSongs())?.first?.album.picUrl
-            let (fresh, cover) = try await (discoveryTask, dailyTask)
-            data = fresh
-            dailyFirstCover = cover
+            data = try await ExtraPlatformRouter.shared.bodianHomeDiscovery()
             fetchedAt = Date()
         } catch {
             if !(error is CancellationError) { errorMessage = error.localizedDescription }
@@ -766,12 +724,11 @@ struct BodianHomeView: View {
 
     private var homeContent: some View {
         LazyVStack(alignment: .leading, spacing: Theme.Layout.sectionSpacing) {
-                if account.activePlatform == .bodian,
-                   shows(HomeSupplement.daily.rawValue) || shows(HomeSupplement.privateFM.rawValue) {
+                if shows(HomeSupplement.daily.rawValue) || shows(HomeSupplement.privateFM.rawValue) {
                     ExtraFeatureShortcutsRow(
+                        platform: .bodian,
                         showsDaily: shows(HomeSupplement.daily.rawValue),
-                        showsFM: shows(HomeSupplement.privateFM.rawValue),
-                        dailyCoverURL: model.dailyFirstCover
+                        showsFM: shows(HomeSupplement.privateFM.rawValue)
                     )
                 }
 
@@ -857,12 +814,12 @@ private struct BodianExploreCategoryView: View {
             LazyVStack(alignment: .leading, spacing: 20) {
                 CardGrid {
                     ForEach(playlists) { playlist in
-                        NavigationLink(value: Destination.playlist(playlist.id)) {
+                        NavigationLink(value: Destination.recommendedPlaylist(playlist.id, .bodian)) {
                             ExtraCoverCard(
                                 coverURL: playlist.coverURL?.resizedImageURL(640),
                                 title: playlist.name
                             ) {
-                                ExtraDiscoveryPlayback.playPlaylist(playlist.id, player: player)
+                                ExtraDiscoveryPlayback.playPlaylist(playlist.id, player: player, sourcePlatform: .bodian)
                             }
                         }
                         .buttonStyle(.plain)
@@ -923,7 +880,6 @@ final class QishuiExploreShelfModel: ObservableObject {
 
     func loadMore(reset: Bool = false) async {
         guard reset || (!isLoading && hasMore) else { return }
-        guard ProviderPlatformOverride.effectiveActive == .qishui else { return }
         isLoading = true
         errorMessage = nil
         defer { isLoading = false }
@@ -974,7 +930,6 @@ struct QishuiExploreView: View {
 private struct QishuiExploreShelf: View {
     let category: String
     let onOpenAll: () -> Void
-    @EnvironmentObject private var account: AccountStore
     @EnvironmentObject private var player: PlayerService
     @ObservedObject private var cache = ExtraExploreCache.shared
     @State private var isLoading = false
@@ -992,8 +947,8 @@ private struct QishuiExploreShelf: View {
             SectionHeader(title: LocalizedStringKey(category), action: onOpenAll)
                 .padding(.horizontal, Theme.Layout.contentInset)
 
-            if playlists.isEmpty, let error = errorMessage {
-                ErrorStateView(message: error) { Task { await load(reset: true) } }
+            if playlists.isEmpty, errorMessage != nil {
+                ErrorStateView(message: "暂未取得歌单") { Task { await load(reset: true) } }
                     .padding(.horizontal, Theme.Layout.contentInset)
             } else if playlists.isEmpty && isLoading {
                 ProgressView().frame(maxWidth: .infinity, minHeight: 120)
@@ -1006,12 +961,12 @@ private struct QishuiExploreShelf: View {
                 ScrollView(.horizontal, showsIndicators: false) {
                     LazyHStack(alignment: .top, spacing: 14) {
                         ForEach(playlists) { playlist in
-                            NavigationLink(value: Destination.playlist(playlist.id)) {
+                            NavigationLink(value: Destination.recommendedPlaylist(playlist.id, .qishui)) {
                                 ExtraCoverCard(
                                     coverURL: playlist.coverURL?.resizedImageURL(640),
                                     title: playlist.name
                                 ) {
-                                    ExtraDiscoveryPlayback.playPlaylist(playlist.id, player: player)
+                                    ExtraDiscoveryPlayback.playPlaylist(playlist.id, player: player, sourcePlatform: .qishui)
                                 }
                             }
                             .buttonStyle(.plain)
@@ -1039,8 +994,7 @@ private struct QishuiExploreShelf: View {
                 }
             }
         }
-        .task(id: account.offlineScope ?? "") {
-            cache.syncScope(account.offlineScope)
+        .task(id: ProviderPlatformOverride.homeScope(for: .qishui)) {
             if !cache.isFresh(platform: .qishui, category: category) {
                 await load(reset: true)
             }
@@ -1060,6 +1014,7 @@ private struct QishuiExploreShelf: View {
         let requestedExposure = reset ? [] : (entry?.exposureIDs ?? [])
         do {
             let page = try await ExtraPlatformRouter.shared.qishuiDiscoveryPlaylists(excluding: requestedExposure)
+            guard !Task.isCancelled, k == cache.key(platform: .qishui, category: category) else { return }
             let prev = reset ? [] : playlists
             let existing = Set(prev.map(\.id))
             let additions = page.playlists.filter { !existing.contains($0.id) }
@@ -1082,17 +1037,17 @@ private struct QishuiExploreCategoryView: View {
     var body: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 20) {
-                if let error = model.errorMessage, model.playlists.isEmpty {
-                    ErrorStateView(message: error) { Task { await model.refresh(force: true) } }
+                if model.errorMessage != nil, model.playlists.isEmpty {
+                    ErrorStateView(message: "暂未取得歌单") { Task { await model.refresh(force: true) } }
                 }
                 CardGrid {
                     ForEach(model.playlists) { playlist in
-                        NavigationLink(value: Destination.playlist(playlist.id)) {
+                        NavigationLink(value: Destination.recommendedPlaylist(playlist.id, .qishui)) {
                             ExtraCoverCard(
                                 coverURL: playlist.coverURL?.resizedImageURL(640),
                                 title: playlist.name
                             ) {
-                                ExtraDiscoveryPlayback.playPlaylist(playlist.id, player: player)
+                                ExtraDiscoveryPlayback.playPlaylist(playlist.id, player: player, sourcePlatform: .qishui)
                             }
                         }
                         .buttonStyle(.plain)
@@ -1133,41 +1088,34 @@ private enum ExtraDiscoveryPlayback {
 }
 
 private struct ExtraFeatureShortcutsRow: View {
+    let platform: MusicPlatform
     let showsDaily: Bool
     let showsFM: Bool
-    let dailyCoverURL: String?
-    @EnvironmentObject private var player: PlayerService
 
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 16) {
                 if showsDaily {
-                    NavigationLink(value: Destination.daily) {
+                    NavigationLink(value: Destination.recommendationSongs(platform, roaming: false)) {
                         FeatureCard(
                             title: "每日推荐",
                             subtitle: "符合你口味的新鲜好歌",
                             icon: "calendar.circle.fill",
-                            coverURL: dailyCoverURL.flatMap(URL.init(string:)),
-                            gradient: [Theme.accent, Theme.accentDeep]
+                            gradient: Theme.brandCardColors(platform),
+                            dailyPlatform: platform
                         )
                     }
                     .buttonStyle(.interactiveCard)
                 }
                 if showsFM {
                     Button {
-                        Task {
-                            if let tracks = try? await MusicAPI.personalFM(), !tracks.isEmpty {
-                                player.play(tracks: tracks, source: .none,
-                                            context: PlayContext(kind: .fm, id: 0, name: "私人漫游"))
-                            }
-                        }
+                        PlayerService.shared.startFM(platform: platform)
                     } label: {
                         FeatureCard(
                             title: "私人漫游",
                             subtitle: "根据你的口味漫游好音乐",
                             icon: "wave.3.right.circle.fill",
-                            gradient: [Color(red: 0.16, green: 0.20, blue: 0.42),
-                                       Color(red: 0.36, green: 0.24, blue: 0.62)]
+                            gradient: Theme.brandCardColors(platform)
                         )
                     }
                     .buttonStyle(.interactiveCard)

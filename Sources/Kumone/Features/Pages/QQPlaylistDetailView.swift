@@ -279,6 +279,7 @@ struct QQPlaylistDetailView: View {
                 canPlay: !tracks.isEmpty,
                 play: { player.play(tracks: orderedTracks, source: .none) },
                 favorite: (!isOwnPlaylist && !playlist.isToplist) ? { toggleFavorite() } : nil,
+                shuffle: playShuffled,
                 search: {
                     withAnimation(AppAnimation.standard) {
                         showSearch.toggle()
@@ -298,7 +299,6 @@ struct QQPlaylistDetailView: View {
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                         Spacer(minLength: 4)
-                        shuffleButton()
                         selectToggleButton()
                         downloadButton(compact: true)
                     }
@@ -521,6 +521,9 @@ struct QQPlaylistDetailView: View {
                 selectionBar
             } else {
                 HStack(spacing: 10) {
+                    #if os(iOS)
+                    collectionFavorite
+                    #endif
                     Button {
                         player.play(tracks: orderedTracks, source: .none)
                     } label: {
@@ -540,30 +543,46 @@ struct QQPlaylistDetailView: View {
                     .buttonStyle(.pressable)
                     .disabled(tracks.isEmpty)
 
+                    #if os(iOS)
+                    CollectionShuffleButton(enabled: !orderedTracks.isEmpty, action: playShuffled)
+                        .accessibilityIdentifier("qq-playlist-shuffle")
+                    #else
                     shuffleButton()
+                    #endif
 
                     selectToggleButton()
 
                     downloadButton(compact: true)
 
-                    // 心动模式只在网易云的喜欢歌单里提供，QQ 的喜欢歌单不再给这个入口。
-                    if !isLikedPlaylist, !isOwnPlaylist, !isOtherAccountPlaylist, !playlist.isToplist {
-                        Button { toggleFavorite() } label: {
-                            Image(systemName: isSubscribed ? "star.fill" : "star")
-                                .font(.system(size: 15, weight: .semibold))
-                                .foregroundStyle(isSubscribed ? Color(red: 0.95, green: 0.72, blue: 0.02) : .primary)
-                                .frame(width: 38, height: 38)
-                                .background(.primary.opacity(0.06), in: Circle())
-                        }
-                        .buttonStyle(.pressable)
-                        .accessibilityLabel(isSubscribed ? "取消收藏歌单" : "收藏歌单")
-                    }
+                    #if os(macOS)
+                    collectionFavorite
+                    #endif
 
                     currentTrackLocator
                 }
             }
         }
         .animation(AppAnimation.standard, value: isSelecting)
+    }
+
+    @ViewBuilder
+    private var collectionFavorite: some View {
+        if !isLikedPlaylist, !isOwnPlaylist, !isOtherAccountPlaylist, !playlist.isToplist {
+            Button { toggleFavorite() } label: {
+                Image(systemName: isSubscribed ? "star.fill" : "star")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(isSubscribed ? Color(red: 0.95, green: 0.72, blue: 0.02) : .primary)
+                    #if os(iOS)
+                    .frame(width: 44, height: 44)
+                    .background { collectionRoundGlassSurface() }
+                    #else
+                    .frame(width: 38, height: 38)
+                    .background(.primary.opacity(0.06), in: Circle())
+                    #endif
+            }
+            .buttonStyle(.pressable)
+            .accessibilityLabel(isSubscribed ? "取消收藏歌单" : "收藏歌单")
+        }
     }
 
     // MARK: - Selection, Download, Locator & Heartbeat
@@ -592,6 +611,11 @@ struct QQPlaylistDetailView: View {
     }
 
     /// 随机播放整张歌单：从随机一首开始，队列保持随机顺序。
+    #if os(iOS)
+    private func playShuffled() {
+        player.playShuffled(tracks: orderedTracks, source: .none)
+    }
+    #else
     private func shuffleButton() -> some View {
         Button {
             guard !orderedTracks.isEmpty else { return }
@@ -610,6 +634,7 @@ struct QQPlaylistDetailView: View {
         .accessibilityLabel("随机播放")
         .accessibilityIdentifier("qq-playlist-shuffle")
     }
+    #endif
 
     private func selectToggleButton() -> some View {
         Button {

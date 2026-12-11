@@ -147,6 +147,7 @@ enum Destination: Hashable {
     case downloaded, downloadTasks
     case playlist(Int)
     case recommendedPlaylist(Int, MusicPlatform, chart: Bool = false, radar: Bool = false)
+    case recommendationSongs(MusicPlatform, roaming: Bool)
     #if os(iOS)
     case createdPlaylist(Int)
     case createdQQPlaylist(QQMusicAuth.PlaylistSummary)
@@ -220,6 +221,8 @@ struct DestinationsModifier: ViewModifier {
                     ArtistDetailView(artistID: id)
                 case .daily:
                     DailySongsView()
+                case .recommendationSongs(let platform, let roaming):
+                    DailySongsView(platform: platform, roaming: roaming)
                 case .toplists:
                     ToplistsView()
                 case .recents:

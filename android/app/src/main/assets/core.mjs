@@ -84,7 +84,38 @@ export function preserveTrackCovers(incoming,previous) {
 }
 export function time(ms) { const s=Math.floor(Math.max(0,Number(ms)||0)/1000);return `${Math.floor(s/60)}:${String(s%60).padStart(2,'0')}`; }
 export function count(n) { return n>=100000000?`${(n/100000000).toFixed(1)}亿`:n>=10000?`${(n/10000).toFixed(1)}万`:String(n||0); }
+// 酷我 LRCX：`<a,b>` 的数值是带因子混淆的逐字时间，因子存在八进制 `[kuwo:NN]` 里
+// （start=|a+b|/(2·k1)，duration=|a−b|/(2·k2)）。与 iOS BodianMusicAPI.lyricResponse 同一算法；
+// 不解析的话 `<806,682>by` 会被当成歌词正文原样显示。
+const KUWO_KEY=/\[kuwo:([0-7]+)\]/;
+function parseKuwoLRCX(text){
+  const hit=KUWO_KEY.exec(text),factors=hit?parseInt(hit[1],8):11;
+  const k1=Math.floor(factors/10),k2=factors%10;
+  if(!k1||!k2)return null;
+  const out=[];
+  for(const raw of String(text).split(/\r?\n/)){
+    const head=raw.trim().match(/^\[(\d+):(\d+(?:\.\d+)?)\]([\s\S]*)$/);if(!head)continue;
+    const at=Number(head[1])*60000+Math.round(Number(head[2])*1000);
+    const body=head[3];
+    const marks=[...body.matchAll(/<(-?\d+),(-?\d+)(?:,-?\d+)?>([^<]*)/g)];
+    const plain=marks.length?marks.map(m=>m[3]).join(''):body;
+    if(!plain.trim())continue;
+    if(!marks.length){out.push({at,duration:0,text:plain});continue;}
+    const words=[];let prev=at,ok=true;
+    for(const m of marks){
+      const a=Number(m[1]),b=Number(m[2]);
+      const start=at+Math.trunc(Math.abs((a+b)/(2*k1))),duration=Math.trunc(Math.abs((a-b)/(2*k2)));
+      if(start<prev){ok=false;break;}
+      prev=start;words.push({text:m[3],at:start,duration:Math.max(1,duration)});
+    }
+    if(!ok||!words.some(w=>w.text.trim()))continue;
+    const end=Math.max(...words.map(w=>w.at+w.duration));
+    out.push({at,duration:Math.max(1,end-at),text:plain,words});
+  }
+  return out.sort((a,b)=>a.at-b.at);
+}
 export function parseLyrics(text) {
+  if(KUWO_KEY.test(String(text||''))){const lrcx=parseKuwoLRCX(String(text));if(lrcx?.length)return lrcx;}
   const result=[]; let offset=0;
   for(const line of String(text||'').split(/\r?\n/)){
     const off=line.match(/\[offset:([+-]?\d+)\]/);if(off){offset=Number(off[1]);continue;}
@@ -111,7 +142,8 @@ export function navigationTabs(prefs, exploreLabel = '精选') {
     ['fm','漫游','fm','showFM'], ['search','搜索','search','showSearch'],
     ['library','我的','user','showLibrary']
   ];
-  // 我的 也可以关，但全部关掉时至少留一个「我的」，否则底栏无处可去
+  // 「我的」不再是强制兜底项：五个板块都关掉时返回空列表，
+  // 底栏按 0 个板块处理，页面由 app 侧落到「我的」页。
   const order = Array.isArray(prefs.tabOrder) && prefs.tabOrder.length
     ? prefs.tabOrder
     : all.map(([key]) => key);
@@ -123,5 +155,5 @@ export function navigationTabs(prefs, exploreLabel = '精选') {
   };
   const on = all.filter(([, , , key]) => prefs[key] !== false)
     .sort((a, b) => rank(a[0], a[3]) - rank(b[0], b[3]));
-  return on.length ? on : all.filter(([key]) => key === 'library');
+  return on;
 }
