@@ -61,6 +61,8 @@ final class PlayerService: ObservableObject {
 
     // MARK: - Observable state
 
+    // 来源属于整条队列，插播、下一首、移除和重排均不改写。
+    @Published private(set) var playlistOrigin: QueuePlaylistOrigin?
     @Published private(set) var queue: [Track] = []
     @Published private(set) var shuffledQueue: [Track] = []
     @Published private(set) var playNextList: [Track] = []
@@ -116,8 +118,20 @@ final class PlayerService: ObservableObject {
         get { clock.progress }
         set { clock.progress = newValue }
     }
+    // 包含正在播放的一遍。0 表示未设限，有限次数只对当前歌曲生效。
+    @Published private(set) var repeatPassesLeft = 0
+    private var repeatsCurrentPass: Bool { repeatMode == .one && repeatPassesLeft != 1 }
+    private var wrapsQueue: Bool { repeatMode == .all || repeatPassesLeft == 1 }
+    private var savedRepeatMode: RepeatMode { repeatPassesLeft > 0 ? .all : repeatMode }
     @Published var repeatMode: RepeatMode = .all {
-        didSet { UserDefaults.standard.set(repeatMode.rawValue, forKey: preferencePrefix + "repeat") }
+        didSet {
+            if repeatMode != .one { repeatPassesLeft = 0 }
+            UserDefaults.standard.set(savedRepeatMode.rawValue, forKey: preferencePrefix + "repeat")
+        }
+    }
+
+    private func finishCountedRepeat() {
+        if repeatPassesLeft > 0 { repeatMode = .all }
     }
 
     @Published private(set) var shuffleEnabled = false
@@ -136,8 +150,20 @@ final class PlayerService: ObservableObject {
     /// Where playback was most recently started from, newest first —
     /// surfaced as "Recently Played" in the Dock menu.
     @Published private(set) var recentContexts: [PlayContext] = []
-    @Published private(set) var lyrics: ParsedLyrics?
-    @Published private(set) var chorusSegments: [ChorusSegment] = []
+    @Published private(set) var lyrics: ParsedLyrics? {
+        didSet {
+            if lyrics == nil {
+                readingTask?.cancel()
+                manualJyutpingTrack = nil
+            }
+        }
+    }
+    private var readingTask: Task<Void, Never>?
+    private var manualJyutpingTrack: Int?
+    @Published private var catalogueChorus: [ChorusSegment] = []
+    var chorusSegments: [ChorusSegment] {
+        catalogueChorus.isEmpty ? (lyrics?.estimatedChorus ?? []) : catalogueChorus
+    }
     @Published private(set) var isLoadingLyrics = false
     @Published var activePanel: RightPanel?
     @Published var showNowPlaying = false
@@ -244,6 +270,7 @@ final class PlayerService: ObservableObject {
     /// 切歌过渡中：界面据此显示一个紧凑的「加载中」，而不是整块重排。
     @Published private(set) var isSwitchingTrack = false
     private var fadeTask: Task<Void, Never>?
+    private var isFadingOut = false
 
     /// 当前输出音量（用户音量 × 淡入淡出系数）。两套播放器各自设置。
     private func applyOutputVolume(_ value: Float) {
@@ -254,6 +281,7 @@ final class PlayerService: ObservableObject {
     /// 新歌起播：从 0 淡到用户音量，避免「砰」地一声直接满音量。
     private func fadeIn(duration: TimeInterval = 0.32) {
         fadeTask?.cancel()
+        isFadingOut = false
         let target = volume
         guard target > 0 else { return }
         let steps = max(1, Int(duration / 0.03))
@@ -269,15 +297,21 @@ final class PlayerService: ObservableObject {
         }
     }
 
-    /// 末尾渐弱：最后 0.3 秒把音量压到 0，和下一首的淡入接上。
+    /// 末尾渐弱：最后 0.3 秒把音量压到 0，和下一首的淡入接上；
+    /// 若单曲循环或回拖进度离开末尾渐弱区间，则立刻恢复为用户音量。
     private func fadeOutIfNeeded(remaining: TimeInterval) {
         #if os(iOS)
         checkMix(remaining: remaining)
         if mixAutomation != nil { return }
         #endif
-        guard duration > 3, remaining > 0, remaining <= 0.3, isPlaying else { return }
-        let factor = Float(max(0, remaining / 0.3))
-        applyOutputVolume(volume * factor)
+        if duration > 3, remaining > 0, remaining <= 0.3, isPlaying {
+            isFadingOut = true
+            let factor = Float(max(0, remaining / 0.3))
+            applyOutputVolume(volume * factor)
+        } else if isFadingOut, remaining > 0.3 {
+            isFadingOut = false
+            applyOutputVolume(volume)
+        }
     }
     private var pendingAudioResourceLoader: CachingAudioResourceLoader?
     private var audioCacheLease: UUID?
@@ -353,15 +387,7 @@ final class PlayerService: ObservableObject {
         repeatMode = defaults.string(forKey: preferencePrefix + "repeat") == RepeatMode.one.rawValue ? .one : .all
 
         #if os(iOS)
-        if !second {
-            do {
-                try AVAudioSession.sharedInstance().setCategory(.playback, mode: .default,
-                    options: SettingsManager.shared.allowConcurrentPlayback ? [.mixWithOthers] : [])
-                try AVAudioSession.sharedInstance().setActive(true)
-            } catch {
-                Self.resolveLog.warning("Failed to activate audio session: \(error.localizedDescription, privacy: .public)")
-            }
-        }
+        ensureAudioSessionActive()
 
         // Resume after interruptions (phone calls, WeChat voice messages, …).
         NotificationCenter.default.addObserver(
@@ -370,6 +396,15 @@ final class PlayerService: ObservableObject {
         ) { [weak self] note in
             MainActor.assumeIsolated {
                 self?.handleAudioInterruption(note)
+            }
+        }
+        // mediaserverd 重置后旧的 AVPlayer / AVAudioEngine 会静音空转，必须重建会话与引擎。
+        NotificationCenter.default.addObserver(
+            forName: AVAudioSession.mediaServicesWereResetNotification,
+            object: AVAudioSession.sharedInstance(), queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.handleMediaServicesReset()
             }
         }
         // Pause when the output route disappears (headphones unplugged).
@@ -420,6 +455,48 @@ final class PlayerService: ObservableObject {
     #if os(iOS)
     private var wasPlayingBeforeInterruption = false
 
+    /// 每次起播/恢复前重新确认 `.playback` 类别与激活态，避免冷启动失败或系统/WebView 覆盖类别后
+    /// 在静音键开启状态下出现「进度条走但无声、切歌也无声、重开才好」的现象。
+    private func ensureAudioSessionActive() {
+        let session = AVAudioSession.sharedInstance()
+        let desiredOptions: AVAudioSession.CategoryOptions = SettingsManager.shared.allowConcurrentPlayback ? [.mixWithOthers] : []
+        if !second,
+           session.category != .playback || session.mode != .default || session.categoryOptions != desiredOptions {
+            do {
+                try session.setCategory(.playback, mode: .default, options: desiredOptions)
+            } catch {
+                Self.resolveLog.warning("Failed to set audio session category: \(error.localizedDescription, privacy: .public)")
+            }
+        }
+        do {
+            try session.setActive(true)
+        } catch {
+            Self.resolveLog.warning("Failed to activate audio session: \(error.localizedDescription, privacy: .public)")
+        }
+    }
+
+    private func handleMediaServicesReset() {
+        let wasPlaying = isPlaying
+        let resumePosition = livePlaybackTime
+        cancelMix()
+        stopObservingItem()
+        stopFLAC()
+        if let timeObserver {
+            engine.removeTimeObserver(timeObserver)
+            self.timeObserver = nil
+        }
+        engine = AVPlayer()
+        engine.actionAtItemEnd = .pause
+        engine.allowsExternalPlayback = false
+        engine.isMuted = false
+        engine.volume = volume
+        attachPlaybackClock()
+        ensureAudioSessionActive()
+        if wasPlaying, let track = currentTrack {
+            startPlaying(track, resumeAt: resumePosition)
+        }
+    }
+
     private func handleAudioInterruption(_ note: Notification) {
         guard let typeValue = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
               let type = AVAudioSession.InterruptionType(rawValue: typeValue) else { return }
@@ -444,13 +521,15 @@ final class PlayerService: ObservableObject {
             wasPlayingBeforeInterruption = false
             guard shouldResume else { return }
             #if os(iOS)
-            try? AVAudioSession.sharedInstance().setActive(true)
+            ensureAudioSessionActive()
             #endif
             if engine.currentItem == nil, flacPlayer == nil, let track = currentTrack {
                 startPlaying(track, resumeAt: progress)
                 return
             }
             isPlaying = true
+            engine.isMuted = false
+            if !isFadingOut { applyOutputVolume(volume) }
             if let flacPlayer {
                 flacPlayer.play()
             } else {
@@ -470,11 +549,11 @@ final class PlayerService: ObservableObject {
     ///   playing an ad-hoc selection (search results, a single track) omit it.
     var startsWithCurrentOfficial = false
 
-    func play(tracks: [Track], source: PlaySource, startAt track: Track? = nil,
+    func play(tracks: [Track], source: PlaySource, origin: QueuePlaylistOrigin? = nil, startAt track: Track? = nil,
               context: PlayContext? = nil, preferCurrentOfficial: Bool? = nil) {
         #if os(iOS)
         if let target = DualPlayback.explicitTarget, target !== self {
-            target.play(tracks: tracks, source: source, startAt: track, context: context, preferCurrentOfficial: preferCurrentOfficial)
+            target.play(tracks: tracks, source: source, origin: origin, startAt: track, context: context, preferCurrentOfficial: preferCurrentOfficial)
             return
         }
         #endif
@@ -489,6 +568,8 @@ final class PlayerService: ObservableObject {
         activeQishuiScene = nil
         qishuiFeedState = nil
         if !fmUpcoming.isEmpty { fmUpcoming = [] }
+        finishCountedRepeat()
+        playlistOrigin = origin
         queue = tracks
         self.source = source
         playNextList.removeAll()
@@ -502,7 +583,7 @@ final class PlayerService: ObservableObject {
         startPlaying(activeQueue[currentIndex])
     }
 
-    func playShuffled(tracks: [Track], source: PlaySource, context: PlayContext? = nil) {
+    func playShuffled(tracks: [Track], source: PlaySource, origin: QueuePlaylistOrigin? = nil, context: PlayContext? = nil) {
         if shuffleEnabled && !isFMMode {
             applyPlaybackMode(.loopAll)
             return
@@ -511,7 +592,7 @@ final class PlayerService: ObservableObject {
         // toggleShuffle() deliberately ignores radio mode; starting a collection leaves it.
         repeatMode = .all
         shuffleEnabled = true
-        play(tracks: tracks, source: source, startAt: first, context: context)
+        play(tracks: tracks, source: source, origin: origin, startAt: first, context: context)
     }
 
     func playTrack(_ track: Track) {
@@ -528,6 +609,7 @@ final class PlayerService: ObservableObject {
     func addToPlayNext(_ track: Track, playNow: Bool = false) {
         playNextList.append(track.preferringActiveOfficial(startsWithCurrentOfficial))
         if playNow || currentTrack == nil {
+            finishCountedRepeat()
             advanceToNext(userInitiated: true)
         } else {
             ToastCenter.shared.show(String(localized: "已添加到下一首播放"))
@@ -540,15 +622,24 @@ final class PlayerService: ObservableObject {
         if isPlaying {
             pause()
             return
-        } else if let flacPlayer {
+        } else if let flacPlayer, flacPlayer.isLoaded {
+            #if os(iOS)
+            ensureAudioSessionActive()
+            #endif
+            if !isFadingOut { applyOutputVolume(volume) }
             flacPlayer.play()
             isPlaying = true
             scrobbleStartIfNeeded()
-        } else if engine.currentItem == nil {
-            // Restored session: re-resolve the source.
+        } else if engine.currentItem == nil || engine.currentItem?.status == .failed {
+            // Restored session or stale/failed background item (e.g. CarPlay reconnect): re-resolve the source.
             startPlaying(track, resumeAt: progress)
             return
         } else {
+            #if os(iOS)
+            ensureAudioSessionActive()
+            #endif
+            engine.isMuted = false
+            if !isFadingOut { applyOutputVolume(volume) }
             engine.play()
             isPlaying = true
             scrobbleStartIfNeeded()
@@ -580,10 +671,12 @@ final class PlayerService: ObservableObject {
 
     func next() {
         beginPlaybackIntent()
+        finishCountedRepeat()
         advanceToNext(userInitiated: true)
     }
 
     func previous() {
+        finishCountedRepeat()
         beginPlaybackIntent()
         if isFMMode { return }
         // 「上一首」就是切到上一首：不再因为已经播了几秒就先回到本曲开头。
@@ -616,6 +709,11 @@ final class PlayerService: ObservableObject {
     func seek(to seconds: TimeInterval, completion: (@MainActor () -> Void)? = nil) {
         lyricsCursor.seekRevision &+= 1
         cancelMix()
+        if duration <= 0 || duration - seconds > 0.3 {
+            fadeTask?.cancel()
+            isFadingOut = false
+            applyOutputVolume(volume)
+        }
         #if os(iOS)
         // Use the requested position, not the old player clock during an asynchronous seek.
         mixRetryAfter = .distantPast
@@ -635,9 +733,13 @@ final class PlayerService: ObservableObject {
         progress = seconds
         updateLyricsCursor(at: seconds)
         engine.seek(to: CMTime(seconds: seconds, preferredTimescale: 600),
-                    toleranceBefore: .zero, toleranceAfter: .zero) { _ in
-            guard let completion else { return }
-            Task { @MainActor in completion() }
+                    toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+            Task { @MainActor in
+                if let self, !self.isFadingOut, self.duration <= 0 || self.duration - seconds > 0.3 {
+                    self.applyOutputVolume(self.volume)
+                }
+                completion?()
+            }
         }
         self.systemSession?.updateElapsed(seconds, rate: isPlaying ? 1 : 0)
         persistState()
@@ -666,10 +768,13 @@ final class PlayerService: ObservableObject {
 
     enum PlaybackMode { case shuffle, loopAll, loopOne }
 
-    func applyPlaybackMode(_ mode: PlaybackMode) {
+    func applyPlaybackMode(_ mode: PlaybackMode, passes: Int = 0) {
         guard !isFMMode else { return }
         if shuffleEnabled != (mode == .shuffle) { toggleShuffle() }
+        cancelMix()
+        repeatPassesLeft = mode == .loopOne ? max(0, passes) : 0
         repeatMode = mode == .loopOne ? .one : .all
+        persistState()
     }
 
     /// Jump to a track in the upcoming list (queue panel click).
@@ -825,6 +930,8 @@ final class PlayerService: ObservableObject {
         isBuffering = true
         shuffleEnabled = false
         repeatMode = .all
+        finishCountedRepeat()
+        playlistOrigin = nil
         queue = []
         shuffledQueue = []
         playNextList = []
@@ -1003,9 +1110,13 @@ final class PlayerService: ObservableObject {
 
         guard isPlaying else { return }
 
-        if repeatMode == .one, !isFMMode {
+        if repeatsCurrentPass, !isFMMode {
+            if repeatPassesLeft > 1 { repeatPassesLeft -= 1 }
             scrobbled = false
             isPlaying = true
+            fadeTask?.cancel()
+            isFadingOut = false
+            applyOutputVolume(volume)
             seek(to: 0)
             if let flacPlayer {
                 flacPlayer.play()
@@ -1014,6 +1125,7 @@ final class PlayerService: ObservableObject {
             }
             return
         }
+        finishCountedRepeat()
         advanceToNext(userInitiated: false)
     }
 
@@ -1078,8 +1190,10 @@ final class PlayerService: ObservableObject {
         guard isPlaying, let track = currentTrack else { return }
         let hasActiveOutput = (engine.currentItem != nil && engine.timeControlStatus != .paused) || flacPlayer != nil
         guard isSwitchingTrack || !hasActiveOutput else { return }
-        try? AVAudioSession.sharedInstance().setActive(true)
+        ensureAudioSessionActive()
         if engine.currentItem != nil && engine.timeControlStatus == .paused {
+            engine.isMuted = false
+            if !isFadingOut { applyOutputVolume(volume) }
             engine.play()
         } else if engine.currentItem == nil && flacPlayer == nil {
             startPlaying(track, resumeAt: progress)
@@ -1120,6 +1234,7 @@ final class PlayerService: ObservableObject {
         #else
         let isPromotedMix = false
         #endif
+        if isPromotedMix || currentTrack?.id != track.id { finishCountedRepeat() }
         ExtraPlatformRouter.shared.restore(track)
         cachedStreamInUse = false
         // 只保留属于这一首的缓存地址（续播时由 autoResumeOnLaunchIfNeeded 预先放进来）。
@@ -1130,6 +1245,8 @@ final class PlayerService: ObservableObject {
         }
         // Keep the old audio until replacement, but ignore all late item events.
         stopObservingItem()
+        fadeTask?.cancel()
+        isFadingOut = false
         directCustomStream = nil
         forceCustomDownloadOnce = false
         if !isPromotedMix {
@@ -1158,7 +1275,7 @@ final class PlayerService: ObservableObject {
         customSourcePlatform = nil
         isTrial = false
         lyrics = nil
-        chorusSegments = []
+        catalogueChorus = []
         scrobbled = false
         isPlaying = true
         isSwitchingTrack = !isPromotedMix
@@ -1992,7 +2109,7 @@ final class PlayerService: ObservableObject {
 
         do {
             #if os(iOS)
-            try? AVAudioSession.sharedInstance().setActive(true)
+            ensureAudioSessionActive()
             #endif
             let player = FLACFilePlayer()
             player.onEnded = { [weak self] in self?.handleItemEnded() }
@@ -2053,7 +2170,7 @@ final class PlayerService: ObservableObject {
         replacePlaybackLeases()
 
         #if os(iOS)
-        try? AVAudioSession.sharedInstance().setActive(true)
+        ensureAudioSessionActive()
         #endif
         let player = FLACFilePlayer()
         player.onEnded = { [weak self] in self?.handleItemEnded() }
@@ -2300,8 +2417,10 @@ final class PlayerService: ObservableObject {
         pairSeeking = false
         if isPlaying && !awaitingPair {
             #if os(iOS)
-            try? AVAudioSession.sharedInstance().setActive(true)
+            ensureAudioSessionActive()
             #endif
+            engine.isMuted = false
+            if engine.volume < 0.01 && volume > 0 { engine.volume = volume }
             engine.play()
             scrobbleStartIfNeeded()
         } else {
@@ -2600,7 +2719,32 @@ final class PlayerService: ObservableObject {
     private func loadChorus(for track: Track, generation: Int) async {
         let segments = await ChorusService.shared.segments(for: track)
         guard generation == resolveGeneration, currentTrack?.id == track.id else { return }
-        chorusSegments = segments
+        catalogueChorus = segments
+    }
+
+    private func applyLyrics(_ response: LyricResponse, for track: Track) {
+        let parsed = LyricsParser.parse(response)
+        lyrics = parsed
+        let hint = [track.name, track.album.name, response.lrc?.lyric ?? ""].joined(separator: " ")
+        supplementReadings(parsed, trackID: track.id, hint: hint)
+    }
+
+    func requestJyutping() {
+        guard let lyrics, lyrics.canRequestJyutping, let id = currentTrack?.id else { return }
+        manualJyutpingTrack = id
+        supplementReadings(lyrics, trackID: id, hint: "")
+    }
+
+    private func supplementReadings(_ parsed: ParsedLyrics, trackID: Int, hint: String) {
+        readingTask?.cancel()
+        let forced = manualJyutpingTrack == trackID
+        let durationMS = currentTrack?.durationMS ?? 0
+        readingTask = Task { [weak self] in
+            let result = await LyricReadings.shared.supplement(parsed, hint: hint, forceYue: forced, durationMS: durationMS)
+            guard !Task.isCancelled, let self, self.currentTrack?.id == trackID,
+                  self.lyrics == parsed, result != parsed else { return }
+            self.lyrics = result
+        }
     }
 
     @discardableResult
@@ -2618,7 +2762,7 @@ final class PlayerService: ObservableObject {
            let saved = await OfflineMetadataStore.shared.lyrics(trackID: track.id, scope: scope),
            FallbackLyricsService.hasUsableLyrics(saved) {
             guard generation == resolveGeneration else { return false }
-            lyrics = LyricsParser.parse(saved)
+            applyLyrics(saved, for: track)
             updateLyricsCursor(at: progress)
         }
         guard !usesOfflineQueue else { return lyrics != nil }
@@ -2670,7 +2814,7 @@ final class PlayerService: ObservableObject {
             }
             return false
         }
-        lyrics = LyricsParser.parse(response)
+        applyLyrics(response, for: track)
         updateLyricsCursor(at: progress)
         saveLastLyricsSnapshot(trackID: track.id, scope: scope, response: response)
         // 歌词文本很小：听过就缓存，不依赖「歌曲缓存」开关或是否已下载。
@@ -2701,7 +2845,7 @@ final class PlayerService: ObservableObject {
 
     private func nextCandidates() -> [PlaybackQueueCandidate] {
         PlaybackQueuePlan.next(queue: activeQueue, currentIndex: currentIndex, inserted: playNextList,
-                               fm: fmUpcoming, isFM: isFMMode, repeatAll: repeatMode == .all)
+                               fm: fmUpcoming, isFM: isFMMode, repeatAll: wrapsQueue)
     }
 
     /// Everything the prefetch window depends on. `@Published` fires before
@@ -2712,6 +2856,7 @@ final class PlayerService: ObservableObject {
             $shuffleEnabled.map { _ in }.eraseToAnyPublisher(), $playNextList.map { _ in }.eraseToAnyPublisher(),
             $currentIndex.map { _ in }.eraseToAnyPublisher(), $currentTrack.map { _ in }.eraseToAnyPublisher(),
             $fmUpcoming.map { _ in }.eraseToAnyPublisher(), $isFMMode.map { _ in }.eraseToAnyPublisher(),
+            $repeatPassesLeft.map { _ in }.eraseToAnyPublisher(),
             $repeatMode.map { _ in }.eraseToAnyPublisher(), $isPlaying.map { _ in }.eraseToAnyPublisher(),
             $isBuffering.map { _ in }.eraseToAnyPublisher(),
         ]
@@ -2733,12 +2878,12 @@ final class PlayerService: ObservableObject {
     func prepareNextLockScreenCover() {
         guard #available(iOS 26.0, *), systemSession != nil else { return }
         guard SettingsManager.shared.lockScreenArtworkEnabled, isPlaying, currentTrack != nil,
-              repeatMode != .one || isFMMode, sleepTimer.state != .endOfCurrentTrack else {
+              !repeatsCurrentPass || isFMMode, sleepTimer.state != .endOfCurrentTrack else {
             LockScreenArtworkStore.shared.prepareNext(nil)
             return
         }
         let next = PlaybackQueuePlan.next(queue: activeQueue, currentIndex: currentIndex,
-            inserted: playNextList, fm: fmUpcoming, isFM: isFMMode, repeatAll: repeatMode == .all, limit: 1).first
+            inserted: playNextList, fm: fmUpcoming, isFM: isFMMode, repeatAll: wrapsQueue, limit: 1).first
         let cover = next?.track.album.picUrl
         LockScreenArtworkStore.shared.prepareNext(cover?.isEmpty == false ? cover?.resizedImageURL(1024) : nil)
     }
@@ -3106,7 +3251,7 @@ final class PlayerService: ObservableObject {
         guard let currentTrack else { return nil }
         return PlaybackSession(accountID: playbackAccountID, queue: queue, orderedQueue: activeQueue,
                                currentIndex: currentIndex, currentTrack: currentTrack, playNext: playNextList,
-                               source: source, repeatMode: repeatMode.rawValue, shuffled: shuffleEnabled,
+                               source: source, repeatMode: savedRepeatMode.rawValue, shuffled: shuffleEnabled,
                                automaticOrder: false, isFM: isFMMode, progress: progress)
     }
 
@@ -3121,6 +3266,8 @@ final class PlayerService: ObservableObject {
 
     private func applyPlaybackSession(_ session: PlaybackSession) {
         // Preserve the Mac queue order independently of the mobile transition setting.
+        finishCountedRepeat()
+        playlistOrigin = nil
         queue = session.automaticOrder ? session.orderedQueue : session.queue
         shuffledQueue = session.shuffled ? session.orderedQueue : []
         shuffleEnabled = session.shuffled
@@ -3159,6 +3306,8 @@ final class PlayerService: ObservableObject {
         engine.replaceCurrentItem(with: nil)
         releaseCurrentPlaybackResources()
 
+        finishCountedRepeat()
+        playlistOrigin = nil
         queue = []
         shuffledQueue = []
         playNextList = []
@@ -3194,7 +3343,7 @@ final class PlayerService: ObservableObject {
         // 暂停会立刻落盘一次（isPlaying 已经是 false），终止则停在最后一次
         // 定时落盘上（当时还在放）。冷启动的自动续播只看这一个 Bool。
         resumeFlag = isPlaying
-        let state = PlaybackState(session: playbackSession, recentContexts: recentContexts)
+        let state = PlaybackState(session: playbackSession, recentContexts: recentContexts, repeatPassesLeft: repeatPassesLeft)
         PlaybackStateStorage.save(state, to: self.stateFileURL)
     }
 
@@ -3232,6 +3381,10 @@ final class PlayerService: ObservableObject {
             do {
                 try session.validate()
                 applyPlaybackSession(session)
+                if let passes = state.repeatPassesLeft, passes > 0, !session.isFM, !session.shuffled {
+                    repeatPassesLeft = passes
+                    repeatMode = .one
+                }
                 self.systemSession?.updateMetadata(for: session.currentTrack, duration: duration)
                 // 冷启动同步恢复上次那首的歌词缓存，底栏首帧即可显示歌词，同时后台刷新。
                 restoreCachedLyricsSynchronously(for: session.currentTrack)
@@ -3245,6 +3398,7 @@ final class PlayerService: ObservableObject {
             return
         }
         guard let legacy = state.legacy, !legacy.queue.isEmpty else { return }
+        playlistOrigin = nil
         queue = legacy.queue
         shuffleEnabled = legacy.shuffle
         if shuffleEnabled {
@@ -3287,7 +3441,7 @@ final class PlayerService: ObservableObject {
         if let savedScope = snap.scope, let currentScope = offlineAccountScope, savedScope != currentScope {
             return
         }
-        lyrics = LyricsParser.parse(snap.response)
+        applyLyrics(snap.response, for: track)
         updateLyricsCursor(at: progress)
     }
 
@@ -3390,10 +3544,10 @@ private extension PlayerService {
     }
 
     var preloadCandidates: [PlaybackQueueCandidate] {
-        guard !isSwitchingTrack, !isTrial, isFMMode || repeatMode != .one,
+        guard !isSwitchingTrack, !isTrial, isFMMode || !repeatsCurrentPass,
               sleepTimer.state != .endOfCurrentTrack else { return [] }
         return PlaybackQueuePlan.next(queue: activeQueue, currentIndex: currentIndex, inserted: playNextList,
-            fm: fmUpcoming, isFM: isFMMode, repeatAll: repeatMode == .all, limit: 2)
+            fm: fmUpcoming, isFM: isFMMode, repeatAll: wrapsQueue, limit: 2)
     }
 
     func validMix(_ deck: MixDeck) -> Bool {
