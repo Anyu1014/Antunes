@@ -36,6 +36,7 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.UUID;
 import java.util.concurrent.Callable;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -3881,7 +3882,7 @@ final class ExtraPlatformAuth {
             return spotifyApi.fetchArtistAlbums(id, 30, 0, credentialsForPlatform("spotify"));
         }
         if ("applemusic".equals(platform)) {
-            return appleMusicApi.fetchArtistDetail(id, credsMap(credentialsForPlatform("applemusic"))).optJSONArray("albums");
+            return appleMusicApi.fetchArtistDetail(id, name, credsMap(credentialsForPlatform("applemusic"))).optJSONArray("albums");
         }
         if ("qishui".equals(platform)) {
             if (id == null || !id.matches("[0-9]{1,24}")) return new JSONArray();
@@ -4416,6 +4417,14 @@ final class ExtraPlatformAuth {
             }
         }
         if (title.isEmpty()) return empty;
+        if ("applemusic".equals(track.optString("platform", "")) && !PlaybackSources.hasCJKText(title)) {
+            JSONObject zhTrack = resolveMatchingTrack(track);
+            if (zhTrack != null && zhTrack != track) {
+                title = zhTrack.optString("name", title);
+                String zhArtist = zhTrack.optString("artist", "");
+                if (!zhArtist.isEmpty()) artist = zhArtist;
+            }
+        }
 
         long rawDur = track.optLong("duration", 0L);
         long durMs = rawDur > 0 && rawDur < 10000 ? rawDur * 1000L : rawDur;
@@ -4490,28 +4499,158 @@ final class ExtraPlatformAuth {
         return empty;
     }
 
+    private final Map<String, String[]> lyricTitleCache = new ConcurrentHashMap<>();
+    private static final String[] NO_LYRIC_TITLE = new String[]{"", ""};
+
+    /** 隐藏式中文目录 + 官方歌词指纹反查：仅返回临时副本供后台借源与歌词匹配，不改变界面上原本的英文/原语种显示。 */
+    JSONObject resolveMatchingTrack(JSONObject track) {
+        if (track == null) return null;
+        String origName = track.optString("name", "").trim();
+        if (origName.isEmpty() || PlaybackSources.hasCJKText(origName)) return track;
+        String plat = track.optString("platform", "");
+        if (!"applemusic".equals(plat) && !"spotify".equals(plat)) return track;
+        String tidKey = plat + ":" + firstNonEmpty(
+            track.optString("appleMusicCatalogId", ""),
+            track.optString("appleMusicId", ""),
+            track.optString("spotifyTrackId", ""),
+            String.valueOf(track.optLong("id", 0L))
+        );
+        String[] cached = lyricTitleCache.get(tidKey);
+        if (cached != null) return cached[0].isEmpty() ? track : copyWithMatchingMeta(track, cached[0], cached[1]);
+
+        String[] resolved = null;
+        if ("applemusic".equals(plat)) {
+            String cid = firstNonEmpty(track.optString("appleMusicCatalogId", ""), track.optString("appleMusicId", ""));
+            if (!cid.isEmpty() && !cid.startsWith("i.")) {
+                resolved = appleMusicApi.fetchChineseMetadata(cid, credsMap(credentialsForPlatform("applemusic")));
+            }
+        }
+        if (resolved == null) {
+            String rawLrc = "";
+            try {
+                if ("applemusic".equals(plat)) {
+                    JSONObject lr = appleMusicApi.fetchLyrics(
+                        track.optString("appleMusicId", ""),
+                        track.optString("appleMusicCatalogId", ""),
+                        credsMap(credentialsForPlatform("applemusic"))
+                    );
+                    if (lr != null && lr.optJSONObject("lrc") != null) rawLrc = lr.optJSONObject("lrc").optString("lyric", "");
+                } else if ("spotify".equals(plat)) {
+                    JSONObject lr = spotifyApi.fetchLyrics(track.optString("spotifyTrackId", ""), credentialsForPlatform("spotify"));
+                    if (lr != null) rawLrc = lr.optString("lyric", "");
+                }
+            } catch (Exception ignored) {}
+            String snippet = extractChineseLyricSnippet(rawLrc);
+            if (snippet != null) {
+                resolved = lookupChineseTitleByLyric(snippet, PlaybackSources.artist(track));
+            }
+        }
+        if (lyricTitleCache.size() >= 512) lyricTitleCache.clear();
+        lyricTitleCache.put(tidKey, resolved != null ? resolved : NO_LYRIC_TITLE);
+        return resolved != null ? copyWithMatchingMeta(track, resolved[0], resolved[1]) : track;
+    }
+
+    private static JSONObject copyWithMatchingMeta(JSONObject track, String zhTitle, String zhArtist) {
+        try {
+            JSONObject copy = new JSONObject(track.toString());
+            if (zhTitle != null && !zhTitle.isEmpty()) copy.put("name", zhTitle);
+            if (zhArtist != null && !zhArtist.isEmpty()) {
+                copy.put("artist", zhArtist);
+                copy.put("artists", zhArtist);
+                copy.remove("ar");
+            }
+            return copy;
+        } catch (Exception ignored) {
+            return track;
+        }
+    }
+
+    private static String extractChineseLyricSnippet(String lrc) {
+        if (lrc == null || lrc.isEmpty()) return null;
+        String[] skip = {"作词", "作曲", "编曲", "制作", "演唱", "监制", "混音", "录音", "母带", "词：", "曲：", "词:", "曲:"};
+        for (String line : lrc.split("\\r?\\n")) {
+            String cleaned = line.replaceAll("\\[[^\\]]*\\]", "").trim();
+            if (cleaned.isEmpty() || !PlaybackSources.hasCJKText(cleaned)) continue;
+            boolean bad = false;
+            for (String k : skip) if (cleaned.contains(k)) { bad = true; break; }
+            if (bad) continue;
+            String simp = PlaybackSources.toSimplifiedText(cleaned).trim();
+            int cjk = 0;
+            for (int i = 0; i < simp.length(); i++) {
+                char c = simp.charAt(i);
+                if (c >= 0x4E00 && c <= 0x9FFF) cjk++;
+            }
+            if (cjk >= 5) return simp;
+        }
+        return null;
+    }
+
+    private String[] lookupChineseTitleByLyric(String snippet, String artist) {
+        try {
+            List<String> qs = PlaybackSources.lyricSearchQueries(snippet, artist);
+            String q = qs.isEmpty() ? snippet : qs.get(0);
+            String url = "https://music.163.com/api/search/get/web?s=" + urlEncode(q) + "&type=1&limit=5&offset=0";
+            Map<String, String> h = new LinkedHashMap<>();
+            h.put("User-Agent", BROWSER_UA);
+            h.put("Referer", "https://music.163.com/");
+            JSONObject root = new JSONObject(httpGet(url, h));
+            JSONObject res = root.optJSONObject("result");
+            JSONArray songs = res != null ? res.optJSONArray("songs") : null;
+            if (songs == null) return null;
+            for (int i = 0; i < songs.length(); i++) {
+                JSONObject s = songs.optJSONObject(i);
+                if (s == null) continue;
+                String rawName = s.optString("name", "");
+                String cleanName = PlaybackSources.toSimplifiedText(
+                    rawName.replaceAll("[（(\\[【][^）)\\]】]*[）)\\]】]", " ").trim()
+                ).trim();
+                if (cleanName.isEmpty() || !PlaybackSources.hasCJKText(cleanName)) continue;
+                JSONArray ars = s.optJSONArray("artists");
+                StringBuilder arSb = new StringBuilder();
+                for (int j = 0; ars != null && j < ars.length(); j++) {
+                    JSONObject a = ars.optJSONObject(j);
+                    if (a != null) {
+                        if (arSb.length() > 0) arSb.append(" / ");
+                        arSb.append(a.optString("name", ""));
+                    }
+                }
+                String candArtist = arSb.toString();
+                if (!artist.isEmpty() && !candArtist.isEmpty()
+                    && PlaybackSources.scoreLyricCandidate(cleanName, artist, 0, cleanName, candArtist, 0) < 60) {
+                    continue;
+                }
+                return new String[]{cleanName, PlaybackSources.toSimplifiedText(candArtist).trim()};
+            }
+        } catch (Exception ignored) {}
+        return null;
+    }
+
     private JSONObject matchSpotifyFallbackLyric(JSONObject track, String title, String artist, double durSec) throws Exception {
         JSONObject creds = credentialsForPlatform("spotify");
         if (creds == null || creds.length() == 0) return null;
         String tid = track != null ? track.optString("spotifyTrackId", "") : "";
         if (tid.isEmpty()) {
-            String kw = artist.isEmpty() ? title : (title + " " + artist);
-            JSONObject search = spotifyApi.search(kw, 1, 8, creds);
-            JSONObject res = search != null ? search.optJSONObject("result") : null;
-            JSONArray songs = res != null ? res.optJSONArray("songs") : null;
-            if (songs == null || songs.length() == 0) return null;
-            for (int i = 0; i < songs.length(); i++) {
-                JSONObject s = songs.optJSONObject(i);
-                if (s == null) continue;
-                double sDur = s.optLong("duration", s.optLong("dt", 0L)) / 1000.0;
-                if (durSec <= 0 || sDur <= 0 || Math.abs(sDur - durSec) <= 8.0) {
-                    tid = s.optString("spotifyTrackId", "");
-                    if (!tid.isEmpty()) break;
+            int bestScore = -1;
+            String bestId = "";
+            List<String> queries = PlaybackSources.lyricSearchQueries(title, artist);
+            for (int qi = 0; qi < Math.min(2, queries.size()); qi++) {
+                JSONObject search = spotifyApi.search(queries.get(qi), 1, 8, creds);
+                JSONObject res = search != null ? search.optJSONObject("result") : null;
+                JSONArray songs = res != null ? res.optJSONArray("songs") : null;
+                if (songs == null) continue;
+                for (int i = 0; i < songs.length(); i++) {
+                    JSONObject s = songs.optJSONObject(i);
+                    if (s == null) continue;
+                    String candId = s.optString("spotifyTrackId", "");
+                    if (candId.isEmpty()) continue;
+                    double sDur = s.optLong("duration", s.optLong("dt", 0L)) / 1000.0;
+                    int sc = PlaybackSources.scoreLyricCandidate(title, artist, durSec,
+                        s.optString("name", ""), s.optString("artist", ""), sDur);
+                    if (sc > bestScore) { bestScore = sc; bestId = candId; }
                 }
+                if (bestScore >= 70) break;
             }
-            if (tid.isEmpty() && songs.optJSONObject(0) != null) {
-                tid = songs.optJSONObject(0).optString("spotifyTrackId", "");
-            }
+            tid = bestId;
         }
         if (tid.isEmpty()) return null;
         return spotifyApi.fetchLyrics(tid, creds);
@@ -4524,72 +4663,58 @@ final class ExtraPlatformAuth {
         String rawId = track != null ? track.optString("appleMusicId", "") : "";
         String catId = track != null ? track.optString("appleMusicCatalogId", "") : "";
         if (rawId.isEmpty() && catId.isEmpty()) {
-            String kw = artist.isEmpty() ? title : (title + " " + artist);
-            JSONObject bundle = appleMusicApi.search(kw, 8, 0, creds);
-            JSONArray songs = bundle != null ? bundle.optJSONArray("songs") : null;
-            if (songs == null || songs.length() == 0) return null;
-            for (int i = 0; i < songs.length(); i++) {
-                JSONObject s = songs.optJSONObject(i);
-                if (s == null) continue;
-                double sDur = s.optLong("duration", s.optLong("dt", 0L)) / 1000.0;
-                if (durSec <= 0 || sDur <= 0 || Math.abs(sDur - durSec) <= 8.0) {
-                    rawId = s.optString("appleMusicId", "");
-                    catId = s.optString("appleMusicCatalogId", "");
-                    if (!rawId.isEmpty() || !catId.isEmpty()) break;
+            int bestScore = -1;
+            String bestRaw = "", bestCat = "";
+            List<String> queries = PlaybackSources.lyricSearchQueries(title, artist);
+            for (int qi = 0; qi < Math.min(2, queries.size()); qi++) {
+                JSONObject bundle = appleMusicApi.search(queries.get(qi), 8, 0, creds);
+                JSONArray songs = bundle != null ? bundle.optJSONArray("songs") : null;
+                if (songs == null) continue;
+                for (int i = 0; i < songs.length(); i++) {
+                    JSONObject s = songs.optJSONObject(i);
+                    if (s == null) continue;
+                    String rid = s.optString("appleMusicId", "");
+                    String cid = s.optString("appleMusicCatalogId", "");
+                    if (rid.isEmpty() && cid.isEmpty()) continue;
+                    double sDur = s.optLong("duration", s.optLong("dt", 0L)) / 1000.0;
+                    int sc = PlaybackSources.scoreLyricCandidate(title, artist, durSec,
+                        s.optString("name", ""), s.optString("artist", ""), sDur);
+                    if (sc > bestScore) { bestScore = sc; bestRaw = rid; bestCat = cid; }
                 }
+                if (bestScore >= 70) break;
             }
-            if (rawId.isEmpty() && catId.isEmpty() && songs.optJSONObject(0) != null) {
-                rawId = songs.optJSONObject(0).optString("appleMusicId", "");
-                catId = songs.optJSONObject(0).optString("appleMusicCatalogId", "");
-            }
+            rawId = bestRaw;
+            catId = bestCat;
         }
         if (rawId.isEmpty() && catId.isEmpty()) return null;
         return appleMusicApi.fetchLyrics(rawId, catId, creds);
     }
 
     private JSONObject matchBodianFallbackLyric(String title, String artist, double durSec) throws Exception {
-        String kw = artist.isEmpty() ? title : (title + " " + artist);
-        Map<String, String> pr = new LinkedHashMap<>();
-        pr.put("key", kw);
-        pr.put("pn", "1");
-        pr.put("rn", "8");
-        JSONObject resp = bodianCall("/api/search/music/list", pr, null, "GET", true, true);
-        JSONArray tracks = parseBodianTracks(resp);
-        if (tracks.length() == 0) return null;
-
-        String targetTitle = normalizeLyricKey(title);
-        String targetArtist = normalizeLyricKey(artist);
         String bestMid = "";
         int bestScore = -1;
-        for (int i = 0; i < tracks.length(); i++) {
-            JSONObject t = tracks.optJSONObject(i);
-            if (t == null) continue;
-            String mid = firstNonEmpty(t.optString("musicId"), String.valueOf(t.optLong("id", 0)));
-            if (mid.isEmpty() || "0".equals(mid)) continue;
-            String normName = normalizeLyricKey(t.optString("name", ""));
-            if (normName.isEmpty()) continue;
-            double sDur = t.optDouble("duration", 0.0) / 1000.0;
-            if (durSec > 5 && sDur > 5 && Math.abs(sDur - durSec) > 10.0) continue;
-
-            int score = 0;
-            if (normName.equals(targetTitle)) score += 50;
-            else if (normName.contains(targetTitle) || targetTitle.contains(normName)) score += 25;
-            else continue;
-
-            String normAr = normalizeLyricKey(t.optString("artists", ""));
-            if (!targetArtist.isEmpty() && !normAr.isEmpty()
-                && (normAr.contains(targetArtist) || targetArtist.contains(normAr))) {
-                score += 30;
+        List<String> queries = PlaybackSources.lyricSearchQueries(title, artist);
+        for (int qi = 0; qi < Math.min(2, queries.size()); qi++) {
+            Map<String, String> pr = new LinkedHashMap<>();
+            pr.put("key", queries.get(qi));
+            pr.put("pn", "1");
+            pr.put("rn", "8");
+            JSONObject resp = bodianCall("/api/search/music/list", pr, null, "GET", true, true);
+            JSONArray tracks = parseBodianTracks(resp);
+            for (int i = 0; i < tracks.length(); i++) {
+                JSONObject t = tracks.optJSONObject(i);
+                if (t == null) continue;
+                String mid = firstNonEmpty(t.optString("musicId"), String.valueOf(t.optLong("id", 0)));
+                if (mid.isEmpty() || "0".equals(mid)) continue;
+                double sDur = t.optDouble("duration", 0.0) / 1000.0;
+                int score = PlaybackSources.scoreLyricCandidate(title, artist, durSec,
+                    t.optString("name", ""), t.optString("artists", ""), sDur);
+                if (score > bestScore) {
+                    bestScore = score;
+                    bestMid = mid;
+                }
             }
-            if (durSec > 5 && sDur > 5) {
-                double diff = Math.abs(sDur - durSec);
-                if (diff <= 2.0) score += 20;
-                else if (diff <= 5.0) score += 10;
-            }
-            if (score > bestScore) {
-                bestScore = score;
-                bestMid = mid;
-            }
+            if (bestScore >= 70) break;
         }
         if (bestMid.isEmpty()) return null;
         String url = BD_LYRIC + "/mobi.s?f=web&source=kwplayer_ar_5.0.0.0_B_jiakong_vh.apk&type=lyric&musicId=" + urlEncode(bestMid);
@@ -4622,58 +4747,44 @@ final class ExtraPlatformAuth {
     }
 
     private JSONObject matchQQFallbackLyric(String title, String artist, double durSec) throws Exception {
-        String kw = artist.isEmpty() ? title : (title + " " + artist);
-        String url = "https://c.y.qq.com/soso/fcgi-bin/client_search_cp?w=" + urlEncode(kw) + "&p=1&n=8&format=json";
         Map<String, String> h = new LinkedHashMap<>();
         h.put("User-Agent", BROWSER_UA);
         h.put("Referer", "https://y.qq.com/");
-        JSONObject root = new JSONObject(httpGet(url, h));
-        JSONObject data = root.optJSONObject("data");
-        JSONObject song = data != null ? data.optJSONObject("song") : null;
-        JSONArray list = song != null ? song.optJSONArray("list") : null;
-        if (list == null) return null;
-
-        String targetTitle = normalizeLyricKey(title);
-        String targetArtist = normalizeLyricKey(artist);
         String bestMid = "";
         int bestScore = -1;
-        for (int i = 0; i < list.length(); i++) {
-            JSONObject item = list.optJSONObject(i);
-            if (item == null) continue;
-            String mid = item.optString("songmid", "");
-            if (mid.isEmpty()) continue;
-            String normName = normalizeLyricKey(item.optString("songname", ""));
-            if (normName.isEmpty()) continue;
-            double sDur = item.optDouble("interval", 0.0);
-            if (durSec > 5 && sDur > 5 && Math.abs(sDur - durSec) > 10.0) continue;
-
-            int score = 0;
-            if (normName.equals(targetTitle)) score += 50;
-            else if (normName.contains(targetTitle) || targetTitle.contains(normName)) score += 25;
-            else continue;
-
-            JSONArray singers = item.optJSONArray("singer");
-            StringBuilder sb = new StringBuilder();
-            if (singers != null) {
-                for (int j = 0; j < singers.length(); j++) {
-                    JSONObject sg = singers.optJSONObject(j);
-                    if (sg != null) sb.append(sg.optString("name", "")).append(' ');
+        List<String> queries = PlaybackSources.lyricSearchQueries(title, artist);
+        for (int qi = 0; qi < Math.min(2, queries.size()); qi++) {
+            String url = "https://c.y.qq.com/soso/fcgi-bin/client_search_cp?w=" + urlEncode(queries.get(qi)) + "&p=1&n=8&format=json";
+            JSONObject root = new JSONObject(httpGet(url, h));
+            JSONObject data = root.optJSONObject("data");
+            JSONObject song = data != null ? data.optJSONObject("song") : null;
+            JSONArray list = song != null ? song.optJSONArray("list") : null;
+            if (list == null) continue;
+            for (int i = 0; i < list.length(); i++) {
+                JSONObject item = list.optJSONObject(i);
+                if (item == null) continue;
+                String mid = item.optString("songmid", "");
+                if (mid.isEmpty()) continue;
+                double sDur = item.optDouble("interval", 0.0);
+                JSONArray singers = item.optJSONArray("singer");
+                StringBuilder sb = new StringBuilder();
+                if (singers != null) {
+                    for (int j = 0; j < singers.length(); j++) {
+                        JSONObject sg = singers.optJSONObject(j);
+                        if (sg != null) {
+                            if (sb.length() > 0) sb.append(" / ");
+                            sb.append(sg.optString("name", ""));
+                        }
+                    }
+                }
+                int score = PlaybackSources.scoreLyricCandidate(title, artist, durSec,
+                    item.optString("songname", ""), sb.toString(), sDur);
+                if (score > bestScore) {
+                    bestScore = score;
+                    bestMid = mid;
                 }
             }
-            String normAr = normalizeLyricKey(sb.toString());
-            if (!targetArtist.isEmpty() && !normAr.isEmpty()
-                && (normAr.contains(targetArtist) || targetArtist.contains(normAr))) {
-                score += 30;
-            }
-            if (durSec > 5 && sDur > 5) {
-                double diff = Math.abs(sDur - durSec);
-                if (diff <= 2.0) score += 20;
-                else if (diff <= 5.0) score += 10;
-            }
-            if (score > bestScore) {
-                bestScore = score;
-                bestMid = mid;
-            }
+            if (bestScore >= 70) break;
         }
         if (bestMid.isEmpty()) return null;
         JSONObject modern = QQMusicAuth.fetchPlayLyricInfo(bestMid, "");
@@ -4719,57 +4830,43 @@ final class ExtraPlatformAuth {
     }
 
     private JSONObject matchNeteaseFallbackLyric(String title, String artist, double durSec, long excludeId) throws Exception {
-        String kw = artist.isEmpty() ? title : (title + " " + artist);
-        String url = "https://music.163.com/api/search/get/web?s=" + urlEncode(kw) + "&type=1&limit=8&offset=0";
         Map<String, String> h = new LinkedHashMap<>();
         h.put("User-Agent", BROWSER_UA);
         h.put("Referer", "https://music.163.com/");
-        JSONObject root = new JSONObject(httpGet(url, h));
-        JSONObject result = root.optJSONObject("result");
-        JSONArray songs = result != null ? result.optJSONArray("songs") : null;
-        if (songs == null) return null;
-
-        String targetTitle = normalizeLyricKey(title);
-        String targetArtist = normalizeLyricKey(artist);
         long bestId = 0L;
         int bestScore = -1;
-
-        for (int i = 0; i < songs.length(); i++) {
-            JSONObject s = songs.optJSONObject(i);
-            if (s == null) continue;
-            long sid = s.optLong("id", 0L);
-            if (sid <= 0L || sid == excludeId) continue;
-            String normName = normalizeLyricKey(s.optString("name", ""));
-            if (normName.isEmpty()) continue;
-            double sDur = s.optDouble("duration", 0.0) / 1000.0;
-            if (durSec > 5 && sDur > 5 && Math.abs(sDur - durSec) > 10.0) continue;
-
-            int score = 0;
-            if (normName.equals(targetTitle)) score += 50;
-            else if (normName.contains(targetTitle) || targetTitle.contains(normName)) score += 25;
-            else continue;
-
-            JSONArray ars = s.optJSONArray("artists");
-            StringBuilder arSb = new StringBuilder();
-            if (ars != null) {
-                for (int j = 0; j < ars.length(); j++) {
-                    JSONObject a = ars.optJSONObject(j);
-                    if (a != null) arSb.append(a.optString("name", "")).append(' ');
+        List<String> queries = PlaybackSources.lyricSearchQueries(title, artist);
+        for (int qi = 0; qi < Math.min(2, queries.size()); qi++) {
+            String url = "https://music.163.com/api/search/get/web?s=" + urlEncode(queries.get(qi)) + "&type=1&limit=8&offset=0";
+            JSONObject root = new JSONObject(httpGet(url, h));
+            JSONObject result = root.optJSONObject("result");
+            JSONArray songs = result != null ? result.optJSONArray("songs") : null;
+            if (songs == null) continue;
+            for (int i = 0; i < songs.length(); i++) {
+                JSONObject s = songs.optJSONObject(i);
+                if (s == null) continue;
+                long sid = s.optLong("id", 0L);
+                if (sid <= 0L || sid == excludeId) continue;
+                double sDur = s.optDouble("duration", 0.0) / 1000.0;
+                JSONArray ars = s.optJSONArray("artists");
+                StringBuilder arSb = new StringBuilder();
+                if (ars != null) {
+                    for (int j = 0; j < ars.length(); j++) {
+                        JSONObject a = ars.optJSONObject(j);
+                        if (a != null) {
+                            if (arSb.length() > 0) arSb.append(" / ");
+                            arSb.append(a.optString("name", ""));
+                        }
+                    }
+                }
+                int score = PlaybackSources.scoreLyricCandidate(title, artist, durSec,
+                    s.optString("name", ""), arSb.toString(), sDur);
+                if (score > bestScore) {
+                    bestScore = score;
+                    bestId = sid;
                 }
             }
-            String normAr = normalizeLyricKey(arSb.toString());
-            if (!targetArtist.isEmpty() && !normAr.isEmpty()) {
-                if (normAr.contains(targetArtist) || targetArtist.contains(normAr)) score += 30;
-            }
-            if (durSec > 5 && sDur > 5) {
-                double diff = Math.abs(sDur - durSec);
-                if (diff <= 2.0) score += 20;
-                else if (diff <= 5.0) score += 10;
-            }
-            if (score > bestScore) {
-                bestScore = score;
-                bestId = sid;
-            }
+            if (bestScore >= 70) break;
         }
         if (bestId <= 0L) return null;
         String lrcUrl = "https://music.163.com/api/song/lyric?id=" + bestId + "&lv=-1&tv=-1&rv=-1&yv=-1";
@@ -4777,28 +4874,31 @@ final class ExtraPlatformAuth {
     }
 
     private JSONObject matchKugouFallbackLyric(String title, String artist, long durMs) throws Exception {
-        String kw = artist.isEmpty() ? title : (artist + " - " + title);
-        String url = "https://lyrics.kugou.com/search?ver=1&man=yes&client=pc&keyword=" + urlEncode(kw)
-            + (durMs > 5000 ? ("&duration=" + durMs) : "");
-        JSONObject root = new JSONObject(httpGet(url, Collections.singletonMap("User-Agent", BROWSER_UA)));
-        JSONArray cands = root.optJSONArray("candidates");
-        if (cands == null || cands.length() == 0) return null;
-        JSONObject first = cands.optJSONObject(0);
-        if (first == null) return null;
-        String cid = first.optString("id", "");
-        String key = first.optString("accesskey", "");
-        if (cid.isEmpty() || key.isEmpty()) return null;
-        String dlUrl = "https://lyrics.kugou.com/download?ver=1&client=pc&id=" + urlEncode(cid)
-            + "&accesskey=" + urlEncode(key) + "&fmt=lrc&charset=utf8";
-        JSONObject dl = new JSONObject(httpGet(dlUrl, Collections.singletonMap("User-Agent", BROWSER_UA)));
-        String b64 = dl.optString("content", "");
-        if (b64.isEmpty()) return null;
-        String lrc = new String(Base64.decode(b64, Base64.DEFAULT), StandardCharsets.UTF_8);
-        if (lrc.trim().isEmpty()) return null;
-        JSONObject out = new JSONObject();
-        out.put("lrc", new JSONObject().put("lyric", lrc));
-        out.put("nolyric", false);
-        return out;
+        List<String> queries = PlaybackSources.lyricSearchQueries(title, artist);
+        for (int qi = 0; qi < Math.min(2, queries.size()); qi++) {
+            String url = "https://lyrics.kugou.com/search?ver=1&man=yes&client=pc&keyword=" + urlEncode(queries.get(qi))
+                + (durMs > 5000 ? ("&duration=" + durMs) : "");
+            JSONObject root = new JSONObject(httpGet(url, Collections.singletonMap("User-Agent", BROWSER_UA)));
+            JSONArray cands = root.optJSONArray("candidates");
+            if (cands == null || cands.length() == 0) continue;
+            JSONObject first = cands.optJSONObject(0);
+            if (first == null) continue;
+            String cid = first.optString("id", "");
+            String key = first.optString("accesskey", "");
+            if (cid.isEmpty() || key.isEmpty()) continue;
+            String dlUrl = "https://lyrics.kugou.com/download?ver=1&client=pc&id=" + urlEncode(cid)
+                + "&accesskey=" + urlEncode(key) + "&fmt=lrc&charset=utf8";
+            JSONObject dl = new JSONObject(httpGet(dlUrl, Collections.singletonMap("User-Agent", BROWSER_UA)));
+            String b64 = dl.optString("content", "");
+            if (b64.isEmpty()) continue;
+            String lrc = new String(Base64.decode(b64, Base64.DEFAULT), StandardCharsets.UTF_8);
+            if (lrc.trim().isEmpty()) continue;
+            JSONObject out = new JSONObject();
+            out.put("lrc", new JSONObject().put("lyric", lrc));
+            out.put("nolyric", false);
+            return out;
+        }
+        return null;
     }
 
     private JSONObject matchLrclibFallbackLyric(String title, String artist, double durSec) throws Exception {

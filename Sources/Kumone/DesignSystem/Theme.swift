@@ -10,6 +10,9 @@ enum Theme {
     /// Active signed-in music platform across all five supported services.
     nonisolated(unsafe) static var activePlatform: MusicPlatform = .netease
 
+    /// Active plugin declarative theme override (never applied to About view).
+    nonisolated(unsafe) static var pluginThemeOverride: AntunesPluginThemeSpec?
+
     /// Compatibility accessor for existing QQ Music checks.
     static var isQQActive: Bool {
         get { activePlatform == .qq }
@@ -146,6 +149,9 @@ enum Theme {
         (UserDefaults.standard.object(forKey: "settings.platformColors") as? Bool) == false
     }
     static var accent: Color {
+        if let hex = pluginThemeOverride?.accent, let custom = Color.antunesHex(hex) {
+            return custom
+        }
         if monochrome { return .primary }
         switch activePlatform {
         case .netease: return neteaseAccent
@@ -159,6 +165,9 @@ enum Theme {
     }
 
     static var accentDeep: Color {
+        if let hex = pluginThemeOverride?.accentDeep ?? pluginThemeOverride?.accent, let custom = Color.antunesHex(hex) {
+            return custom
+        }
         if monochrome { return .primary }
         switch activePlatform {
         case .netease: return neteaseAccentDeep

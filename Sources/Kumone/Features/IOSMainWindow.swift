@@ -64,6 +64,7 @@ private struct IOSPlaybackWindow: View {
     @ObservedObject private var account = AccountStore.shared
     @ObservedObject private var qqAuth = QQMusicAuth.shared
     @ObservedObject private var settings = SettingsManager.shared
+    @ObservedObject private var pluginManager = AntunesPluginManager.shared
     @AppStorage("tabBarShowsLabels") private var showsTabBarLabels = false
     @ObservedObject private var toasts = ToastCenter.shared
     @StateObject private var artworkStore = NowPlayingArtworkStore()
@@ -256,18 +257,19 @@ private struct IOSPlaybackWindow: View {
                     .environmentObject(account)
                     .environmentObject(toasts)
             }
+            .sheet(item: Binding(
+                get: { showSettings ? nil : pluginManager.activeModal },
+                set: { if $0 == nil { pluginManager.activeModal = nil } }
+            )) { modal in
+                AntunesPluginModalSheet(modal: modal)
+            }
             .overlay(alignment: .top) {
                 VStack(spacing: 8) {
-                    if let toast = toasts.current {
-                        ToastView(toast: toast)
-                            .transition(.move(edge: .top).combined(with: .opacity))
-                    }
                     if player.miniPlayerTrack == nil {
                         PlaybackHandoffBanner()
                     }
                 }
                 .padding(.top, 8)
-                .animation(.spring(duration: 0.3), value: toasts.current)
                 .animation(player.activeQishuiScene == nil ? .spring(duration: 0.35) : nil, value: player.miniPlayerTrack != nil)
             }
     }
@@ -437,7 +439,9 @@ private struct IOSPlaybackWindow: View {
             dismissAnimation: nil
         ) {
             Group {
-                if settings.appleMusicPlayerEnabled {
+                if let pluginStyle = pluginManager.playerStyle(for: settings.playerStyleID) {
+                    PluginPlayerNowPlayingView(style: pluginStyle)
+                } else if settings.appleMusicPlayerEnabled {
                     AppleMusicNowPlayingView(onOpenDestination: openDestination, backgroundColorScheme: resolvedColorScheme)
                 } else {
                     NowPlayingView(onOpenDestination: openDestination, backgroundColorScheme: resolvedColorScheme)
@@ -452,16 +456,6 @@ private struct IOSPlaybackWindow: View {
         .background(InterfaceRotationTransition().allowsHitTesting(false))
         .modifier(NowPlayingLoginPresenter())
         .modifier(PlayerScreenAwake(player: player, settings: settings))
-        // The fullScreenCover sits above the root toast overlay, so re-host the
-        // same ToastCenter on the page (#182).
-        .overlay(alignment: .top) {
-            if usesSystemInteractiveDismissal, let toast = toasts.current {
-                ToastView(toast: toast)
-                    .padding(.top, 8)
-                    .transition(.move(edge: .top).combined(with: .opacity))
-            }
-        }
-        .animation(.spring(duration: 0.3), value: toasts.current)
         .environmentObject(toasts)
         .modifier(FavoriteDestinationPresenter(enabled: true))
     }
@@ -2530,6 +2524,7 @@ private struct KumoneSafariMiniPlayer: View {
     let presentation: IOSMiniPlayerBar.Presentation
     @EnvironmentObject private var player: PlayerService
     @ObservedObject private var settings = SettingsManager.shared
+    @ObservedObject private var pluginManager = AntunesPluginManager.shared
     @Environment(\.ios26DockLockedColorScheme) private var dockScheme
     @State private var trackSwipeOffset: CGFloat = 0
     @State private var captionWidth: CGFloat = 140
@@ -2743,6 +2738,7 @@ struct IOSMiniPlayerBar: View {
     @EnvironmentObject private var player: PlayerService
     @EnvironmentObject private var account: AccountStore
     @ObservedObject private var settings = SettingsManager.shared
+    @ObservedObject private var pluginManager = AntunesPluginManager.shared
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.ios26DockLockedColorScheme) private var dockScheme
     @Environment(\.openDestination) private var openDestination
@@ -3068,6 +3064,7 @@ private struct MiniPlayerProgressFill: View {
     let trackID: Int?
     var cornerRadius: CGFloat? = nil
     @ObservedObject private var settings = SettingsManager.shared
+    @ObservedObject private var pluginManager = AntunesPluginManager.shared
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
@@ -3763,6 +3760,7 @@ struct IOSLibraryView: View {
     @EnvironmentObject private var settings: SettingsManager
     @ObservedObject private var qqAuth = QQMusicAuth.shared
     @ObservedObject private var localPlaylists = LocalPlaylistStore.shared
+    @ObservedObject private var pluginManager = AntunesPluginManager.shared
     @State private var showNewPlaylist = false
     @State private var showNewLocalPlaylist = false
     @State private var newLocalPlaylistName = ""
@@ -4004,6 +4002,14 @@ struct IOSLibraryView: View {
                 }
                 .accessibilityLabel("搜索音乐")
                 .accessibilityIdentifier("library-search-button")
+            }
+            ForEach(pluginManager.topActions) { action in
+                Button {
+                    Task { await pluginManager.triggerAction(pluginId: action.pluginId, actionId: action.actionId) }
+                } label: {
+                    Image(systemName: action.icon)
+                }
+                .accessibilityLabel(action.title)
             }
             Button {
                 presentSettingsSheet()
@@ -4647,6 +4653,25 @@ struct IOSLibraryView: View {
                 }
                 .libraryGlassRow(libraryGlassOn)
             }
+            }
+
+            if columns != .right, !pluginManager.libraryRows.isEmpty {
+                Section("插件扩展") {
+                    ForEach(pluginManager.libraryRows) { row in
+                        Button {
+                            Task { await pluginManager.triggerAction(pluginId: row.pluginId, actionId: row.actionId) }
+                        } label: {
+                            HStack(spacing: 12) {
+                                Label(row.title, systemImage: row.icon)
+                                Spacer()
+                                if let badge = row.badge, !badge.isEmpty {
+                                    Text(badge).font(.caption).foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                        .foregroundStyle(.primary)
+                    }
+                }
             }
 
             if !account.hasAuthCookie && !qqAuth.isLoggedIn && !extraAuth.isLoggedIn, columns != .right {

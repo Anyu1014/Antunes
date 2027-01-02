@@ -26,6 +26,7 @@ public class MainActivity extends Activity {
     MusicApi api;
     PlaybackSources playbackSources;
     CustomSourceManager customSources;
+    AntunesPluginManager antunesPlugins;
     QQMusicAuth qqAuth;
     ExtraPlatformAuth extraAuth;
     QishuiPassportWeb qishuiPassport;
@@ -58,7 +59,10 @@ public class MainActivity extends Activity {
     private static final int WEB_FILE_CHOOSER_REQUEST=45;
     private static final int CONFIG_EXPORT_REQUEST=46;
     private static final int CONFIG_IMPORT_REQUEST=47;
-    private String configExportRequest,configExportContent,configImportRequest;
+    private static final int PLUGIN_PICK_REQUEST=48;
+    private String lastPluginTrackId = "";
+    private Boolean lastPluginPlaying = null;
+    private String configExportRequest,configExportContent,configImportRequest,pluginPickRequest;
     private String coverPickerRequest;
     private long coverPickerSession;
     private String customSourcePickerRequest;
@@ -95,6 +99,87 @@ public class MainActivity extends Activity {
             api=MusicApi.shared(this);
             playbackSources=new PlaybackSources(this);
             customSources=CustomSourceManager.shared(this);
+            antunesPlugins=new AntunesPluginManager(this, new AntunesPluginManager.HostCallbacks() {
+                @Override public void onPluginToast(String message) {
+                    if (web != null && !destroyed) {
+                        web.evaluateJavascript("window.onAntunesPluginToast&&window.onAntunesPluginToast(" + JSONObject.quote(message) + ")", null);
+                    }
+                }
+                @Override public void onPluginsChanged() {
+                    if (web != null && !destroyed) {
+                        web.evaluateJavascript("window.onAntunesPluginsChanged&&window.onAntunesPluginsChanged(" + JSONObject.quote(antunesPlugins.stateJson().toString()) + ")", null);
+                    }
+                }
+                @Override public void onShowModal(JSONObject modalSpec) {
+                    if (web != null && !destroyed) {
+                        web.evaluateJavascript("window.onAntunesPluginModal&&window.onAntunesPluginModal(" + JSONObject.quote(modalSpec.toString()) + ")", null);
+                    }
+                }
+                @Override public String onPlayerState() {
+                    try {
+                        PlaybackService.Engine svc = PlaybackService.current;
+                        JSONObject d = svc != null ? svc.phoneState() : savedDeck(0);
+                        JSONArray q = d.optJSONArray("queue");
+                        int idx = d.optInt("index", 0);
+                        JSONObject cur = (q != null && idx >= 0 && idx < q.length()) ? q.optJSONObject(idx) : null;
+                        JSONObject trackObj = null;
+                        if (cur != null) {
+                            trackObj = new JSONObject()
+                                .put("id", String.valueOf(cur.opt("id")))
+                                .put("name", cur.optString("name", ""))
+                                .put("artist", cur.optString("artist", ""))
+                                .put("album", cur.optString("album", ""))
+                                .put("coverUrl", cur.optString("cover", ""));
+                        }
+                        return new JSONObject()
+                            .put("playing", d.optBoolean("playing", false))
+                            .put("positionMs", d.optLong("position", 0L))
+                            .put("durationMs", d.optLong("duration", 0L))
+                            .put("queueCount", q != null ? q.length() : 0)
+                            .put("track", trackObj != null ? trackObj : JSONObject.NULL)
+                            .toString();
+                    } catch (Throwable t) {
+                        return "{}";
+                    }
+                }
+                @Override public void onPlayerControl(String action, double value) {
+                    ui.post(() -> {
+                        if (web != null && !destroyed) {
+                            web.evaluateJavascript("window.onAntunesPluginPlayerControl&&window.onAntunesPluginPlayerControl(" + JSONObject.quote(action) + "," + value + ")", null);
+                        }
+                    });
+                }
+                @Override public String onLibrarySummary() {
+                    try {
+                        String p = extraAuth.isLoggedIn() ? extraAuth.activePlatform() : (qqAuth.isLoggedIn() ? "qq" : "netease");
+                        boolean in = api.loggedIn() || qqAuth.isLoggedIn() || extraAuth.isLoggedIn();
+                        return new JSONObject().put("platform", p).put("loggedIn", in).toString();
+                    } catch (Throwable t) {
+                        return "{}";
+                    }
+                }
+                @Override public void onLibraryWrite(String op, String arg) {
+                    ui.post(() -> {
+                        if (web != null && !destroyed) {
+                            web.evaluateJavascript("window.onAntunesPluginLibraryWrite&&window.onAntunesPluginLibraryWrite(" + JSONObject.quote(op) + "," + JSONObject.quote(arg == null ? "" : arg) + ")", null);
+                        }
+                    });
+                }
+                @Override public String onSettingsGet(String key) {
+                    if (key == null) return "__NULL__";
+                    if ("appLanguage".equals(key)) return I18n.getLanguage();
+                    return "__NULL__";
+                }
+                @Override public String onSettingsSet(String key, String value) {
+                    if (key == null || key.toLowerCase(java.util.Locale.US).contains("about")) return "forbidden-about";
+                    ui.post(() -> {
+                        if (web != null && !destroyed) {
+                            web.evaluateJavascript("window.onAntunesPluginSettingSet&&window.onAntunesPluginSettingSet(" + JSONObject.quote(key) + "," + JSONObject.quote(value == null ? "" : value) + ")", null);
+                        }
+                    });
+                    return "";
+                }
+            });
             qqAuth=QQMusicAuth.shared(this);
             extraAuth=ExtraPlatformAuth.shared(this);
             if(extraAuth.isLoggedIn()){
@@ -448,6 +533,26 @@ public class MainActivity extends Activity {
         JSONObject state = service.phoneState();
         JSONArray queue = state.optJSONArray("queue");
         int index = state.optInt("index");
+        if (antunesPlugins != null) {
+            try {
+                boolean playing = state.optBoolean("playing", false);
+                if (lastPluginPlaying == null || lastPluginPlaying != playing) {
+                    lastPluginPlaying = playing;
+                    antunesPlugins.broadcastEvent("playStateChange", new JSONObject().put("playing", playing));
+                }
+                JSONObject cur = (queue != null && index >= 0 && index < queue.length()) ? queue.optJSONObject(index) : null;
+                String tid = cur != null ? String.valueOf(cur.opt("id")) : "";
+                if (!tid.equals(lastPluginTrackId)) {
+                    lastPluginTrackId = tid;
+                    antunesPlugins.broadcastEvent("trackChange", new JSONObject()
+                        .put("id", tid)
+                        .put("name", cur != null ? cur.optString("name", "") : "")
+                        .put("artist", cur != null ? cur.optString("artist", "") : "")
+                        .put("album", cur != null ? cur.optString("album", "") : "")
+                        .put("durationMs", cur != null ? cur.optLong("duration", 0L) : 0L));
+                }
+            } catch (Throwable ignored) {}
+        }
         boolean reusable = queue != null && !state.optBoolean("fm") && !state.optBoolean("styleRadio");
         boolean unchanged = periodic && reusable && queue == sentQueue.get()
             && queue.length() == sentLength && index == sentIndex;
@@ -575,6 +680,29 @@ public class MainActivity extends Activity {
                         customSources.loadEnabledAsync();
                         result=customSources.snapshot();
                         break;
+                    case "antunesPluginsState":
+                        result=antunesPlugins.stateJson();
+                        break;
+                    case "antunesPluginImportUrl":
+                        result=antunesPlugins.installFromUrl(a.getString("url"));
+                        break;
+                    case "antunesPluginPickFile":
+                        ui.post(()->pickAntunesPluginFile(id));
+                        return;
+                    case "antunesPluginToggle":
+                        result=antunesPlugins.setEnabled(a.getString("id"), a.getBoolean("enabled"));
+                        break;
+                    case "antunesPluginUninstall":
+                        result=antunesPlugins.uninstall(a.getString("id"));
+                        break;
+                    case "antunesPluginClearLogs":
+                        result=antunesPlugins.clearLogs(a.getString("id"));
+                        break;
+                    case "antunesPluginAction": {
+                        String replyText = antunesPlugins.invokeAction(a.getString("pluginId"), a.getString("actionId"), a.optJSONObject("payload"));
+                        result=new JSONObject().put("reply", replyText == null ? "" : replyText).put("state", antunesPlugins.stateJson());
+                        break;
+                    }
                     case "customSourceAvailableQualities":
                         result=customSources.availableQualities(a.getJSONObject("track"),api,qqAuth,extraAuth,row->{
                             if(requestSession!=api.sessionEpoch())return;
@@ -1304,6 +1432,20 @@ public class MainActivity extends Activity {
         }
     }
 
+    private void pickAntunesPluginFile(String request){
+        if(pluginPickRequest!=null){reply(request,null,I18n.tr("正在选择插件包","Already choosing plugin package"));return;}
+        Intent picker=new Intent(Intent.ACTION_OPEN_DOCUMENT)
+            .addCategory(Intent.CATEGORY_OPENABLE)
+            .setType("*/*");
+        try{
+            pluginPickRequest=request;
+            startActivityForResult(picker,PLUGIN_PICK_REQUEST);
+        }catch(ActivityNotFoundException e){
+            pluginPickRequest=null;
+            reply(request,null,I18n.tr("找不到文件选择器","No file picker available"));
+        }
+    }
+
     @Override protected void onActivityResult(int code,int result,Intent data){
         super.onActivityResult(code,result,data);
         if(code==WEB_FILE_CHOOSER_REQUEST){
@@ -1323,6 +1465,24 @@ public class MainActivity extends Activity {
                 webFileChooserCallback.onReceiveValue(picked);
                 webFileChooserCallback=null;
             }
+            return;
+        }
+        if(code==PLUGIN_PICK_REQUEST&&pluginPickRequest!=null){
+            String request=pluginPickRequest;pluginPickRequest=null;
+            if(result!=RESULT_OK||data==null||data.getData()==null){reply(request,null,null);return;}
+            android.net.Uri uri=data.getData();
+            network.execute(()->{
+                try{
+                    byte[] bytes;
+                    try(InputStream in=getContentResolver().openInputStream(uri)){
+                        if(in==null)throw new IOException("无法读取插件包");
+                        bytes=CustomSourceManager.readBytes(in,20*1024*1024+1);
+                    }
+                    if(bytes==null||bytes.length<4)throw new IOException("插件包为空");
+                    if(bytes.length>20*1024*1024)throw new IOException("插件包超过 20MB");
+                    reply(request,antunesPlugins.installFromBytes(bytes,""),null);
+                }catch(Exception e){reply(request,null,e.getMessage());}
+            });
             return;
         }
         if(code==LYRIC_FONT_REQUEST&&lyricFontRequest!=null){
@@ -1785,15 +1945,51 @@ public class MainActivity extends Activity {
         return dlg;
     }
 
+    private static String mergeCookies(String... headers) {
+        java.util.LinkedHashMap<String, String> map = new java.util.LinkedHashMap<>();
+        if (headers != null) {
+            for (String h : headers) {
+                if (h == null || h.trim().isEmpty()) continue;
+                for (String part : h.split(";")) {
+                    String kv = part.trim();
+                    int eq = kv.indexOf('=');
+                    if (eq <= 0) continue;
+                    String k = kv.substring(0, eq).trim();
+                    String v = kv.substring(eq + 1).trim();
+                    if (!k.isEmpty()) map.put(k, v);
+                }
+            }
+        }
+        StringBuilder sb = new StringBuilder();
+        for (java.util.Map.Entry<String, String> e : map.entrySet()) {
+            if (sb.length() > 0) sb.append("; ");
+            sb.append(e.getKey()).append('=').append(e.getValue());
+        }
+        return sb.toString();
+    }
+
+    private static String cleanWebViewUa(String rawUa) {
+        if (rawUa == null || rawUa.isEmpty()) {
+            return "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/127.0.0.0 Mobile Safari/537.36";
+        }
+        return rawUa.replace("; wv)", ")").replaceAll("\\bVersion/\\d+\\.\\d+\\s*", "");
+    }
+
     private JSONObject runSpotifyWebLogin() throws Exception {
         final java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(1);
         final String[] capturedSpDc = new String[]{null};
         final boolean[] cancelled = new boolean[]{false};
+        final boolean[] done = new boolean[]{false};
         final android.app.Dialog[] dialogRef = new android.app.Dialog[]{null};
 
         ui.post(() -> {
             android.webkit.CookieManager cm = android.webkit.CookieManager.getInstance();
             cm.setAcceptCookie(true);
+            // Clear stale sp_dc so an expired cookie doesn't auto-submit before the user signs in.
+            cm.setCookie("https://open.spotify.com", "sp_dc=; Max-Age=0; Path=/; Domain=.spotify.com");
+            cm.setCookie("https://accounts.spotify.com", "sp_dc=; Max-Age=0; Path=/; Domain=.spotify.com");
+            try { cm.flush(); } catch (Throwable ignored) {}
+
             android.webkit.WebView wv = new android.webkit.WebView(MainActivity.this);
             android.webkit.WebSettings ws = wv.getSettings();
             ws.setJavaScriptEnabled(true);
@@ -1802,27 +1998,50 @@ public class MainActivity extends Activity {
             ws.setLoadWithOverviewMode(true);
             ws.setJavaScriptCanOpenWindowsAutomatically(true);
             ws.setSupportMultipleWindows(false);
+            // Strip "; wv" from WebView UA so Google/Spotify OAuth does not reject with 403 disallowed_useragent.
+            ws.setUserAgentString(cleanWebViewUa(ws.getUserAgentString()));
             cm.setAcceptThirdPartyCookies(wv, true);
 
             Runnable readSpDc = () -> {
                 try { cm.flush(); } catch (Throwable ignored) {}
-                String c1 = cm.getCookie("https://open.spotify.com");
-                String c2 = cm.getCookie("https://accounts.spotify.com");
-                String all = (c1 == null ? "" : c1) + "; " + (c2 == null ? "" : c2);
+                String all = mergeCookies(
+                    cm.getCookie("https://spotify.com"),
+                    cm.getCookie("https://accounts.spotify.com"),
+                    cm.getCookie("https://open.spotify.com")
+                );
                 for (String part : all.split(";")) {
                     String kv = part.trim();
                     if (kv.startsWith("sp_dc=")) {
                         String val = kv.substring(6).trim();
+                        if (val.length() >= 2 && val.startsWith("\"") && val.endsWith("\"")) {
+                            val = val.substring(1, val.length() - 1).trim();
+                        }
                         if (!val.isEmpty()) { capturedSpDc[0] = val; break; }
                     }
                 }
             };
 
+            final Runnable[] poller = new Runnable[1];
+            poller[0] = () -> {
+                if (done[0]) return;
+                readSpDc.run();
+                String cur = wv.getUrl();
+                if (capturedSpDc[0] != null && cur != null && cur.startsWith("https://open.spotify.com")) {
+                    done[0] = true;
+                    if (dialogRef[0] != null && dialogRef[0].isShowing()) dialogRef[0].dismiss();
+                    latch.countDown();
+                    return;
+                }
+                ui.postDelayed(poller[0], 1000L);
+            };
+
             wv.setWebViewClient(new android.webkit.WebViewClient() {
                 @Override
                 public void onPageFinished(android.webkit.WebView view, String url) {
+                    if (done[0]) return;
                     readSpDc.run();
                     if (capturedSpDc[0] != null && url != null && url.startsWith("https://open.spotify.com")) {
+                        done[0] = true;
                         if (dialogRef[0] != null && dialogRef[0].isShowing()) dialogRef[0].dismiss();
                         latch.countDown();
                     }
@@ -1833,8 +2052,9 @@ public class MainActivity extends Activity {
             dialogRef[0] = showWebLoginDialog(
                 I18n.t("登录 Spotify", "Sign in to Spotify"),
                 wv,
-                () -> { readSpDc.run(); latch.countDown(); },
-                () -> { cancelled[0] = true; latch.countDown(); });
+                () -> { done[0] = true; readSpDc.run(); latch.countDown(); },
+                () -> { done[0] = true; cancelled[0] = true; latch.countDown(); });
+            ui.postDelayed(poller[0], 1500L);
         });
 
         latch.await();
@@ -1849,11 +2069,18 @@ public class MainActivity extends Activity {
         final String[] capturedToken = new String[]{null};
         final String[] capturedCookie = new String[]{""};
         final boolean[] cancelled = new boolean[]{false};
+        final boolean[] done = new boolean[]{false};
         final android.app.Dialog[] dialogRef = new android.app.Dialog[]{null};
 
         ui.post(() -> {
             android.webkit.CookieManager cm = android.webkit.CookieManager.getInstance();
             cm.setAcceptCookie(true);
+            // Clear stale media-user-token so an expired cookie doesn't auto-submit before the user signs in.
+            cm.setCookie("https://music.apple.com", "media-user-token=; Max-Age=0; Path=/; Domain=.music.apple.com");
+            cm.setCookie("https://music.apple.com", "media-user-token=; Max-Age=0; Path=/; Domain=.apple.com");
+            cm.setCookie("https://amp-api.music.apple.com", "media-user-token=; Max-Age=0; Path=/; Domain=.music.apple.com");
+            try { cm.flush(); } catch (Throwable ignored) {}
+
             android.webkit.WebView wv = new android.webkit.WebView(MainActivity.this);
             android.webkit.WebSettings ws = wv.getSettings();
             ws.setJavaScriptEnabled(true);
@@ -1862,13 +2089,16 @@ public class MainActivity extends Activity {
             ws.setLoadWithOverviewMode(true);
             ws.setJavaScriptCanOpenWindowsAutomatically(true);
             ws.setSupportMultipleWindows(false);
+            ws.setUserAgentString(AppleMusicApi.WEB_UA);
             cm.setAcceptThirdPartyCookies(wv, true);
 
             Runnable readToken = () -> {
                 try { cm.flush(); } catch (Throwable ignored) {}
-                String c1 = cm.getCookie("https://music.apple.com");
-                String c2 = cm.getCookie("https://amp-api.music.apple.com");
-                String all = (c1 == null ? "" : c1) + "; " + (c2 == null ? "" : c2);
+                String all = mergeCookies(
+                    cm.getCookie("https://apple.com"),
+                    cm.getCookie("https://amp-api.music.apple.com"),
+                    cm.getCookie("https://music.apple.com")
+                );
                 String tok = AppleMusicApi.extractMediaUserToken(all);
                 if (!tok.isEmpty()) {
                     capturedToken[0] = tok;
@@ -1876,11 +2106,26 @@ public class MainActivity extends Activity {
                 }
             };
 
+            final Runnable[] poller = new Runnable[1];
+            poller[0] = () -> {
+                if (done[0]) return;
+                readToken.run();
+                if (capturedToken[0] != null) {
+                    done[0] = true;
+                    if (dialogRef[0] != null && dialogRef[0].isShowing()) dialogRef[0].dismiss();
+                    latch.countDown();
+                    return;
+                }
+                ui.postDelayed(poller[0], 1200L);
+            };
+
             wv.setWebViewClient(new android.webkit.WebViewClient() {
                 @Override
                 public void onPageFinished(android.webkit.WebView view, String url) {
+                    if (done[0]) return;
                     readToken.run();
                     if (capturedToken[0] != null) {
+                        done[0] = true;
                         if (dialogRef[0] != null && dialogRef[0].isShowing()) dialogRef[0].dismiss();
                         latch.countDown();
                     }
@@ -1891,8 +2136,9 @@ public class MainActivity extends Activity {
             dialogRef[0] = showWebLoginDialog(
                 I18n.t("登录 Apple Music", "Sign in to Apple Music"),
                 wv,
-                () -> { readToken.run(); latch.countDown(); },
-                () -> { cancelled[0] = true; latch.countDown(); });
+                () -> { done[0] = true; readToken.run(); latch.countDown(); },
+                () -> { done[0] = true; cancelled[0] = true; latch.countDown(); });
+            ui.postDelayed(poller[0], 1500L);
         });
 
         latch.await();
@@ -2691,6 +2937,7 @@ public class MainActivity extends Activity {
             try{getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback((android.window.OnBackInvokedCallback)backInvokedCallback);}catch(Exception ignored){}
             backInvokedCallback=null;
         }
+        if(antunesPlugins!=null){antunesPlugins.destroyAll();antunesPlugins=null;}
         ui.removeCallbacksAndMessages(null);network.shutdownNow();try{unregisterReceiver(playback);}catch(Exception ignored){}closeQQWebView();if(qishuiPassport!=null){qishuiPassport.close();qishuiPassport=null;}if(web!=null){web.removeJavascriptInterface("KumoneNative");web.destroy();}super.onDestroy();
     }
 }

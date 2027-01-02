@@ -3,20 +3,24 @@ import SwiftUI
 struct PlayerBottomActionsSettingsView: View {
     @EnvironmentObject private var settings: SettingsManager
 
-    private var actions: [PlayerBottomAction] { settings.playerBottomActions }
+    private var isDefaultStyle: Bool { settings.playerStyleID == "default" }
+    private var styleTitle: String { settings.activePlayerStyleDisplayName }
+    private var actions: [PlayerBottomAction] { settings.activePlayerBottomActions }
 
     var body: some View {
         Form {
-            Section {
-                Toggle(isOn: $settings.playerBottomLiquidButtons) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("液态按钮")
-                        Text("关闭后回到之前的扁平化背景")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+            if isDefaultStyle {
+                Section {
+                    Toggle(isOn: $settings.playerBottomLiquidButtons) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("液态按钮")
+                            Text("关闭后回到之前的扁平化背景")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
                     }
+                    .accessibilityIdentifier("playerBottomLiquidButtonsToggle")
                 }
-                .accessibilityIdentifier("playerBottomLiquidButtonsToggle")
             }
 
             Section {
@@ -63,7 +67,7 @@ struct PlayerBottomActionsSettingsView: View {
             } header: {
                 Text("已显示 \(actions.count)/\(PlayerBottomAction.maximumCount)")
             } footer: {
-                Text("选择 2–5 个按钮显示在播放页底部，排列顺序就是底部从左到右的顺序。")
+                Text("当前配置：\(styleTitle)（各播放器风格独立保存）。选择 2–5 个按钮显示在播放页底部，排列顺序就是底部从左到右的顺序。")
             }
 
             Section("可添加") {
@@ -95,7 +99,7 @@ struct PlayerBottomActionsSettingsView: View {
             }
         }
         .accessibilityIdentifier("playerBottomActionsSettings")
-        .navigationTitle("底部常用功能")
+        .navigationTitle("底部常用功能 · \(styleTitle)")
         #if os(iOS)
         .modifier(AppToggleStyleModifier())
         .navigationBarTitleDisplayMode(.inline)
@@ -103,25 +107,25 @@ struct PlayerBottomActionsSettingsView: View {
     }
 
     private func move(_ action: PlayerBottomAction, offset: Int) {
-        var list = settings.playerBottomActions
+        var list = settings.activePlayerBottomActions
         guard let index = list.firstIndex(of: action) else { return }
         let target = index + offset
         guard list.indices.contains(target) else { return }
         list.swapAt(index, target)
-        settings.playerBottomActions = list
+        settings.activePlayerBottomActions = list
     }
 
     private func add(_ action: PlayerBottomAction) {
-        var list = settings.playerBottomActions
+        var list = settings.activePlayerBottomActions
         guard !list.contains(action), list.count < PlayerBottomAction.maximumCount else { return }
         list.append(action)
-        settings.playerBottomActions = list
+        settings.activePlayerBottomActions = list
     }
 
     private func remove(_ action: PlayerBottomAction) {
-        var list = settings.playerBottomActions
+        var list = settings.activePlayerBottomActions
         guard list.count > PlayerBottomAction.minimumCount else { return }
         list.removeAll { $0 == action }
-        settings.playerBottomActions = list
+        settings.activePlayerBottomActions = list
     }
 }

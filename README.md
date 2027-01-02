@@ -396,14 +396,14 @@ Android 和 iOS 启动时查询本仓库最新正式 Release。仅发现更高�
 - Android 由系统安装器确认覆盖安装。iOS 可下载 IPA 后分享给签名工具，也可直接将远程链接交给 TrollStore。应用内下载会核对文件长度及可用的 SHA-256 摘要，交给 TrollStore 的链接由它自行下载。
 - iOS 侧载使用同一个 IPA。普通证书重签时，请让签名工具按描述文件匹配权限，保留未授权的 CarPlay 权限可能导致安装失败。TrollStore 安装后也以系统实际授予的权限为准。可在「设置 → 播放器 → CarPlay」查看状态。
 
-## 本分支：5.9
+## 本分支：6.0
 
-Antunes 5.9 发布分支，也是仓库默认分支。分支里放两样东西：
+Antunes 6.0 发布分支，也是仓库默认分支。分支里放两样东西：
 
 - **源码**：`Sources/`（iOS 与共享逻辑，Swift）、`android/`（Android 壳与同一份 `app.js` / `app.css` 界面）、`ios/`（Xcode 工程与配置）、`Scripts/package.sh`（一条命令出双端安装包）。按本文件「构建」一节即可重新出包。
-- **安装包**：`dist/Antunes-5.9.ipa`（iOS，构建号 76）、`dist/Antunes-5.9.apk`（Android，versionCode 60），与 Release 附件一致。
+- **安装包**：`dist/Antunes-6.0.ipa`（iOS，构建号 77）、`dist/Antunes-6.0.apk`（Android，versionCode 61），与 Release 附件一致。
 
-本版本原生接入 Spotify 与 Apple Music，支持双端内置网页登录、音乐库、喜欢、歌单、专辑、歌手、搜索、推荐与探索、每日推荐、私人漫游及歌词；新增 Spotify / Apple Music 歌词来源、通用语言切换、配置 JSON 导入导出、Android Auto 七平台切换与「车机设置」。同时升级跨平台借源两轮匹配与私人漫游推荐，优化推荐 / 探索页区分、iOS 锁屏封面过渡、登录页布局与听歌时长提示，并修复播放借源、跨平台探索页、Apple Music 风格歌词字体与 Android 私人漫游崩溃等问题。完整的新增、优化与修复说明见 [Release 5.9](https://github.com/Anyu1014/Antunes/releases/tag/5.9)。
+相比 5.8，本版本新增 Spotify 与 Apple Music 双端平台支持，并带来独立插件系统、可选播放器风格与各自独立的底部功能管理、配置导入 / 导出和全平台共用的全局设置、应用内语言切换与英文界面，以及 Android Auto 车机曲库与播放适配。同时优化「音质优先」起播速度、无损 / 高解析音频匹配和多项界面交互，修复安卓词幕状态栏歌词、推荐页与探索页横竖屏状态丢失、账号列表滚动穿透、Apple Music 风格歌词字体及非网易云平台误显示「心动模式」等问题。完整的新增、优化与修复说明见 [Release 6.0](https://github.com/Anyu1014/Antunes/releases/tag/6.0)。
 
 ## 构建
 

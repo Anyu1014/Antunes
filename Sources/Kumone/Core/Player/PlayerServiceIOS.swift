@@ -1744,9 +1744,11 @@ final class PlayerService: ObservableObject {
             borrowedPlatform = stream.scriptName
             customSourcePlatform = stream.sourcePlatform
             servedQuality = stream.quality
-            if stream.isFLAC, let local = await Self.downloadBorrowedFLAC(stream.url, platform: "custom", trackID: track.id, quality: stream.quality) {
+            if stream.isFLAC {
                 guard generation == resolveGeneration else { return }
-                installLocalFLACFile(local, for: track, generation: generation, durationSeconds: track.duration > 0 ? track.duration : nil, resumeAt: resumeAt, isCustomSource: true)
+                installFLACSource(stream.url, for: track, platform: "custom_\(stream.sourcePlatform)", quality: stream.quality,
+                                  generation: generation, durationMS: track.durationMS > 0 ? track.durationMS : nil,
+                                  resumeAt: resumeAt, isCustomSource: true)
             } else {
                 guard generation == resolveGeneration else { return }
                 await installResolvedAsset(AVURLAsset(url: stream.url), for: track, generation: generation, durationMS: nil, remoteURL: stream.url, resourceLoader: nil, resumeAt: resumeAt, isCustomSource: true, formatHint: stream.format)
@@ -1817,13 +1819,30 @@ final class PlayerService: ObservableObject {
 
         if mode == .qualityPriority {
             // 音质优先：外层按档位从用户所选降到标准，每档内 官方 → 账号 → 自定义，实际档位不足一律视为失败。
+            // 先对官方源按目标最高档做一次探测并缓存其最高可给到的结果，避免在 jymaster/sky/jyeffect/hires 每一档都重复请求同一官方接口。
+            let officialTop: OfficialPlayback? = mode.allowsOfficial
+                ? await resolveOfficialPlayback(for: track, officialTrack: officialTrack, provider: provider,
+                                                crossOfficial: crossOfficial, preferred: preferred,
+                                                strictTier: nil, activeOfficial: activeOfficial,
+                                                generation: generation)
+                : nil
+            let officialTopRank: Int = {
+                guard let officialTop, !officialTop.isTrial,
+                      let raw = officialTop.servedQuality,
+                      let q = AudioQuality(rawValue: raw == "higher" ? "exhigh" : raw) else { return -1 }
+                return q.qualityRank
+            }()
             for tier in AudioQuality.descendingTiers(from: preferred) {
                 guard generation == resolveGeneration, PlaybackSources.shared.mode == mode else { return }
-                if await resolveSourceAtTier(tier, for: track, generation: generation, mode: mode,
-                                             provider: provider, officialTrack: officialTrack,
-                                             crossOfficial: crossOfficial, activeOfficial: activeOfficial,
-                                             accountScope: accountScope, preferred: preferred,
-                                             resumeAt: resumeAt) { return }
+                if let officialTop, officialTopRank >= tier.qualityRank {
+                    guard accountScope == offlineAccountScope else { return }
+                    await installOfficialPlayback(officialTop, for: track, generation: generation,
+                                                  activeOfficial: activeOfficial, resumeAt: resumeAt)
+                    return
+                }
+                attemptedPlaybackSources.removeAll()
+                if await loadAlternateSource(for: track, generation: generation, resumeAt: resumeAt,
+                                             requested: tier, exactTier: tier) { return }
             }
             if generation == resolveGeneration { handleUnplayable(track) }
             return
@@ -2163,14 +2182,15 @@ final class PlayerService: ObservableObject {
         // 「其他已登录平台」模式下，搜索切到别的平台只是拉取列表，本体仍在当前主平台中：
         // 排除当前主平台（active）而非搜索来源平台（current），并优先尝试 current 平台。
         let excluded = mode.allowsOfficial && activeOfficialPlatform(for: track, mode: mode) == nil ? current : active.source
-        let queries = PlaybackTrackMatch.searchQueries(for: track)
+        let matchTrack = await PlaybackTrackMatch.resolveMatchingTrack(track)
+        let queries = PlaybackTrackMatch.searchQueries(for: matchTrack)
         var candidates = await settings.rankedAccounts(excluding: excluded)
         if mode == .accounts { candidates = candidates.filter { $0.isMember == true } }
         let preferred = exactTier ?? requested ?? SettingsManager.shared.audioQuality
-        // 两轮匹配：第一轮在所有候选账号中严格匹配歌手；仅当来源为 Spotify 且第一轮全部未命中时，
+        // 两轮匹配：第一轮在所有候选账号中严格匹配歌手；仅当来源为 Spotify/Apple Music 且第一轮全部未命中时，
         // 第二轮启用跨语种歌手兜底（歌名 + 专辑/精确时长），避免翻唱在第一轮截胡有版权平台。
         let passes: [(queries: [String], crossScript: Bool)] = !current.platform.hasOfficialAudioStream
-            ? [(queries, false), (PlaybackTrackMatch.crossScriptFallbackQueries(for: track), true)]
+            ? [(queries, false), (PlaybackTrackMatch.crossScriptFallbackQueries(for: matchTrack), true)]
             : [(queries, false)]
         for pass in passes where !pass.queries.isEmpty {
             for account in candidates {
@@ -2180,7 +2200,7 @@ final class PlayerService: ObservableObject {
                 var resolved: (url: URL, quality: String, durationSeconds: Double)? = nil
                 for q in pass.queries {
                     guard generation == resolveGeneration, settings.mode == mode else { return false }
-                    if let hit = try? await resolveSavedSource(account, track: track, query: q,
+                    if let hit = try? await resolveSavedSource(account, track: matchTrack, query: q,
                                                                preferred: preferred, exactTier: exactTier,
                                                                allowCrossScriptArtist: pass.crossScript) {
                         resolved = hit
@@ -2198,13 +2218,11 @@ final class PlayerService: ObservableObject {
                     customSourcePlatform = nil
                     servedQuality = quality
                     let durationMS = Int((resolved.durationSeconds * 1000).rounded())
-                    if Self.isLosslessQuality(quality) || url.pathExtension.lowercased() == "flac" {
-                        if let local = await Self.downloadBorrowedFLAC(url, platform: account.platform.rawValue,
-                                                                        trackID: track.id, quality: quality) {
-                            installLocalFLACFile(local, for: track, generation: generation,
-                                                 durationSeconds: resolved.durationSeconds, resumeAt: resumeAt)
-                            return true
-                        }
+                    let ext = url.pathExtension.lowercased()
+                    if ext == "flac" || (Self.isLosslessQuality(quality) && ext != "mp3" && ext != "m4a" && ext != "aac" && ext != "ogg") {
+                        installFLACSource(url, for: track, platform: account.platform.rawValue, quality: quality,
+                                          generation: generation, durationMS: durationMS, resumeAt: resumeAt)
+                        return true
                     }
                     await installResolvedAsset(AVURLAsset(url: url), for: track, generation: generation,
                                                durationMS: durationMS,

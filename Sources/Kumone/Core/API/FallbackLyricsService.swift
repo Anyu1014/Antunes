@@ -89,7 +89,8 @@ enum FallbackLyricsService {
     }
 
     static func resolve(for track: Track, source: LyricsSourcePreference) async -> LyricResponse? {
-        let cleaned = cleanMeta(title: track.name, artist: track.artistNames)
+        let matchTrack = await PlaybackTrackMatch.resolveMatchingTrack(track)
+        let cleaned = cleanMeta(title: matchTrack.name, artist: matchTrack.artistNames)
         guard !cleaned.title.isEmpty || source == .qq else { return nil }
         let durationSec = track.duration > 0 ? track.duration : 0
         switch source {
@@ -115,7 +116,8 @@ enum FallbackLyricsService {
     /// 自动在可选歌词来源中分别配对；命中后返回歌词与命中的来源，供调用方自动切换并记忆；
     /// 若均无结果则返回 nil（保持默认 auto 不动）。
     static func resolveWithSource(for track: Track) async -> (response: LyricResponse, source: LyricsSourcePreference)? {
-        let cleaned = cleanMeta(title: track.name, artist: track.artistNames)
+        let matchTrack = await PlaybackTrackMatch.resolveMatchingTrack(track)
+        let cleaned = cleanMeta(title: matchTrack.name, artist: matchTrack.artistNames)
         guard !cleaned.title.isEmpty else { return nil }
         let durationSec = track.duration > 0 ? track.duration : 0
 
@@ -146,24 +148,97 @@ enum FallbackLyricsService {
         return nil
     }
 
+    // MARK: - Unified Cross-Language Lyric Matching
+
+    private static func lyricSearchQueries(title: String, artist: String) -> [String] {
+        let stripped = PlaybackTrackMatch.strippedTitle(title)
+        let cleanTitle = PlaybackTrackMatch.toSimplified(stripped.isEmpty ? title : stripped)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let primaryArtist = artist.components(separatedBy: CharacterSet(charactersIn: "、/,，;；&")).first?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        var raw: [String] = []
+        let targetArtist = PlaybackTrackMatch.preferredChineseAlias(for: primaryArtist)
+            ?? PlaybackTrackMatch.toSimplified(primaryArtist)
+        if let cnAlias = PlaybackTrackMatch.preferredChineseAlias(for: primaryArtist) {
+            raw.append("\(cleanTitle) \(cnAlias)")
+        }
+        if !PlaybackTrackMatch.hasCJK(cleanTitle), cleanTitle.contains("-") || cleanTitle.contains("_") {
+            let compact = PlaybackTrackMatch.pinyinKey(cleanTitle)
+            if compact.count >= 4 {
+                raw.append(targetArtist.isEmpty ? compact : "\(compact) \(targetArtist)")
+            }
+            let spaced = cleanTitle.replacingOccurrences(of: #"[-_]+"#, with: " ", options: .regularExpression)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !spaced.isEmpty {
+                raw.append(targetArtist.isEmpty ? spaced : "\(spaced) \(targetArtist)")
+            }
+        }
+        if !primaryArtist.isEmpty {
+            raw.append("\(cleanTitle) \(PlaybackTrackMatch.toSimplified(primaryArtist))")
+            raw.append("\(title) \(primaryArtist)")
+        }
+        raw.append(cleanTitle)
+        var seen = Set<String>()
+        var out: [String] = []
+        for q in raw {
+            let trimmed = q.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty, seen.insert(trimmed.lowercased()).inserted { out.append(trimmed) }
+        }
+        return out
+    }
+
+    /// 统一歌词候选打分（与借源匹配同规则：繁简归一 + 拼音 ↔ 汉字 + 歌手中英文别名；歌名必须命中，绝不凭时长误配别的歌）。
+    private static func scoreCandidate(
+        targetTitle: String,
+        targetArtist: String,
+        targetDurSec: TimeInterval,
+        candTitle: String,
+        candArtist: String,
+        candDurSec: TimeInterval
+    ) -> Int {
+        guard !candTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return -1 }
+        if targetDurSec > 5 && candDurSec > 5 && abs(candDurSec - targetDurSec) > 10 { return -1 }
+        guard PlaybackTrackMatch.sameTitle(targetTitle, candTitle) else { return -1 }
+        let artistMatched = targetArtist.isEmpty || candArtist.isEmpty
+            ? false
+            : PlaybackTrackMatch.artistMatches(targetArtist, candArtist)
+        let k1 = PlaybackTrackMatch.key(targetTitle), k2 = PlaybackTrackMatch.key(candTitle)
+        var score = (k1 == k2) ? 50 : 40
+        if artistMatched { score += 30 }
+        if targetDurSec > 5 && candDurSec > 5 {
+            let diff = abs(candDurSec - targetDurSec)
+            if diff <= 2.5 { score += 20 }
+            else if diff <= 5 { score += 10 }
+        }
+        return score
+    }
+
     // MARK: - Spotify Lyrics
 
     private static func matchSpotify(track: Track, title: String, artist: String, durationSec: TimeInterval) async -> LyricResponse? {
-        let creds = await MainActor.run { ProviderPlatformOverride.homeCredentials(for: .spotify) }
+        let creds = await MainActor.run {
+            ProviderPlatformOverride.homeCredentials(for: .spotify)
+                ?? ExtraPlatformAuthStore.shared.savedHomeAccount(for: .spotify)?.credentials
+        }
         guard let creds, !creds.isEmpty else { return nil }
         try? SpotifyMusicAPI.shared.restore(creds)
 
         var targetID = track.platformSong?.spotify?.trackID ?? ""
         if targetID.isEmpty {
-            let query = artist.isEmpty ? title : "\(title) \(artist)"
-            guard let candidates = try? await SpotifyMusicAPI.shared.searchSongs(keyword: query, limit: 8, offset: 0),
-                  !candidates.isEmpty else { return nil }
-            let wantTitle = PlaybackTrackMatch.key(title)
-            let best = candidates.first(where: { s in
-                PlaybackTrackMatch.sameTitle(title, s.name)
-                    && (durationSec <= 0 || s.duration <= 0 || abs(s.duration - durationSec) <= 8)
-            }) ?? candidates.first(where: { PlaybackTrackMatch.key($0.name).contains(wantTitle) || wantTitle.contains(PlaybackTrackMatch.key($0.name)) })
-            targetID = best?.spotify?.trackID ?? ""
+            var bestID = ""
+            var bestScore = -1
+            for q in lyricSearchQueries(title: title, artist: artist).prefix(2) {
+                guard let candidates = try? await SpotifyMusicAPI.shared.searchSongs(keyword: q, limit: 8, offset: 0),
+                      !candidates.isEmpty else { continue }
+                for s in candidates {
+                    guard let tid = s.spotify?.trackID, !tid.isEmpty else { continue }
+                    let sc = scoreCandidate(targetTitle: title, targetArtist: artist, targetDurSec: durationSec,
+                                            candTitle: s.name, candArtist: s.artists, candDurSec: s.duration)
+                    if sc > bestScore { bestScore = sc; bestID = tid }
+                }
+                if bestScore >= 70 { break }
+            }
+            targetID = bestID
         }
         guard !targetID.isEmpty,
               let raw = try? await SpotifyMusicAPI.shared.getLyrics(trackID: targetID),
@@ -174,22 +249,33 @@ enum FallbackLyricsService {
     // MARK: - Apple Music Lyrics (TTML / Word-by-Word)
 
     private static func matchAppleMusic(track: Track, title: String, artist: String, durationSec: TimeInterval) async -> LyricResponse? {
-        let creds = await MainActor.run { ProviderPlatformOverride.homeCredentials(for: .appleMusic) }
+        let creds = await MainActor.run {
+            ProviderPlatformOverride.homeCredentials(for: .appleMusic)
+                ?? ExtraPlatformAuthStore.shared.savedHomeAccount(for: .appleMusic)?.credentials
+        }
         guard let creds, !creds.isEmpty else { return nil }
 
         var rawID = track.platformSong?.appleMusic?.rawID ?? ""
         var catalogID = track.platformSong?.appleMusic?.catalogID ?? ""
         if rawID.isEmpty && catalogID.isEmpty {
-            let query = artist.isEmpty ? title : "\(title) \(artist)"
-            guard let bundle = try? await AppleMusicAPI.shared.search(keyword: query, limit: 8, offset: 0, credentials: creds),
-                  !bundle.songs.isEmpty else { return nil }
-            let wantTitle = PlaybackTrackMatch.key(title)
-            let best = bundle.songs.first(where: { s in
-                PlaybackTrackMatch.sameTitle(title, s.name)
-                    && (durationSec <= 0 || s.duration <= 0 || abs(s.duration - durationSec) <= 8)
-            }) ?? bundle.songs.first(where: { PlaybackTrackMatch.key($0.name).contains(wantTitle) || wantTitle.contains(PlaybackTrackMatch.key($0.name)) })
-            rawID = best?.appleMusic?.rawID ?? ""
-            catalogID = best?.appleMusic?.catalogID ?? ""
+            var bestRaw = ""
+            var bestCat = ""
+            var bestScore = -1
+            for q in lyricSearchQueries(title: title, artist: artist).prefix(2) {
+                guard let bundle = try? await AppleMusicAPI.shared.search(keyword: q, limit: 8, offset: 0, credentials: creds),
+                      !bundle.songs.isEmpty else { continue }
+                for s in bundle.songs {
+                    let rid = s.appleMusic?.rawID ?? ""
+                    let cid = s.appleMusic?.catalogID ?? ""
+                    guard !rid.isEmpty || !cid.isEmpty else { continue }
+                    let sc = scoreCandidate(targetTitle: title, targetArtist: artist, targetDurSec: durationSec,
+                                            candTitle: s.name, candArtist: s.artists, candDurSec: s.duration)
+                    if sc > bestScore { bestScore = sc; bestRaw = rid; bestCat = cid }
+                }
+                if bestScore >= 70 { break }
+            }
+            rawID = bestRaw
+            catalogID = bestCat
         }
         guard !rawID.isEmpty || !catalogID.isEmpty,
               let parsed = try? await AppleMusicAPI.shared.getLyrics(rawID: rawID, catalogID: catalogID, credentials: creds),
@@ -206,36 +292,21 @@ enum FallbackLyricsService {
     // MARK: - Bodian (Kuwo) Public Lyrics
 
     private static func matchBodian(title: String, artist: String, durationSec: TimeInterval) async -> LyricResponse? {
-        let keyword = artist.isEmpty ? title : "\(title) \(artist)"
         let api = await BodianMusicAPI.lyricsClient
-        guard let result = try? await api.searchSongs(keyword: keyword, limit: 8, offset: 0) else { return nil }
-        let targetTitle = normalize(title)
-        let targetArtist = normalize(artist)
         var bestID: String?
         var bestScore = -1
-        for song in result.songs {
-            guard let mid = song.bodian?.musicID, !mid.isEmpty else { continue }
-            let normName = normalize(song.name)
-            guard !normName.isEmpty else { continue }
-            if durationSec > 5 && song.duration > 5 && abs(song.duration - durationSec) > 10 { continue }
-            var score = 0
-            if normName == targetTitle { score += 50 }
-            else if normName.contains(targetTitle) || targetTitle.contains(normName) { score += 25 }
-            else { continue }
-            let normAr = normalize(song.artists)
-            if !targetArtist.isEmpty && !normAr.isEmpty,
-               normAr.contains(targetArtist) || targetArtist.contains(normAr) {
-                score += 30
+        for keyword in lyricSearchQueries(title: title, artist: artist).prefix(2) {
+            guard let result = try? await api.searchSongs(keyword: keyword, limit: 8, offset: 0) else { continue }
+            for song in result.songs {
+                guard let mid = song.bodian?.musicID, !mid.isEmpty else { continue }
+                let score = scoreCandidate(targetTitle: title, targetArtist: artist, targetDurSec: durationSec,
+                                           candTitle: song.name, candArtist: song.artists, candDurSec: song.duration)
+                if score > bestScore {
+                    bestScore = score
+                    bestID = mid
+                }
             }
-            if durationSec > 5 && song.duration > 5 {
-                let diff = abs(song.duration - durationSec)
-                if diff <= 2 { score += 20 }
-                else if diff <= 5 { score += 10 }
-            }
-            if score > bestScore {
-                bestScore = score
-                bestID = mid
-            }
+            if bestScore >= 70 { break }
         }
         guard let mid = bestID, let resp = try? await api.lyric(musicID: mid), hasUsableLyrics(resp) else { return nil }
         return resp
@@ -255,32 +326,17 @@ enum FallbackLyricsService {
             if let result = await qq.fetchLyrics(songmid: mid), hasUsableLyrics(result) { return result }
         }
         guard !title.isEmpty else { return nil }
-        let separators = CharacterSet(charactersIn: "、/,，;；&")
-        let parts = artist.components(separatedBy: separators)
-        let artists = Set(parts.map(normalize).filter { !$0.isEmpty })
-        let first = parts.first?.trimmingCharacters(in: .whitespaces) ?? ""
-        let queries = first.isEmpty ? [title] : [title + " " + first, title]
-        func edition(_ name: String) -> String {
-            let value = name.lowercased()
-            guard let range = value.range(of: "live|现场|伴奏|纯音乐|remix|dj|翻唱|cover", options: .regularExpression) else { return "" }
-            return String(value[range])
-        }
-        let wanted = normalize(title)
-        let version = edition(title)
-        for query in queries {
+        for query in lyricSearchQueries(title: title, artist: artist).prefix(3) {
             guard !Task.isCancelled else { return nil }
             let hits = await qq.lyricCandidates(query: query)
-            var matches: [(mid: String, delta: TimeInterval)] = []
+            var matches: [(mid: String, score: Int)] = []
             for hit in hits {
                 let song = hit.track
-                guard normalize(song.name) == wanted, edition(song.name) == version else { continue }
-                let names = song.artistNames.components(separatedBy: separators).map(normalize).filter { !$0.isEmpty }
-                guard artists.isEmpty || names.isEmpty || !artists.isDisjoint(with: names) else { continue }
-                let known = track.duration > 5 && song.duration > 5
-                let delta = known ? abs(track.duration - song.duration) : 11
-                if !known || delta <= 10 { matches.append((hit.mid, delta)) }
+                let sc = scoreCandidate(targetTitle: title, targetArtist: artist, targetDurSec: track.duration,
+                                        candTitle: song.name, candArtist: song.artistNames, candDurSec: song.duration)
+                if sc >= 0 { matches.append((hit.mid, sc)) }
             }
-            for hit in matches.sorted(by: { $0.delta < $1.delta }) {
+            for hit in matches.sorted(by: { $0.score > $1.score }) {
                 guard !Task.isCancelled, tried.count < 4 else { return nil }
                 guard tried.insert(hit.mid).inserted else { continue }
                 if let result = await qq.fetchLyrics(songmid: hit.mid), hasUsableLyrics(result) { return result }
@@ -290,56 +346,38 @@ enum FallbackLyricsService {
     }
 
     private static func matchQQ(title: String, artist: String, durationSec: TimeInterval) async -> LyricResponse? {
-        let keyword = artist.isEmpty ? title : "\(title) \(artist)"
-        guard var comps = URLComponents(string: "https://c.y.qq.com/soso/fcgi-bin/client_search_cp") else { return nil }
-        comps.queryItems = [
-            URLQueryItem(name: "w", value: keyword),
-            URLQueryItem(name: "p", value: "1"),
-            URLQueryItem(name: "n", value: "8"),
-            URLQueryItem(name: "format", value: "json"),
-        ]
-        guard let url = comps.url else { return nil }
-        var req = URLRequest(url: url, timeoutInterval: 5)
-        req.setValue("https://y.qq.com/", forHTTPHeaderField: "Referer")
-        req.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
-        guard let (data, _) = try? await URLSession.shared.data(for: req),
-              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let d = root["data"] as? [String: Any],
-              let song = d["song"] as? [String: Any],
-              let list = song["list"] as? [[String: Any]] else { return nil }
-
-        let targetTitle = normalize(title)
-        let targetArtist = normalize(artist)
         var bestMid: String?
         var bestScore = -1
-        for item in list {
-            guard let mid = item["songmid"] as? String, !mid.isEmpty else { continue }
-            let name = item["songname"] as? String ?? ""
-            let normName = normalize(name)
-            guard !normName.isEmpty else { continue }
-            let dur = item["interval"] as? Double ?? 0
-            if durationSec > 5 && dur > 5 && abs(dur - durationSec) > 10 { continue }
-
-            var score = 0
-            if normName == targetTitle { score += 50 }
-            else if normName.contains(targetTitle) || targetTitle.contains(normName) { score += 25 }
-            else { continue }
-
-            let singers = (item["singer"] as? [[String: Any]] ?? []).compactMap { $0["name"] as? String }.joined(separator: " ")
-            let normAr = normalize(singers)
-            if !targetArtist.isEmpty && !normAr.isEmpty,
-               normAr.contains(targetArtist) || targetArtist.contains(normAr) {
-                score += 30
+        for keyword in lyricSearchQueries(title: title, artist: artist).prefix(2) {
+            guard var comps = URLComponents(string: "https://c.y.qq.com/soso/fcgi-bin/client_search_cp") else { continue }
+            comps.queryItems = [
+                URLQueryItem(name: "w", value: keyword),
+                URLQueryItem(name: "p", value: "1"),
+                URLQueryItem(name: "n", value: "8"),
+                URLQueryItem(name: "format", value: "json"),
+            ]
+            guard let url = comps.url else { continue }
+            var req = URLRequest(url: url, timeoutInterval: 5)
+            req.setValue("https://y.qq.com/", forHTTPHeaderField: "Referer")
+            req.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
+            guard let (data, _) = try? await URLSession.shared.data(for: req),
+                  let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let d = root["data"] as? [String: Any],
+                  let song = d["song"] as? [String: Any],
+                  let list = song["list"] as? [[String: Any]] else { continue }
+            for item in list {
+                guard let mid = item["songmid"] as? String, !mid.isEmpty else { continue }
+                let name = item["songname"] as? String ?? ""
+                let dur = item["interval"] as? Double ?? 0
+                let singers = (item["singer"] as? [[String: Any]] ?? []).compactMap { $0["name"] as? String }.joined(separator: " / ")
+                let score = scoreCandidate(targetTitle: title, targetArtist: artist, targetDurSec: durationSec,
+                                           candTitle: name, candArtist: singers, candDurSec: dur)
+                if score > bestScore {
+                    bestScore = score
+                    bestMid = mid
+                }
             }
-            if durationSec > 5 && dur > 5 {
-                let diff = abs(dur - durationSec)
-                if diff <= 2 { score += 20 }
-                else if diff <= 5 { score += 10 }
-            }
-            if score > bestScore {
-                bestScore = score
-                bestMid = mid
-            }
+            if bestScore >= 70 { break }
         }
         guard let mid = bestMid else { return nil }
         return await QQMusicAuth.fetchPlayLyrics(songmid: mid)
@@ -372,55 +410,37 @@ enum FallbackLyricsService {
     }
 
     private static func matchNetease(title: String, artist: String, durationSec: TimeInterval, excludeID: Int) async -> LyricResponse? {
-        let keyword = artist.isEmpty ? title : "\(title) \(artist)"
-        guard var comps = URLComponents(string: "https://music.163.com/api/search/get/web") else { return nil }
-        comps.queryItems = [
-            URLQueryItem(name: "s", value: keyword),
-            URLQueryItem(name: "type", value: "1"),
-            URLQueryItem(name: "limit", value: "8"),
-            URLQueryItem(name: "offset", value: "0"),
-        ]
-        guard let url = comps.url else { return nil }
-        var req = URLRequest(url: url, timeoutInterval: 5)
-        req.setValue("https://music.163.com/", forHTTPHeaderField: "Referer")
-        req.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
-        guard let (data, _) = try? await URLSession.shared.data(for: req),
-              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let result = root["result"] as? [String: Any],
-              let songs = result["songs"] as? [[String: Any]] else { return nil }
-
-        let targetTitle = normalize(title)
-        let targetArtist = normalize(artist)
         var bestID: Int?
         var bestScore = -1
-
-        for song in songs {
-            guard let sid = song["id"] as? Int, sid > 0, sid != excludeID else { continue }
-            let name = song["name"] as? String ?? ""
-            let normName = normalize(name)
-            guard !normName.isEmpty else { continue }
-            let dur = (song["duration"] as? Double ?? 0) / 1000.0
-            if durationSec > 5 && dur > 5 && abs(dur - durationSec) > 10 { continue }
-
-            var score = 0
-            if normName == targetTitle { score += 50 }
-            else if normName.contains(targetTitle) || targetTitle.contains(normName) { score += 25 }
-            else { continue }
-
-            let artists = (song["artists"] as? [[String: Any]] ?? []).compactMap { $0["name"] as? String }.joined(separator: " ")
-            let normArtists = normalize(artists)
-            if !targetArtist.isEmpty && !normArtists.isEmpty {
-                if normArtists.contains(targetArtist) || targetArtist.contains(normArtists) { score += 30 }
+        for keyword in lyricSearchQueries(title: title, artist: artist).prefix(2) {
+            guard var comps = URLComponents(string: "https://music.163.com/api/search/get/web") else { continue }
+            comps.queryItems = [
+                URLQueryItem(name: "s", value: keyword),
+                URLQueryItem(name: "type", value: "1"),
+                URLQueryItem(name: "limit", value: "8"),
+                URLQueryItem(name: "offset", value: "0"),
+            ]
+            guard let url = comps.url else { continue }
+            var req = URLRequest(url: url, timeoutInterval: 5)
+            req.setValue("https://music.163.com/", forHTTPHeaderField: "Referer")
+            req.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
+            guard let (data, _) = try? await URLSession.shared.data(for: req),
+                  let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let result = root["result"] as? [String: Any],
+                  let songs = result["songs"] as? [[String: Any]] else { continue }
+            for song in songs {
+                guard let sid = song["id"] as? Int, sid > 0, sid != excludeID else { continue }
+                let name = song["name"] as? String ?? ""
+                let dur = (song["duration"] as? Double ?? 0) / 1000.0
+                let artists = (song["artists"] as? [[String: Any]] ?? []).compactMap { $0["name"] as? String }.joined(separator: " / ")
+                let score = scoreCandidate(targetTitle: title, targetArtist: artist, targetDurSec: durationSec,
+                                           candTitle: name, candArtist: artists, candDurSec: dur)
+                if score > bestScore {
+                    bestScore = score
+                    bestID = sid
+                }
             }
-            if durationSec > 5 && dur > 5 {
-                let diff = abs(dur - durationSec)
-                if diff <= 2 { score += 20 }
-                else if diff <= 5 { score += 10 }
-            }
-            if score > bestScore {
-                bestScore = score
-                bestID = sid
-            }
+            if bestScore >= 70 { break }
         }
 
         guard let matchedID = bestID else { return nil }
@@ -444,44 +464,45 @@ enum FallbackLyricsService {
     // MARK: - 2. Kugou Public Lyrics
 
     private static func matchKugou(title: String, artist: String, durationSec: TimeInterval) async -> LyricResponse? {
-        let keyword = artist.isEmpty ? title : "\(artist) - \(title)"
-        guard var comps = URLComponents(string: "https://lyrics.kugou.com/search") else { return nil }
-        var items = [
-            URLQueryItem(name: "ver", value: "1"),
-            URLQueryItem(name: "man", value: "yes"),
-            URLQueryItem(name: "client", value: "pc"),
-            URLQueryItem(name: "keyword", value: keyword),
-        ]
-        if durationSec > 5 {
-            items.append(URLQueryItem(name: "duration", value: String(Int(durationSec * 1000))))
+        for keyword in lyricSearchQueries(title: title, artist: artist).prefix(2) {
+            guard var comps = URLComponents(string: "https://lyrics.kugou.com/search") else { continue }
+            var items = [
+                URLQueryItem(name: "ver", value: "1"),
+                URLQueryItem(name: "man", value: "yes"),
+                URLQueryItem(name: "client", value: "pc"),
+                URLQueryItem(name: "keyword", value: keyword),
+            ]
+            if durationSec > 5 {
+                items.append(URLQueryItem(name: "duration", value: String(Int(durationSec * 1000))))
+            }
+            comps.queryItems = items
+            guard let url = comps.url,
+                  let (data, _) = try? await URLSession.shared.data(for: URLRequest(url: url, timeoutInterval: 5)),
+                  let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let candidates = root["candidates"] as? [[String: Any]],
+                  let first = candidates.first,
+                  let cid = first["id"] as? String, !cid.isEmpty,
+                  let accesskey = first["accesskey"] as? String, !accesskey.isEmpty else { continue }
+
+            guard var dlComps = URLComponents(string: "https://lyrics.kugou.com/download") else { continue }
+            dlComps.queryItems = [
+                URLQueryItem(name: "ver", value: "1"),
+                URLQueryItem(name: "client", value: "pc"),
+                URLQueryItem(name: "id", value: cid),
+                URLQueryItem(name: "accesskey", value: accesskey),
+                URLQueryItem(name: "fmt", value: "lrc"),
+                URLQueryItem(name: "charset", value: "utf8"),
+            ]
+            guard let dlURL = dlComps.url,
+                  let (dlData, _) = try? await URLSession.shared.data(for: URLRequest(url: dlURL, timeoutInterval: 5)),
+                  let dlRoot = try? JSONSerialization.jsonObject(with: dlData) as? [String: Any],
+                  let contentB64 = dlRoot["content"] as? String,
+                  let rawBytes = Data(base64Encoded: contentB64),
+                  let lrc = String(data: rawBytes, encoding: .utf8),
+                  !lrc.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
+            return decodeLRC(lrc)
         }
-        comps.queryItems = items
-        guard let url = comps.url,
-              let (data, _) = try? await URLSession.shared.data(for: URLRequest(url: url, timeoutInterval: 5)),
-              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let candidates = root["candidates"] as? [[String: Any]],
-              let first = candidates.first,
-              let cid = first["id"] as? String, !cid.isEmpty,
-              let accesskey = first["accesskey"] as? String, !accesskey.isEmpty else { return nil }
-
-        guard var dlComps = URLComponents(string: "https://lyrics.kugou.com/download") else { return nil }
-        dlComps.queryItems = [
-            URLQueryItem(name: "ver", value: "1"),
-            URLQueryItem(name: "client", value: "pc"),
-            URLQueryItem(name: "id", value: cid),
-            URLQueryItem(name: "accesskey", value: accesskey),
-            URLQueryItem(name: "fmt", value: "lrc"),
-            URLQueryItem(name: "charset", value: "utf8"),
-        ]
-        guard let dlURL = dlComps.url,
-              let (dlData, _) = try? await URLSession.shared.data(for: URLRequest(url: dlURL, timeoutInterval: 5)),
-              let dlRoot = try? JSONSerialization.jsonObject(with: dlData) as? [String: Any],
-              let contentB64 = dlRoot["content"] as? String,
-              let rawBytes = Data(base64Encoded: contentB64),
-              let lrc = String(data: rawBytes, encoding: .utf8),
-              !lrc.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
-
-        return decodeLRC(lrc)
+        return nil
     }
 
     // MARK: - 3. LRCLIB Public Lyrics

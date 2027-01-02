@@ -7,9 +7,13 @@ import UniformTypeIdentifiers
 struct SettingsSheet: View {
     var titleDisplayMode: NavigationBarItem.TitleDisplayMode = .automatic
     @SceneStorage("settings.navigation.v1") private var savedPath = Data()
+    @ObservedObject private var pluginManager = AntunesPluginManager.shared
 
     var body: some View {
         SettingsNavigation(titleDisplayMode: titleDisplayMode, savedPath: $savedPath)
+            .sheet(item: $pluginManager.activeModal) { modal in
+                AntunesPluginModalSheet(modal: modal)
+            }
     }
 }
 
@@ -117,6 +121,7 @@ fileprivate enum SettingsCategory: String, CaseIterable, Codable {
     case accounts = "账号管理"
     case playback = "播放与音效"
     case sources = "音源管理"
+    case plugins = "插件"
     case appearance = "主页外观与壁纸"
     case sections = "底栏与板块"
     case player = "播放器与歌单风格"
@@ -130,6 +135,7 @@ fileprivate enum SettingsCategory: String, CaseIterable, Codable {
         case .accounts: return ("person.crop.circle.fill", .blue)
         case .playback: return ("music.note", .pink)
         case .sources: return ("antenna.radiowaves.left.and.right", .orange)
+        case .plugins: return ("puzzlepiece.extension.fill", .purple)
         case .player: return ("play.fill", .red)
         case .appearance: return ("paintpalette.fill", .indigo)
         case .sections: return ("square.grid.2x2.fill", .blue)
@@ -167,9 +173,13 @@ fileprivate enum SettingsCategory: String, CaseIterable, Codable {
         case .sources: return [
             ("自定义音源", "脚本 导入")
         ]
+        case .plugins: return [
+            ("已安装插件", "插件 扩展 主题 .antunesplugin"),
+            ("安装插件", "导入插件 链接 文件")
+        ]
         case .player: return [
             ("动态封面", "播放器页面"),
-            ("Apple Music播放器", "AppleMusic 播放器风格 播放器页面"),
+            ("播放器风格", "默认 Apple Music AppleMusic 播放器页面"),
             ("副歌定位", "副歌 高潮 定位点 区域 进度条 播放器页面"),
             ("底部常用功能管理", "底部按钮 液态按钮 扁平化 播放器页面"),
             ("系统锁屏全屏封面", "锁屏全屏封面 锁屏封面 系统播放器"),
@@ -320,6 +330,7 @@ private struct SettingsHome: View {
                 Section {
                     link(.playback)
                     link(.sources)
+                    link(.plugins)
                 }
                 Section {
                     link(.appearance)
@@ -394,6 +405,7 @@ struct SettingsView: View {
     @State private var playbackSourcesInfoPresented = false
     @ObservedObject private var playbackSources = PlaybackSources.shared
     @ObservedObject private var customSources = CustomSourceStore.shared
+    @ObservedObject private var pluginManager = AntunesPluginManager.shared
     private var playbackSourceMode: Binding<String> {
         Binding(
             get: { playbackSources.mode.rawValue },
@@ -1143,13 +1155,23 @@ struct SettingsView: View {
             case .playback:
                 playbackSection
                 effectsSection
+                PluginSettingsSlotSection(slot: .settingsPlayback)
             case .sources: CustomSourcesSection(presentation: customSourcesPresentation)
-            case .player: playerSection
-            case .appearance: appearanceSection
-            case .sections: navigationSections
-            case .general: generalSection
+            case .plugins: PluginsSettingsSection()
+            case .player:
+                playerSection
+                PluginSettingsSlotSection(slot: .settingsPlayer)
+            case .appearance:
+                appearanceSection
+                PluginSettingsSlotSection(slot: .settingsAppearance)
+            case .sections:
+                navigationSections
+                PluginSettingsSlotSection(slot: .settingsSections)
+            case .general:
+                generalSection
+                PluginSettingsSlotSection(slot: .settingsGeneral)
             case .accounts: accountSections
-            case .storage, .about: EmptyView() // 首页直接进入现有详情页
+            case .storage, .about: EmptyView() // 首页直接进入现有详情页；关于页硬编码锁定不挂载插件
             }
             #else
             if isSearchingSettings && !hasAnyMatchingSection {
@@ -1802,12 +1824,12 @@ struct SettingsView: View {
         HStack {
             VStack(alignment: .leading, spacing: 2) {
                 Text("底部常用功能管理")
-                Text("仅作用于默认播放器，Apple Music播放器保持原生布局")
+                Text("当前作用于 \(settings.activePlayerStyleDisplayName)")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
             Spacer()
-            Text("\(settings.playerBottomActions.count) 个")
+            Text("\(settings.activePlayerBottomActions.count) 个")
                 .foregroundStyle(.secondary)
         }
     }
@@ -1828,15 +1850,14 @@ struct SettingsView: View {
                     .id("动态封面")
                 }
                 if matchesSearch("播放器", "播放器页面") || matchesAppleMusicPlayerRow {
-                    Toggle(isOn: $settings.appleMusicPlayerEnabled) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Apple Music播放器")
-                            Text("开启后将播放页替换为 Apple Music 风格播放器，关闭则保留默认播放器")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                    Picker("播放器风格", selection: $settings.playerStyleID) {
+                        Text("默认").tag("default")
+                        Text("Apple Music").tag("appleMusic")
+                        ForEach(pluginManager.playerStyles) { style in
+                            Text("\(style.name)（插件）").tag(style.id)
                         }
                     }
-                    .id("Apple Music播放器")
+                    .id("播放器风格")
                 }
                 if matchesSearch("播放器", "播放器页面") || matchesChorusPositioningRow {
                     Picker("副歌定位", selection: $settings.chorusDisplayMode) {

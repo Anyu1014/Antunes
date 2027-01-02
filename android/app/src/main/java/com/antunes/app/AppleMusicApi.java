@@ -2,6 +2,7 @@ package com.antunes.app;
 
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.net.Uri;
 import android.util.Base64;
 import java.io.BufferedReader;
 import java.io.IOException;
@@ -10,7 +11,6 @@ import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
-import java.net.URLDecoder;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -39,7 +39,7 @@ final class AppleMusicApi {
     static final String BASE_URL = "https://amp-api.music.apple.com";
     static final String EDGE_BASE_URL = "https://amp-api-edge.music.apple.com";
     static final String WEB_LOGIN_URL = "https://music.apple.com/";
-    static final String WEB_UA = "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/127.0.0.0 Mobile Safari/537.36";
+    static final String WEB_UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.6 Safari/605.1.15";
     static final String FALLBACK_AVATAR = "https://is1-ssl.mzstatic.com/image/thumb/Purple221/v4/ef/cf/1e/efcf1ef2-c20a-0363-c9eb-4f1de6bad7ec/musicValkyrie-0-0-1x_U007epad-0-1-0-85-220.png/512x512bb.jpg";
 
     private static final String FALLBACK_DEV_TOKEN = "eyJ0eXAiOiJKV1QiLCJhbGciOiJFUzI1NiIsImtpZCI6IldlYlBsYXlLaWQifQ.eyJpc3MiOiJBTVBXZWJQbGF5IiwiaWF0IjoxNzk2MTY0Mzc4LCJleHAiOjE4MDIyMTIzNzgsInJvb3RfaHR0cHNfb3JpZ2luIjpbImFwcGxlLmNvbSJdfQ.ZGvTwzo5y9urc1EO5ZC6RXtMNVwvVW7M9VC76YnRKir4C6jz5D_ZCY5xbRY8cRxDWL6TfNNtdYQtXbHYJM8o3w";
@@ -49,12 +49,18 @@ final class AppleMusicApi {
     private static final String KEY_DEV_TOKEN = "dev_token";
 
     private static final Pattern BUNDLE_PATH_RE = Pattern.compile("/assets/index~[A-Za-z0-9_-]+\\.js");
-    private static final Pattern DEV_JWT_RE = Pattern.compile("\\$a=\"(eyJ[A-Za-z0-9_-]+\\.eyJ[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+)\"");
+    private static final Pattern[] DEV_JWT_PATTERNS = new Pattern[]{
+        Pattern.compile("\\$a=\"(eyJ[A-Za-z0-9_-]+\\.eyJ[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+)\""),
+        Pattern.compile("const\\s+[A-Za-z0-9_$]+\\s*=\\s*\"(eyJ[A-Za-z0-9_-]+\\.eyJ[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+)\""),
+        Pattern.compile("\"(eyJ[A-Za-z0-9_-]+\\.eyJ[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+)\"")
+    };
     private static final Pattern P_TAG_RE = Pattern.compile("<p\\b([^>]*)>([\\s\\S]*?)</p>");
     private static final Pattern SPAN_TAG_RE = Pattern.compile("<span\\b([^>]*)>([\\s\\S]*?)</span>");
 
     private final Context appContext;
     private final Map<String, String> storefrontCache = new ConcurrentHashMap<>();
+    private final Map<String, String[]> chineseMetaCache = new ConcurrentHashMap<>();
+    private static final String[] NO_CHINESE_META = new String[]{"", ""};
     private volatile long edgeDownUntil = 0L;
     private volatile String devTokenOverride = null;
 
@@ -68,8 +74,14 @@ final class AppleMusicApi {
         for (String part : trimmed.split(";")) {
             String kv = part.trim();
             if (kv.toLowerCase(Locale.US).startsWith("media-user-token=")) {
-                String raw = kv.substring("media-user-token=".length());
-                try { return URLDecoder.decode(raw, "UTF-8"); } catch (Exception e) { return raw; }
+                String raw = kv.substring("media-user-token=".length()).trim();
+                if (raw.length() >= 2 && raw.startsWith("\"") && raw.endsWith("\"")) {
+                    raw = raw.substring(1, raw.length() - 1).trim();
+                }
+                // Use Uri.decode (RFC 3986 percent-decoding) instead of URLDecoder.decode,
+                // because URLDecoder converts '+' in Base64 tokens into spaces, causing HTTP 403.
+                String decoded = raw.indexOf('%') >= 0 ? Uri.decode(raw) : raw;
+                return decoded == null ? raw : decoded.trim();
             }
         }
         if (!trimmed.contains("=") && !trimmed.contains(";") && trimmed.length() >= 40) {
@@ -126,14 +138,16 @@ final class AppleMusicApi {
             Matcher bm = BUNDLE_PATH_RE.matcher(home.body);
             if (!bm.find()) return existing;
             HttpResult bundle = httpRequest("https://music.apple.com" + bm.group(0), "GET", null, h, 15_000);
-            Matcher tm = DEV_JWT_RE.matcher(bundle.body);
-            if (tm.find()) {
-                String tok = tm.group(1);
-                if (looksLikeJwt(tok)) {
-                    devTokenOverride = tok;
-                    appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                        .edit().putString(KEY_DEV_TOKEN, tok).apply();
-                    return tok;
+            for (Pattern p : DEV_JWT_PATTERNS) {
+                Matcher tm = p.matcher(bundle.body);
+                if (tm.find()) {
+                    String tok = tm.group(1);
+                    if (looksLikeJwt(tok)) {
+                        devTokenOverride = tok;
+                        appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                            .edit().putString(KEY_DEV_TOKEN, tok).apply();
+                        return tok;
+                    }
                 }
             }
         } catch (Exception ignored) {
@@ -177,9 +191,10 @@ final class AppleMusicApi {
             payload = body.toString().getBytes(StandardCharsets.UTF_8);
         }
         HttpResult res = httpRequest(urlSb.toString(), method, payload, headers, 18_000);
-        if (res.status == 401 && allowRefresh) {
+        if ((res.status == 401 || res.status == 403) && allowRefresh) {
+            String oldDev = currentDevToken(creds);
             String renewed = refreshDevToken(true);
-            if (!renewed.isEmpty()) {
+            if (!renewed.isEmpty() && (!renewed.equals(oldDev) || res.status == 401)) {
                 devTokenOverride = renewed;
                 return requestJson(path, method, query, body, creds, useEdge, false);
             }
@@ -309,7 +324,7 @@ final class AppleMusicApi {
     private JSONObject fetchCommerceJson(String url, Map<String, String> creds) {
         try {
             Map<String, String> h = new HashMap<>();
-            h.put("Origin", "https://music.apple.com/");
+            h.put("Origin", "https://music.apple.com");
             h.put("Referer", "https://music.apple.com/");
             h.put("Accept", "application/json");
             h.put("User-Agent", WEB_UA);
@@ -950,22 +965,46 @@ final class AppleMusicApi {
     }
 
     JSONObject fetchArtistDetail(String artistId, Map<String, String> creds) throws Exception {
+        return fetchArtistDetail(artistId, "", creds);
+    }
+
+    JSONObject fetchArtistDetail(String artistId, String fallbackName, Map<String, String> creds) throws Exception {
         String sf = storefront(creds);
-        String catId = artistId;
-        if (artistId != null && artistId.startsWith("r.")) {
+        String catId = artistId == null ? "" : artistId.trim();
+        if (catId.startsWith("r.")) {
             Map<String, String> lq = new HashMap<>();
             lq.put("include", "catalog");
-            JSONObject lib = requestJson("/v1/me/library/artists/" + artistId, "GET", lq, null, creds, false, true);
+            JSONObject lib = requestJson("/v1/me/library/artists/" + catId, "GET", lq, null, creds, false, true);
             JSONArray ld = lib.optJSONArray("data");
             if (ld != null && ld.length() > 0) {
                 JSONObject rel = ld.optJSONObject(0).optJSONObject("relationships");
                 JSONArray cd = (rel != null && rel.optJSONObject("catalog") != null) ? rel.optJSONObject("catalog").optJSONArray("data") : null;
-                if (cd != null && cd.length() > 0) catId = cd.optJSONObject(0).optString("id", artistId);
+                if (cd != null && cd.length() > 0) catId = cd.optJSONObject(0).optString("id", catId);
             }
+        }
+        boolean looksCatalog = catId.matches("\\d+") && Long.parseLong(catId) < 7_000_000_000L;
+        if (!looksCatalog && fallbackName != null && !fallbackName.trim().isEmpty()) {
+            String resolved = resolveCatalogArtistId(fallbackName.trim(), creds);
+            if (!resolved.isEmpty()) catId = resolved;
         }
         Map<String, String> q = new HashMap<>();
         q.put("views", "top-songs,featured-albums,full-albums,singles");
-        JSONObject json = requestJson("/v1/catalog/" + sf + "/artists/" + catId, "GET", q, null, creds, false, true);
+        JSONObject json;
+        try {
+            json = requestJson("/v1/catalog/" + sf + "/artists/" + catId, "GET", q, null, creds, false, true);
+        } catch (Exception e) {
+            if (fallbackName != null && !fallbackName.trim().isEmpty()) {
+                String resolved = resolveCatalogArtistId(fallbackName.trim(), creds);
+                if (!resolved.isEmpty() && !resolved.equals(catId)) {
+                    catId = resolved;
+                    json = requestJson("/v1/catalog/" + sf + "/artists/" + catId, "GET", q, null, creds, false, true);
+                } else {
+                    throw e;
+                }
+            } else {
+                throw e;
+            }
+        }
         JSONArray data = json.optJSONArray("data");
         if (data == null || data.length() == 0) throw new IOException(I18n.t("未能读取该 Apple Music 歌手", "Failed to load Apple Music artist."));
         JSONObject first = data.optJSONObject(0);
@@ -973,13 +1012,17 @@ final class AppleMusicApi {
         JSONObject views = first.optJSONObject("views");
         JSONArray tracks = new JSONArray();
         JSONArray albums = new JSONArray();
+        Set<String> seenSongs = new HashSet<>();
+        Set<String> seen = new HashSet<>();
+        String nextSongsPath = "";
         if (views != null) {
-            JSONArray songRows = views.optJSONObject("top-songs") != null ? views.optJSONObject("top-songs").optJSONArray("data") : null;
+            JSONObject topObj = views.optJSONObject("top-songs");
+            JSONArray songRows = topObj != null ? topObj.optJSONArray("data") : null;
             for (int i = 0; songRows != null && i < songRows.length(); i++) {
                 JSONObject s = parseSong(songRows.optJSONObject(i), null);
-                if (s != null) tracks.put(s);
+                if (s != null && seenSongs.add(s.optString("appleMusicId", s.optString("id")))) tracks.put(s);
             }
-            Set<String> seen = new HashSet<>();
+            nextSongsPath = topObj != null ? topObj.optString("next", "") : "";
             for (String key : new String[]{"featured-albums", "full-albums", "singles"}) {
                 JSONArray albRows = views.optJSONObject(key) != null ? views.optJSONObject(key).optJSONArray("data") : null;
                 for (int i = 0; albRows != null && i < albRows.length(); i++) {
@@ -988,10 +1031,95 @@ final class AppleMusicApi {
                 }
             }
         }
+        for (int p = 0; p < 4 && !nextSongsPath.isEmpty() && tracks.length() < 50; p++) {
+            try {
+                JSONObject page = requestJson(nextSongsPath, "GET", null, null, creds, false, true);
+                JSONArray rows = page.optJSONArray("data");
+                if (rows == null || rows.length() == 0) break;
+                for (int i = 0; i < rows.length(); i++) {
+                    JSONObject s = parseSong(rows.optJSONObject(i), null);
+                    if (s != null && seenSongs.add(s.optString("appleMusicId", s.optString("id")))) tracks.put(s);
+                }
+                nextSongsPath = page.optString("next", "");
+            } catch (Exception ignored) { break; }
+        }
+        if (tracks.length() <= 10) {
+            try {
+                Map<String, String> tq = new HashMap<>();
+                tq.put("limit", "30");
+                JSONObject page = requestJson("/v1/catalog/" + sf + "/artists/" + catId + "/view/top-songs", "GET", tq, null, creds, false, true);
+                JSONArray rows = page.optJSONArray("data");
+                for (int i = 0; rows != null && i < rows.length(); i++) {
+                    JSONObject s = parseSong(rows.optJSONObject(i), null);
+                    if (s != null && seenSongs.add(s.optString("appleMusicId", s.optString("id")))) tracks.put(s);
+                }
+            } catch (Exception ignored) {}
+        }
+        String nextAlbumsPath = "/v1/catalog/" + sf + "/artists/" + catId + "/relationships/albums?limit=100";
+        for (int p = 0; p < 2 && !nextAlbumsPath.isEmpty(); p++) {
+            try {
+                JSONObject page = requestJson(nextAlbumsPath, "GET", null, null, creds, false, true);
+                JSONArray rows = page.optJSONArray("data");
+                if (rows == null || rows.length() == 0) break;
+                for (int i = 0; i < rows.length(); i++) {
+                    JSONObject alb = parseAlbum(rows.optJSONObject(i));
+                    if (alb != null && seen.add(alb.optString("id"))) albums.put(alb);
+                }
+                nextAlbumsPath = page.optString("next", "");
+            } catch (Exception ignored) { break; }
+        }
         return new JSONObject()
             .put("artist", artist != null ? artist : new JSONObject().put("id", catId))
             .put("tracks", tracks)
             .put("albums", albums);
+    }
+
+    private String resolveCatalogArtistId(String name, Map<String, String> creds) {
+        try {
+            JSONObject bundle = search(name, 5, 0, creds);
+            JSONArray artists = bundle != null ? bundle.optJSONArray("artists") : null;
+            if (artists != null && artists.length() > 0 && artists.optJSONObject(0) != null) {
+                return artists.optJSONObject(0).optString("id", "");
+            }
+        } catch (Exception ignored) {}
+        return "";
+    }
+
+    /** 隐藏式查询 Apple Music 中文目录（cn / tw / hk），仅用于后台借源与歌词匹配，不改动界面展示。 */
+    String[] fetchChineseMetadata(String catalogId, Map<String, String> creds) {
+        if (catalogId == null) return null;
+        String cid = catalogId.trim();
+        if (cid.isEmpty() || cid.startsWith("i.")) return null;
+        String[] cached = chineseMetaCache.get(cid);
+        if (cached != null) return cached[0].isEmpty() ? null : cached;
+        String[][] targets = new String[][]{
+            {"cn", "zh-Hans-CN"},
+            {"tw", "zh-Hant-TW"},
+            {"hk", "zh-Hant-HK"}
+        };
+        String[] resolved = NO_CHINESE_META;
+        for (String[] t : targets) {
+            try {
+                Map<String, String> q = new HashMap<>();
+                q.put("l", t[1]);
+                JSONObject json = requestJson("/v1/catalog/" + t[0] + "/songs/" + cid, "GET", q, null, creds, false, true);
+                JSONArray data = json.optJSONArray("data");
+                if (data == null || data.length() == 0) continue;
+                JSONObject attrs = data.optJSONObject(0) != null ? data.optJSONObject(0).optJSONObject("attributes") : null;
+                if (attrs == null) continue;
+                String rawName = attrs.optString("name", "").trim();
+                if (!rawName.isEmpty() && PlaybackSources.hasCJKText(rawName)) {
+                    String zhTitle = PlaybackSources.toSimplifiedText(rawName).trim();
+                    String rawArtist = attrs.optString("artistName", "").trim();
+                    String zhArtist = PlaybackSources.hasCJKText(rawArtist) ? PlaybackSources.toSimplifiedText(rawArtist).trim() : rawArtist;
+                    resolved = new String[]{zhTitle, zhArtist};
+                    break;
+                }
+            } catch (Exception ignored) {}
+        }
+        if (chineseMetaCache.size() >= 512) chineseMetaCache.clear();
+        chineseMetaCache.put(cid, resolved);
+        return resolved[0].isEmpty() ? null : resolved;
     }
 
     JSONObject search(String keyword, int limit, int offset, Map<String, String> creds) throws Exception {
@@ -1177,7 +1305,7 @@ final class AppleMusicApi {
                 artists.put(new JSONObject().put("id", String.valueOf(stableId("am-ar-" + artistName))).put("name", artistName).put("platform", "applemusic"));
             }
 
-            String cover = artworkUrl(attrs.optJSONObject("artwork"), 600);
+            String cover = artworkUrl(attrs.optJSONObject("artwork"), 2000);
             if (cover.isEmpty() && albumOverride != null) cover = albumOverride.optString("coverUrl", "");
             String albumName = attrs.optString("albumName", albumOverride != null ? albumOverride.optString("name", "") : "");
             String albumId = albumOverride != null ? albumOverride.optString("id", "") : "";
@@ -1218,7 +1346,7 @@ final class AppleMusicApi {
                 .put("id", pid)
                 .put("platform", "applemusic")
                 .put("name", name)
-                .put("coverUrl", artworkUrl(attrs.optJSONObject("artwork"), 600))
+                .put("coverUrl", artworkUrl(attrs.optJSONObject("artwork"), 2000))
                 .put("description", desc)
                 .put("creatorName", attrs.optString("curatorName", "Apple Music"))
                 .put("trackCount", 0)
@@ -1240,7 +1368,7 @@ final class AppleMusicApi {
                 .put("id", aid)
                 .put("platform", "applemusic")
                 .put("name", name)
-                .put("coverUrl", artworkUrl(attrs.optJSONObject("artwork"), 600))
+                .put("coverUrl", artworkUrl(attrs.optJSONObject("artwork"), 2000))
                 .put("artist", new JSONObject().put("name", attrs.optString("artistName", "")))
                 .put("trackCount", attrs.optInt("trackCount", 0));
         } catch (Exception e) {
@@ -1260,7 +1388,7 @@ final class AppleMusicApi {
                 .put("id", id)
                 .put("platform", "applemusic")
                 .put("name", name)
-                .put("coverUrl", artworkUrl(attrs.optJSONObject("artwork"), 400));
+                .put("coverUrl", artworkUrl(attrs.optJSONObject("artwork"), 2000));
         } catch (Exception e) {
             return null;
         }
@@ -1270,8 +1398,22 @@ final class AppleMusicApi {
         if (artwork == null) return "";
         String url = artwork.optString("url", "");
         if (url.isEmpty()) return "";
-        url = url.replace("{w}", String.valueOf(size))
-            .replace("{h}", String.valueOf(size))
+        int origW = artwork.optInt("width", 0);
+        int origH = artwork.optInt("height", 0);
+        int targetW = size, targetH = size;
+        if (origW > 0 && origH > 0) {
+            int maxSide = Math.max(origW, origH);
+            if (maxSide > size) {
+                double scale = (double) size / (double) maxSide;
+                targetW = Math.max(1, (int) Math.round(origW * scale));
+                targetH = Math.max(1, (int) Math.round(origH * scale));
+            } else {
+                targetW = origW;
+                targetH = origH;
+            }
+        }
+        url = url.replace("{w}", String.valueOf(targetW))
+            .replace("{h}", String.valueOf(targetH))
             .replace("{f}", "jpg");
         if (url.startsWith("//")) url = "https:" + url;
         return url;

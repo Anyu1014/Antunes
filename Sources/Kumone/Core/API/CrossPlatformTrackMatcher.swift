@@ -110,12 +110,14 @@ enum CrossPlatformTrackMatcher {
         var blocked = false
         var ranked: [(track: Track, score: Int)] = []
         for item in candidates {
-            guard mainTitle(item.name) == title else { continue }
+            let titleOK = mainTitle(item.name) == title || PlaybackTrackMatch.sameTitle(source.name, item.name)
+            guard titleOK else { continue }
             // 避免原曲与伴奏/Live/Remix 混淆
             let itemEdition = edition(item)
             if !sourceEdition.isEmpty && !itemEdition.isEmpty && sourceEdition != itemEdition { continue }
             let other = artists(item)
             let shared = !names.isDisjoint(with: other)
+                || PlaybackTrackMatch.matches(source, item, allowCrossScriptArtist: false)
             if !names.isEmpty && !other.isEmpty && !shared { continue }
             let delta = source.durationMS > 0 && item.durationMS > 0 ? abs(source.durationMS - item.durationMS) : 0
             if delta > 10_000 { continue }

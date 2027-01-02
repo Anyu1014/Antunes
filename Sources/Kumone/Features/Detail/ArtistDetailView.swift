@@ -641,13 +641,20 @@ struct ArtistPlatformSwitchMenu: View {
         guard !trimmed.isEmpty else { return }
         switching = true
         defer { switching = false }
-        let normalizedTarget = trimmed.lowercased()
+        let queries = [trimmed] + PlaybackTrackMatch.artistAliasCandidates(for: trimmed)
+        let normalizedTargets = Set(queries.map { PlaybackTrackMatch.key($0) })
 
         switch target {
         case .qq:
-            let hits = await QQMusicAuth.shared.searchArtists(query: trimmed, limit: 10)
-            let picked = hits.first { $0.name.lowercased() == normalizedTarget && !$0.mid.isEmpty }
-                ?? hits.first { !$0.mid.isEmpty }
+            var picked: QQMusicAuth.ArtistSummary?
+            for q in queries {
+                let hits = await QQMusicAuth.shared.searchArtists(query: q, limit: 10)
+                if let hit = hits.first(where: { normalizedTargets.contains(PlaybackTrackMatch.key($0.name)) && !$0.mid.isEmpty })
+                    ?? hits.first(where: { !$0.mid.isEmpty }) {
+                    picked = hit
+                    break
+                }
+            }
             guard let picked else {
                 ToastCenter.shared.show("在\(target.displayName)未找到歌手「\(trimmed)」")
                 return
@@ -656,9 +663,15 @@ struct ArtistPlatformSwitchMenu: View {
 
         case .netease:
             do {
-                let res = try await MusicAPI.search(trimmed, type: .artists, limit: 10, useActivePlatform: false)
-                let hits = res.artists ?? []
-                let picked = hits.first { $0.name.lowercased() == normalizedTarget } ?? hits.first
+                var picked: ArtistSummary?
+                for q in queries {
+                    let res = try await MusicAPI.search(q, type: .artists, limit: 10, useActivePlatform: false)
+                    let hits = res.artists ?? []
+                    if let hit = hits.first(where: { normalizedTargets.contains(PlaybackTrackMatch.key($0.name)) }) ?? hits.first {
+                        picked = hit
+                        break
+                    }
+                }
                 guard let picked else {
                     ToastCenter.shared.show("在\(target.displayName)未找到歌手「\(trimmed)」")
                     return
@@ -670,9 +683,15 @@ struct ArtistPlatformSwitchMenu: View {
 
         case .qishui, .kugou, .bodian, .spotify, .appleMusic:
             do {
-                let res = try await ExtraPlatformRouter.shared.search(trimmed, type: .artists, limit: 10, offset: 0, platform: target)
-                let hits = res.artists ?? []
-                let picked = hits.first { $0.name.lowercased() == normalizedTarget } ?? hits.first
+                var picked: ArtistSummary?
+                for q in queries {
+                    let res = try await ExtraPlatformRouter.shared.search(q, type: .artists, limit: 10, offset: 0, platform: target)
+                    let hits = res.artists ?? []
+                    if let hit = hits.first(where: { normalizedTargets.contains(PlaybackTrackMatch.key($0.name)) }) ?? hits.first {
+                        picked = hit
+                        break
+                    }
+                }
                 guard let picked else {
                     ToastCenter.shared.show("在\(target.displayName)未找到歌手「\(trimmed)」")
                     return

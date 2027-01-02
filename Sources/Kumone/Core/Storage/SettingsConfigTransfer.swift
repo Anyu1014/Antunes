@@ -181,6 +181,7 @@ enum SettingsConfigTransfer {
         map["appleMusicPlayerEnabled"] = .bool(s.appleMusicPlayerEnabled)
         map["chorusDisplayMode"] = .string(s.chorusDisplayMode.rawValue)
         map["playerBottomActions"] = .strings(s.playerBottomActions.map(\.rawValue))
+        map["appleMusicBottomActions"] = .strings(s.appleMusicBottomActions.map(\.rawValue))
         map["playerBottomLiquidButtons"] = .bool(s.playerBottomLiquidButtons)
         map["lockScreenArtworkEnabled"] = .bool(s.lockScreenArtworkEnabled)
         map["systemPlayerLyricsEnabled"] = .bool(s.systemPlayerLyricsEnabled)
@@ -268,7 +269,7 @@ enum SettingsConfigTransfer {
         // Playback & Audio
         applyString("playbackSource") { raw in
             if let mode = PlaybackSources.Mode(rawValue: raw) {
-                PlaybackSources.shared.setImportedDefaultMode(mode)
+                PlaybackSources.shared.setMode(mode)
             }
         }
         applyString("audioQuality") { if let q = AudioQuality(rawValue: $0) { s.audioQuality = q } }
@@ -370,6 +371,10 @@ enum SettingsConfigTransfer {
         applyString("chorusDisplayMode") { if let c = ChorusDisplayMode(rawValue: $0) { s.chorusDisplayMode = c } }
         if let actions = m["playerBottomActions"]?.stringsValue {
             s.playerBottomActions = PlayerBottomAction.normalize(actions)
+            applied += 1
+        }
+        if let amActions = m["appleMusicBottomActions"]?.stringsValue {
+            s.appleMusicBottomActions = PlayerBottomAction.normalize(amActions, defaultOrder: PlayerBottomAction.appleMusicDefaultOrder)
             applied += 1
         }
         applyBool("playerBottomLiquidButtons") { s.playerBottomLiquidButtons = $0 }

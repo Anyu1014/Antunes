@@ -162,7 +162,7 @@ struct ExploreView: View {
     @EnvironmentObject private var account: AccountStore
     @AppStorage(HomeFeedBlock.blocksKey) private var homeFeedBlocks = ""
     @AppStorage(HomeFeedBlock.orderKey) private var homeFeedOrder = HomeFeedBlock.defaultOrder
-    @State private var selectedPlatform: MusicPlatform?
+    @ObservedObject private var selection = DiscoveryPlatformSelectionStore.shared
 
     private var enabledPlatforms: [MusicPlatform] {
         HomeFeedBlock.enabledPlatforms(
@@ -175,8 +175,8 @@ struct ExploreView: View {
     var body: some View {
         let platforms = enabledPlatforms
         let platform: MusicPlatform = {
-            if let selectedPlatform, platforms.contains(selectedPlatform) {
-                return selectedPlatform
+            if let selected = selection.explorePlatform, platforms.contains(selected) {
+                return selected
             }
             if platforms.contains(account.activePlatform) {
                 return account.activePlatform
@@ -197,7 +197,7 @@ struct ExploreView: View {
         }
         .id(platform)
         let tabs = DiscoveryPlatformTabs(platforms: platforms, selected: platform, label: "精选与探索平台") {
-            selectedPlatform = $0
+            selection.explorePlatform = $0
         }
         Group {
             if isIOS26 {

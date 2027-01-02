@@ -50,19 +50,32 @@ final class PlaybackSources {
     }
 
     Mode mode() {
+        String unified = prefs.getString("unified.mode.v1", null);
+        if (unified != null) {
+            return parseMode(unified);
+        }
+        // 平滑迁移历史分账号配置到唯一全局配置。
         String current = scope();
         String fallback = prefs.getString("default.mode.v1", "path");
-        return parseMode(selection().optString(current.isEmpty() ? "default" : current, fallback));
+        Mode migrated = parseMode(selection().optString(current.isEmpty() ? "default" : current, fallback));
+        prefs.edit().putString("unified.mode.v1", migrated.name().toLowerCase(Locale.ROOT)).apply();
+        return migrated;
     }
     void setOptions(JSONObject input) throws Exception {
-        JSONObject map = selection();
-        String current = scope();
-        map.put(current.isEmpty() ? "default" : current, parseMode(input.getString("mode")).name().toLowerCase(Locale.ROOT));
-        prefs.edit().putString("selection.v3", map.toString()).apply();
+        String normalized = parseMode(input.getString("mode")).name().toLowerCase(Locale.ROOT);
+        prefs.edit()
+            .putString("unified.mode.v1", normalized)
+            .remove("selection.v3")
+            .remove("default.mode.v1")
+            .apply();
     }
     void setImportedDefaultMode(String raw) {
         String normalized = parseMode(raw).name().toLowerCase(Locale.ROOT);
-        prefs.edit().putString("default.mode.v1", normalized).remove("selection.v3").apply();
+        prefs.edit()
+            .putString("unified.mode.v1", normalized)
+            .remove("selection.v3")
+            .remove("default.mode.v1")
+            .apply();
     }
 
     /// 旧持久化值（automatic / auto / 空）表示「旧的自动模式」，迁移为路径优先；未知值也按路径优先。
@@ -145,22 +158,42 @@ final class PlaybackSources {
                                              long session, MusicApi api, QQMusicAuth qqAuth, ExtraPlatformAuth extraAuth,
                                              boolean exactLevel) {
         if (track.has("pc")) return null;
-        var artists = artistNames(track);
+        JSONObject matchTrack = ("applemusic".equals(original) || "spotify".equals(original))
+            ? extraAuth.resolveMatchingTrack(track) : track;
+        var artists = artistNames(matchTrack);
         if (artists.isEmpty()) return null;
         var accounts = rankedAccounts(mode == Mode.ACCOUNTS ? active : original, api, qqAuth, extraAuth);
-        String baseQuery = track.optString("name") + " " + artists.get(0);
-        AccountStream strictHit = resolveAccountAudioPass(track, mode, quality, session, api, qqAuth, extraAuth, exactLevel, accounts, baseQuery, false);
+        String rawTitle = matchTrack.optString("name", "").trim();
+        String cnAlias = preferredChineseAlias(artists.get(0));
+        String targetArtist = cnAlias != null ? cnAlias : artists.get(0);
+        String baseQuery = rawTitle + " " + targetArtist;
+        AccountStream strictHit = resolveAccountAudioPass(matchTrack, mode, quality, session, api, qqAuth, extraAuth, exactLevel, accounts, baseQuery, false);
         if (strictHit != null) return strictHit;
+        if (!hasCJK(rawTitle) && (rawTitle.contains("-") || rawTitle.contains("_"))) {
+            String compact = pinyinKey(rawTitle);
+            if (compact.length() >= 4) {
+                AccountStream pyHit = resolveAccountAudioPass(matchTrack, mode, quality, session, api, qqAuth, extraAuth, exactLevel, accounts, compact + " " + targetArtist, false);
+                if (pyHit != null) return pyHit;
+            }
+        }
+        if (cnAlias != null) {
+            String rawQuery = rawTitle + " " + artists.get(0);
+            AccountStream rawHit = resolveAccountAudioPass(matchTrack, mode, quality, session, api, qqAuth, extraAuth, exactLevel, accounts, rawQuery, false);
+            if (rawHit != null) return rawHit;
+        }
         if ("spotify".equals(original) || "applemusic".equals(original)) {
-            String title = track.optString("name", "").trim();
-            JSONObject alObj = track.optJSONObject("album");
+            if (!hasCJK(rawTitle)) {
+                AccountStream enHit = resolveAccountAudioPass(matchTrack, mode, quality, session, api, qqAuth, extraAuth, exactLevel, accounts, baseQuery, true);
+                if (enHit != null) return enHit;
+            }
+            JSONObject alObj = matchTrack.optJSONObject("album");
             String albumName = alObj != null ? alObj.optString("name", "").trim() : "";
-            if (!albumName.isEmpty() && !key(albumName).equals(key(title))) {
-                AccountStream hit = resolveAccountAudioPass(track, mode, quality, session, api, qqAuth, extraAuth, exactLevel, accounts, title + " " + albumName, true);
+            if (!albumName.isEmpty() && !key(albumName).equals(key(rawTitle))) {
+                AccountStream hit = resolveAccountAudioPass(matchTrack, mode, quality, session, api, qqAuth, extraAuth, exactLevel, accounts, rawTitle + " " + albumName, true);
                 if (hit != null) return hit;
             }
-            if (!title.isEmpty()) {
-                return resolveAccountAudioPass(track, mode, quality, session, api, qqAuth, extraAuth, exactLevel, accounts, title, true);
+            if (!rawTitle.isEmpty()) {
+                return resolveAccountAudioPass(matchTrack, mode, quality, session, api, qqAuth, extraAuth, exactLevel, accounts, rawTitle, true);
             }
         }
         return null;
@@ -290,22 +323,49 @@ final class PlaybackSources {
         String title = key(original.optString("name"));
         if (title.isEmpty()) return false;
         if (candidate.has("pc") || candidate.optBoolean("noCopyright")) return false;
-        if (!sameTitle(original.optString("name"), candidate.optString("name"))) return false;
+        String origName = original.optString("name");
+        String candName = candidate.optString("name");
+        if (!sameTitle(origName, candName)) return false;
         var wanted = artistNames(original);
         var found = artistNames(candidate);
-        if (!wanted.isEmpty() && !found.isEmpty() && !shareArtist(wanted, found)) {
+        boolean artistMatched = wanted.isEmpty() || found.isEmpty() || shareArtist(wanted, found);
+        long a = durationMs(original), b = durationMs(candidate);
+
+        if (!artistMatched) {
             String origPlat = original.optString("platform");
-            if (!allowCrossScriptArtist || (!"spotify".equals(origPlat) && !"applemusic".equals(origPlat))) return false;
+            boolean isExternal = "spotify".equals(origPlat) || "applemusic".equals(origPlat);
+            if (!allowCrossScriptArtist || !isExternal) return false;
             String origArtist = String.join(" ", wanted), candArtist = String.join(" ", found);
             if (hasCJK(origArtist) == hasCJK(candArtist)) return false;
             String origAlbum = albumNameOf(original), candAlbum = albumNameOf(candidate);
             boolean albumMatched = !origAlbum.isEmpty() && !candAlbum.isEmpty() && sameTitle(origAlbum, candAlbum);
-            long a = durationMs(original), b = durationMs(candidate);
-            boolean tightDuration = a > 0 && b > 0 && Math.abs((double) a - b) <= 3_000;
-            if (!albumMatched && !tightDuration) return false;
+            boolean duration3s = a > 0 && b > 0 && Math.abs((double) a - b) <= 3_000;
+            if (!albumMatched && !duration3s) return false;
         }
-        long a = durationMs(original), b = durationMs(candidate);
         return a <= 0 || b <= 0 || Math.abs((double) a - b) <= 10_000;
+    }
+
+    private static String pinyinKey(String value) {
+        if (value == null || value.isEmpty()) return "";
+        String s = value;
+        if (android.os.Build.VERSION.SDK_INT >= 29 && hasCJK(s)) {
+            try {
+                android.icu.text.Transliterator tr = android.icu.text.Transliterator.getInstance("Traditional-Simplified; Han-Latin; Latin-ASCII");
+                s = tr.transliterate(s);
+            } catch (Throwable ignored) {}
+        }
+        return Normalizer.normalize(s, Normalizer.Form.NFKD)
+            .replaceAll("\\p{InCombiningDiacriticalMarks}+", "")
+            .toLowerCase(Locale.ROOT)
+            .replaceAll("[^a-z0-9]+", "");
+    }
+
+    private static boolean hasVersionMismatch(String actual, String candidate) {
+        String a = key(actual), b = key(candidate);
+        for (String tag : VERSION_TAGS) {
+            if (a.contains(tag) != b.contains(tag)) return true;
+        }
+        return false;
     }
 
     private static String albumNameOf(JSONObject track) {
@@ -368,6 +428,23 @@ final class PlaybackSources {
             {"iu", "李知恩"}, {"g-dragon", "gdragon", "权志龙"}
     };
 
+    private static String preferredChineseAlias(String artist) {
+        if (artist == null || artist.isEmpty() || hasCJK(artist)) return null;
+        String k = key(artist).replace(" ", "");
+        for (String[] group : ARTIST_ALIAS_GROUPS) {
+            boolean hit = false;
+            for (String alias : group) {
+                if (alias.equals(k)) { hit = true; break; }
+            }
+            if (hit) {
+                for (String alias : group) {
+                    if (hasCJK(alias)) return alias;
+                }
+            }
+        }
+        return null;
+    }
+
     private static java.util.Set<String> expandArtists(java.util.List<String> list) {
         java.util.HashSet<String> out = new java.util.HashSet<>(list);
         for (String name : list) {
@@ -389,6 +466,10 @@ final class PlaybackSources {
             if (eb.contains(x)) return true;
             for (String y : eb) {
                 if ((x.length() >= 2 && y.contains(x)) || (y.length() >= 2 && x.contains(y))) return true;
+                if (hasCJK(x) != hasCJK(y)) {
+                    String px = pinyinKey(x), py = pinyinKey(y);
+                    if (px.length() >= 4 && px.equals(py)) return true;
+                }
             }
         }
         return false;
@@ -413,6 +494,10 @@ final class PlaybackSources {
         String a = key(actual), b = key(candidate);
         if (a.equals(b)) return true;
         if (baseTitle(actual).equals(baseTitle(candidate))) return true;
+        if (hasCJK(actual) != hasCJK(candidate)) {
+            String pa = pinyinKey(baseTitle(actual)), pb = pinyinKey(baseTitle(candidate));
+            if (pa.length() >= 4 && pa.equals(pb) && !hasVersionMismatch(actual, candidate)) return true;
+        }
         // 模糊：一方是另一方的前缀/包含关系（短的一方至少 4 个字），但版本关键词不能凭空多出来。
         String shorter = a.length() <= b.length() ? a : b, longer = a.length() <= b.length() ? b : a;
         if (shorter.length() >= 4 && longer.contains(shorter) && !addsVersionTag(shorter, longer)) return true;
@@ -430,6 +515,69 @@ final class PlaybackSources {
             if (longer.contains(tag) && !shorter.contains(tag)) return true;
         }
         return false;
+    }
+
+    /** 统一歌词候选搜索词（繁转简 + 中文歌手别名优先）。 */
+    static java.util.List<String> lyricSearchQueries(String title, String artist) {
+        ArrayList<String> out = new ArrayList<>();
+        java.util.HashSet<String> seen = new java.util.HashSet<>();
+        String cleanTitle = title == null ? "" : title.trim();
+        if (cleanTitle.isEmpty()) return out;
+        String simpTitle = toSimplifiedText(cleanTitle);
+        String firstArtist = "";
+        if (artist != null && !artist.trim().isEmpty()) {
+            String[] parts = artist.split("[、/,，;；&]+");
+            if (parts.length > 0) firstArtist = parts[0].trim();
+        }
+        String cnAlias = preferredChineseAlias(firstArtist);
+        String targetArtist = cnAlias != null ? cnAlias : toSimplifiedText(firstArtist);
+        String compactPy = (!hasCJK(simpTitle) && (simpTitle.contains("-") || simpTitle.contains("_")))
+            ? pinyinKey(simpTitle) : "";
+        String[] raw = new String[]{
+            cnAlias != null ? (simpTitle + " " + cnAlias) : "",
+            compactPy.length() >= 4 ? (targetArtist.isEmpty() ? compactPy : (compactPy + " " + targetArtist)) : "",
+            !firstArtist.isEmpty() ? (simpTitle + " " + toSimplifiedText(firstArtist)) : "",
+            !firstArtist.isEmpty() ? (cleanTitle + " " + firstArtist) : "",
+            simpTitle
+        };
+        for (String q : raw) {
+            String t = q == null ? "" : q.trim();
+            if (!t.isEmpty() && seen.add(t.toLowerCase(Locale.ROOT))) out.add(t);
+        }
+        return out;
+    }
+
+    /** 统一歌词候选打分（与借源匹配同规则：繁简归一 + 拼音 ↔ 汉字 + 歌手别名；歌名必须命中）。 */
+    static int scoreLyricCandidate(String targetTitle, String targetArtist, double targetDurSec,
+                                   String candTitle, String candArtist, double candDurSec) {
+        if (candTitle == null || candTitle.trim().isEmpty()) return -1;
+        if (targetDurSec > 5 && candDurSec > 5 && Math.abs(candDurSec - targetDurSec) > 10.0) return -1;
+        if (!sameTitle(targetTitle, candTitle)) return -1;
+        ArrayList<String> ta = new ArrayList<>(), ca = new ArrayList<>();
+        if (targetArtist != null) for (String p : targetArtist.split("[、/,，;；&]+")) addArtist(ta, p);
+        if (candArtist != null) for (String p : candArtist.split("[、/,，;；&]+")) addArtist(ca, p);
+        boolean artistMatched = !ta.isEmpty() && !ca.isEmpty() && shareArtist(ta, ca);
+        int score = key(targetTitle).equals(key(candTitle)) ? 50 : 40;
+        if (artistMatched) score += 30;
+        if (targetDurSec > 5 && candDurSec > 5) {
+            double diff = Math.abs(candDurSec - targetDurSec);
+            if (diff <= 2.5) score += 20;
+            else if (diff <= 5.0) score += 10;
+        }
+        return score;
+    }
+
+    static boolean hasCJKText(String s) {
+        return hasCJK(s);
+    }
+
+    static String toSimplifiedText(String s) {
+        if (s == null || s.isEmpty() || android.os.Build.VERSION.SDK_INT < 29 || !hasCJK(s)) return s == null ? "" : s;
+        try {
+            return android.icu.text.Transliterator.getInstance("Traditional-Simplified").transliterate(s);
+        } catch (Throwable ignored) {
+            return s;
+        }
     }
 
     /** 去掉括号片段（中英文圆括号/方括号）与结尾的「- Live/Remaster」之类注记后的基础歌名。 */

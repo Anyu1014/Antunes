@@ -256,7 +256,8 @@ enum CustomSourceResolver {
                                     exactTier: AudioQuality? = nil,
                                     firstFoundOnly: Bool = false,
                                     onCandidate: (@MainActor @Sendable (Candidate) -> Void)? = nil) async -> [Candidate] {
-        let effectiveFirstOnly = exactTier == nil && firstFoundOnly
+        // exactTier 非 nil 时 probePlatform 已按该档严格过滤，任一平台首个非空结果即满足目标档位，直接先到先得并取消其余慢请求。
+        let effectiveFirstOnly = exactTier != nil ? true : firstFoundOnly
         let effectiveStopAtExact = exactTier != nil || (ceiling != nil && !effectiveFirstOnly)
         return await scanCandidates(track: track, ceiling: ceiling, exactTier: exactTier,
                                     stopAtExact: effectiveStopAtExact,
@@ -758,10 +759,11 @@ enum CustomSourceResolver {
     }
 
     private static func musicInfo(platform: String, track: Track, origin: MusicPlatform) async throws -> [String: Any]? {
+        let matchTrack = await PlaybackTrackMatch.resolveMatchingTrack(track)
         let durationMS = max(0, Int(track.duration * 1000))
-        let queries = PlaybackTrackMatch.searchQueries(for: track)
-        let fallbackQueries = !origin.hasOfficialAudioStream ? PlaybackTrackMatch.crossScriptFallbackQueries(for: track) : []
-        var info = baseInfo(name: track.name, artists: track.artistNames, album: track.album.name,
+        let queries = PlaybackTrackMatch.searchQueries(for: matchTrack)
+        let fallbackQueries = !origin.hasOfficialAudioStream ? PlaybackTrackMatch.crossScriptFallbackQueries(for: matchTrack) : []
+        var info = baseInfo(name: matchTrack.name, artists: matchTrack.artistNames, album: matchTrack.album.name,
                             durationMS: durationMS, platform: platform)
         switch platform {
         case "wy":
@@ -772,7 +774,7 @@ enum CustomSourceResolver {
             for (passQueries, crossScript) in [(queries, false), (fallbackQueries, true)] where !passQueries.isEmpty {
                 for q in passQueries {
                     let res = try? await MusicAPI.search(q, type: .songs, limit: 10, useActivePlatform: false)
-                    if let found = res?.songs?.first(where: { PlaybackTrackMatch.matches(track, $0, allowCrossScriptArtist: crossScript) }) {
+                    if let found = res?.songs?.first(where: { PlaybackTrackMatch.matches(matchTrack, $0, allowCrossScriptArtist: crossScript) }) {
                         info["songmid"] = String(found.id)
                         return info
                     }
@@ -789,7 +791,7 @@ enum CustomSourceResolver {
             for (passQueries, crossScript) in [(queries, false), (fallbackQueries, true)] where !passQueries.isEmpty {
                 for q in passQueries {
                     let songs = await QQMusicAuth.shared.searchSongs(query: q, limit: 10)
-                    if let found = songs.first(where: { PlaybackTrackMatch.matches(track, $0, allowCrossScriptArtist: crossScript) }),
+                    if let found = songs.first(where: { PlaybackTrackMatch.matches(matchTrack, $0, allowCrossScriptArtist: crossScript) }),
                        let meta = await MainActor.run(body: { QQMusicAuth.shared.trackMeta(for: found.id) }) {
                         info["songmid"] = meta.mid
                         info["strMediaMid"] = meta.mediaMid.isEmpty ? meta.mid : meta.mediaMid

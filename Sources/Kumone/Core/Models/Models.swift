@@ -608,6 +608,28 @@ extension String {
             )
             return components.url
         }
+        if host.contains("mzstatic.com") {
+            // Apple Music CDN：小列表缩略图按需缩放，播放器/锁屏大图取 1600~2000px 原图。
+            let target = size >= 600 ? max(size, 1600) : max(size, 240)
+            components.percentEncodedPath = components.percentEncodedPath.replacingOccurrences(
+                of: #"/\d{2,4}x\d{2,4}([a-zA-Z]*)\.(jpg|jpeg|png|webp)$"#,
+                with: "/\(target)x\(target)$1.$2",
+                options: [.regularExpression, .caseInsensitive]
+            )
+            return components.url
+        }
+        if host.contains("scdn.co") || host.contains("spotifycdn.com") {
+            if size >= 300 {
+                var path = components.percentEncodedPath
+                path = path.replacingOccurrences(of: "ab67616d00004851", with: "ab67616d0000b273")
+                path = path.replacingOccurrences(of: "ab67616d00001e02", with: "ab67616d0000b273")
+                path = path.replacingOccurrences(of: "ab6761610000f178", with: "ab6761610000e5eb")
+                path = path.replacingOccurrences(of: "ab67616100005174", with: "ab6761610000e5eb")
+                path = path.replacingOccurrences(of: "ab67706f00000002", with: "ab67706f00000003")
+                components.percentEncodedPath = path
+            }
+            return components.url
+        }
         return components.url
     }
 }

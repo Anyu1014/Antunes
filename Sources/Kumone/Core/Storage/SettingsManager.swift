@@ -222,13 +222,17 @@ enum AudioQuality: String, CaseIterable, Identifiable, Codable {
     }
 
     /// 一个档位在多个候选平台下的叫法，去重后用「 / 」连起来：
-    /// 自动模式可能落网易云也可能落 QQ，列表里就写成「超清母带 / 臻品母带 2.0」。
+    /// 只拼接本身支持该档位的平台（避免不支持母带/全景声的平台把「无损」混进母带档文案里）。
     static func label(for quality: AudioQuality, platforms: [MusicPlatform?]) -> String {
         let list = platforms.isEmpty ? [MusicPlatform?.none] : platforms
         var names: [String] = []
         for platform in list {
+            if let platform, !choices(for: platform).contains(quality) { continue }
             let name = quality.title(for: platform)
             if !name.isEmpty, !names.contains(name) { names.append(name) }
+        }
+        if names.isEmpty {
+            return quality.title(for: list.first ?? nil)
         }
         return names.joined(separator: " / ")
     }
@@ -403,8 +407,11 @@ final class SettingsManager: ObservableObject {
         static let systemPlayerLyricsEnabled = "player.systemPlayerLyricsEnabled"
         #endif
         static let appleMusicPlayerEnabled = "player.appleMusicPlayerEnabled"
+        static let playerStyleID = "player.styleID"
         static let chorusDisplayMode = "player.chorusDisplayMode"
         static let playerBottomActions = "player.bottomActions"
+        static let appleMusicBottomActions = "player.appleMusicBottomActions"
+        static let pluginPlayerBottomActions = "player.pluginBottomActions.v1"
         static let playerBottomLiquidButtons = "player.bottomLiquidButtons"
         static let openAlbumOnArtworkClick = "settings.openAlbumOnArtworkClick"
         static let showTranslation = "settings.showLyricsTranslation"
@@ -883,7 +890,25 @@ final class SettingsManager: ObservableObject {
     #endif
 
     @Published var appleMusicPlayerEnabled: Bool {
-        didSet { UserDefaults.standard.set(appleMusicPlayerEnabled, forKey: Keys.appleMusicPlayerEnabled) }
+        didSet {
+            UserDefaults.standard.set(appleMusicPlayerEnabled, forKey: Keys.appleMusicPlayerEnabled)
+            if appleMusicPlayerEnabled && playerStyleID != "appleMusic" {
+                playerStyleID = "appleMusic"
+            } else if !appleMusicPlayerEnabled && playerStyleID == "appleMusic" {
+                playerStyleID = "default"
+            }
+        }
+    }
+
+    /// 播放器风格 ID："default"（默认）、"appleMusic"（Apple Music）或插件注册的 "plugin.<id>..."。
+    @Published var playerStyleID: String {
+        didSet {
+            UserDefaults.standard.set(playerStyleID, forKey: Keys.playerStyleID)
+            let isAM = playerStyleID == "appleMusic"
+            if appleMusicPlayerEnabled != isAM {
+                appleMusicPlayerEnabled = isAM
+            }
+        }
     }
     @Published var chorusDisplayMode: ChorusDisplayMode {
         didSet { UserDefaults.standard.set(chorusDisplayMode.rawValue, forKey: Keys.chorusDisplayMode) }
@@ -897,6 +922,62 @@ final class SettingsManager: ObservableObject {
             }
             UserDefaults.standard.set(normalized.map(\.rawValue), forKey: Keys.playerBottomActions)
         }
+    }
+
+    @Published var appleMusicBottomActions: [PlayerBottomAction] {
+        didSet {
+            let normalized = PlayerBottomAction.normalize(
+                appleMusicBottomActions.map(\.rawValue),
+                defaultOrder: PlayerBottomAction.appleMusicDefaultOrder
+            )
+            if normalized != appleMusicBottomActions {
+                appleMusicBottomActions = normalized
+                return
+            }
+            UserDefaults.standard.set(normalized.map(\.rawValue), forKey: Keys.appleMusicBottomActions)
+        }
+    }
+
+    @Published var pluginPlayerBottomActions: [String: [PlayerBottomAction]] {
+        didSet {
+            var raw: [String: [String]] = [:]
+            for (k, v) in pluginPlayerBottomActions {
+                raw[k] = PlayerBottomAction.normalize(v.map(\.rawValue)).map(\.rawValue)
+            }
+            UserDefaults.standard.set(raw, forKey: Keys.pluginPlayerBottomActions)
+        }
+    }
+
+    func bottomActions(forStyleID styleID: String) -> [PlayerBottomAction] {
+        if styleID == "appleMusic" { return appleMusicBottomActions }
+        if styleID.hasPrefix("plugin.") {
+            return pluginPlayerBottomActions[styleID] ?? PlayerBottomAction.defaultOrder
+        }
+        return playerBottomActions
+    }
+
+    /// 根据当前「播放器风格」严格独立返回/写入对应的底部常用功能列表。
+    var activePlayerBottomActions: [PlayerBottomAction] {
+        get { bottomActions(forStyleID: playerStyleID) }
+        set {
+            let sid = playerStyleID
+            if sid == "appleMusic" {
+                appleMusicBottomActions = newValue
+            } else if sid.hasPrefix("plugin.") {
+                pluginPlayerBottomActions[sid] = PlayerBottomAction.normalize(newValue.map(\.rawValue))
+            } else {
+                playerBottomActions = newValue
+            }
+        }
+    }
+
+    var activePlayerStyleDisplayName: String {
+        if playerStyleID == "appleMusic" { return String(localized: "Apple Music 播放器", bundle: AppLanguage.bundle) }
+        if playerStyleID.hasPrefix("plugin."),
+           let style = AntunesPluginManager.shared.playerStyle(for: playerStyleID) {
+            return style.name
+        }
+        return String(localized: "默认播放器", bundle: AppLanguage.bundle)
     }
     @Published var playerBottomLiquidButtons: Bool {
         didSet { UserDefaults.standard.set(playerBottomLiquidButtons, forKey: Keys.playerBottomLiquidButtons) }
@@ -1101,206 +1182,34 @@ final class SettingsManager: ObservableObject {
         return uin.isEmpty ? fallback : displayedMembershipProfileBio(forKey: "qq:\(uin)", vipBadge: fallback)
     }
 
-    // MARK: - Per-Account Section Management Persistence
+    // MARK: - Unified Global Section Management
     private var activeSectionAccountKey: String = ""
-    private var isApplyingSectionSnapshot = false
-    private var sectionDefaultsObserver: NSObjectProtocol?
     private static let accountSectionsKey = "settings.accountSections.v1"
     private static let importedDefaultSectionsKey = "settings.importedDefaultSections.v1"
     private static let lastActiveSectionAccountKey = "settings.lastActiveSectionAccountKey.v1"
-    private static let sectionUserDefaultsKeys: [String] = [
-        "tabOrder", "startTab", "bottomBarLyrics", "safariTabBar", "verticalTabBar", "solidTabBar", "lyricBarAlignment",
-        "tabBarShowsLabels", "librarySearchButton",
-        "libraryOrder", "libraryShowsCreatedPlaylists", "libraryShowsCollectedPlaylists",
-        "libraryShowsLiked", "libraryShowsLocalPlaylists", "libraryShowsDaily", "libraryShowsRecents", "libraryShowsRank",
-        "libraryShowsCollections", "libraryShowsDownloads", "libraryShowsCloud",
-        "collectionCoverStyle", "collectionCoverStyleLandscape",
-        HomeFeed.hiddenSectionsKey,
-    ]
 
     private func startObservingSectionDefaults() {
-        guard sectionDefaultsObserver == nil else { return }
-        sectionDefaultsObserver = NotificationCenter.default.addObserver(
-            forName: UserDefaults.didChangeNotification,
-            object: UserDefaults.standard,
-            queue: .main
-        ) { [weak self] _ in
-            MainActor.assumeIsolated {
-                self?.persistActiveSectionSnapshot()
-            }
-        }
+        // 所有平台/账号统一使用唯一一套全局配置，不再维护分账号快照。
     }
 
-    /// 每次用户在设置里改动任意板块配置（含 `@AppStorage("startTab")`）时，
-    /// 实时同步回当前账号快照，避免不切账号直接杀 App 重启后被旧快照覆盖。
-    func persistActiveSectionSnapshot() {
-        guard !isApplyingSectionSnapshot, !activeSectionAccountKey.isEmpty else { return }
-        let defaults = UserDefaults.standard
-        var all = defaults.dictionary(forKey: Self.accountSectionsKey) as? [String: [String: Any]] ?? [:]
-        let snap = currentSectionSnapshot()
-        if let existing = all[activeSectionAccountKey],
-           NSDictionary(dictionary: existing).isEqual(to: snap) {
-            return
-        }
-        isApplyingSectionSnapshot = true
-        defer { isApplyingSectionSnapshot = false }
-        all[activeSectionAccountKey] = snap
-        defaults.set(all, forKey: Self.accountSectionsKey)
-    }
-
-    private func currentSectionSnapshot() -> [String: Any] {
-        let defaults = UserDefaults.standard
-        var snap: [String: Any] = [
-            "showHome": showHome,
-            "showExplore": showExplore,
-            "showFM": showFM,
-            "showSearch": showSearch,
-            "showLibrary": showLibrary,
-            "showLikedInCreated": showLikedInCreated,
-            "audioQuality": audioQuality.rawValue,
-            "audioQualityWifi": audioQualityWifi.rawValue,
-            "audioQualityCellular": audioQualityCellular.rawValue,
-            "downloadQuality": downloadQuality.rawValue,
-            "appearance": appearance.rawValue,
-            "openAlbumOnArtworkClick": openAlbumOnArtworkClick,
-            "showLyricsTranslation": showLyricsTranslation,
-            "lyricsAnnotation": lyricsAnnotation.rawValue,
-            "verbatimLyrics": verbatimLyrics,
-            "showMainWindowAmbientBackground": showMainWindowAmbientBackground,
-            "mainWindowAmbientBackgroundIntensity": mainWindowAmbientBackgroundIntensity,
-            "soundEffectPreset": soundEffectPreset.rawValue,
-        ]
-        for key in Self.sectionUserDefaultsKeys {
-            if let value = defaults.object(forKey: key) {
-                snap[key] = value
-            }
-        }
-        return snap
-    }
-
-    private func applySectionSnapshot(_ snap: [String: Any]) {
-        isApplyingSectionSnapshot = true
-        defer { isApplyingSectionSnapshot = false }
-        let defaults = UserDefaults.standard
-        if let v = snap["showHome"] as? Bool { showHome = v }
-        if let v = snap["showExplore"] as? Bool { showExplore = v }
-        if let v = snap["showFM"] as? Bool { showFM = v }
-        if let v = snap["showSearch"] as? Bool { showSearch = v }
-        if let v = snap["showLibrary"] as? Bool { showLibrary = v }
-        if let v = snap["showLikedInCreated"] as? Bool { showLikedInCreated = v }
-        let fallbackQuality = (snap["audioQuality"] as? String).flatMap(AudioQuality.init(rawValue:))
-        if let v = (snap["audioQualityWifi"] as? String).flatMap(AudioQuality.init(rawValue:)) ?? fallbackQuality {
-            audioQualityWifi = v
-        }
-        if let v = (snap["audioQualityCellular"] as? String).flatMap(AudioQuality.init(rawValue:)) ?? fallbackQuality {
-            audioQualityCellular = v
-        }
-        syncActiveAudioQuality()
-        if let raw = snap["downloadQuality"] as? String, let v = AudioQuality(rawValue: raw) { downloadQuality = v }
-        if let raw = snap["appearance"] as? String, let v = AppAppearance(rawValue: raw) { appearance = v }
-        #if os(iOS)
-        // 固定开启的三项不跟随快照（快照可能来自还带开关的旧版本）。
-        openAlbumOnArtworkClick = true
-        showLyricsTranslation = true
-        lyricsSimplified = true
-        #if os(iOS)
-        musicHapticsEnabled = false
-        musicHapticsMode = .full
-        musicHapticsIntensity = .medium
-        #endif
-        #else
-        if let v = snap["openAlbumOnArtworkClick"] as? Bool { openAlbumOnArtworkClick = v }
-        if let v = snap["showLyricsTranslation"] as? Bool { showLyricsTranslation = v }
-        #endif
-        if let raw = snap["lyricsAnnotation"] as? String, let v = LyricsAnnotation(rawValue: raw) { lyricsAnnotation = v }
-        #if os(iOS)
-        verbatimLyrics = true
-        #else
-        if let v = snap["verbatimLyrics"] as? Bool { verbatimLyrics = v }
-        #endif
-        if let v = snap["showMainWindowAmbientBackground"] as? Bool { showMainWindowAmbientBackground = v }
-        if let v = snap["mainWindowAmbientBackgroundIntensity"] as? Double { mainWindowAmbientBackgroundIntensity = v }
-        if let raw = snap["soundEffectPreset"] as? String, let v = SoundEffectPreset(rawValue: raw) { soundEffectPreset = v }
-        // Snapshots from before the vertical/solid dock must not inherit them from another account.
-        if snap["verticalTabBar"] == nil { defaults.set(false, forKey: "verticalTabBar") }
-        if snap["solidTabBar"] == nil { defaults.set(false, forKey: "solidTabBar") }
-        for key in Self.sectionUserDefaultsKeys {
-            if let value = snap[key] {
-                defaults.set(value, forKey: key)
-            }
-        }
-    }
-
-    private func defaultSectionSnapshot() -> [String: Any] {
-        var base: [String: Any] = [
-            "showHome": true,
-            "showExplore": true,
-            "showFM": true,
-            "showSearch": true,
-            "showLibrary": true,
-            "showLikedInCreated": false,
-            "tabOrder": "home,explore,fm,search,library",
-            "startTab": "library",
-            "libraryOrder": "liked,localPlaylists,daily,recents,collections,downloads,cloud,rank",
-            "libraryShowsCreatedPlaylists": true,
-            "libraryShowsCollectedPlaylists": true,
-            "libraryShowsLiked": true,
-            "libraryShowsLocalPlaylists": true,
-            "libraryShowsDaily": true,
-            "libraryShowsRecents": true,
-            "libraryShowsRank": true,
-            "libraryShowsCollections": true,
-            "libraryShowsDownloads": true,
-            "libraryShowsCloud": true,
-            HomeFeed.hiddenSectionsKey: "",
-        ]
-        if let imported = UserDefaults.standard.dictionary(forKey: Self.importedDefaultSectionsKey) {
-            for (k, v) in imported { base[k] = v }
-        }
-        return base
-    }
-
-    /// 将当前已导入的配置保存为所有账号的默认配置，并重置旧账号快照，
-    /// 后续切换到任意其他账号或新登录账号时都会以此为默认配置（不修改代码底层默认值）。
+    /// 所有平台统一使用唯一一套全局配置：导入时清理历史分账号快照，避免残留干扰。
     func applyImportedDefaultSectionSnapshot() {
         let defaults = UserDefaults.standard
-        let snap = currentSectionSnapshot()
-        isApplyingSectionSnapshot = true
-        defer { isApplyingSectionSnapshot = false }
-        defaults.set(snap, forKey: Self.importedDefaultSectionsKey)
-        let resetAll: [String: [String: Any]] = activeSectionAccountKey.isEmpty ? [:] : [activeSectionAccountKey: snap]
-        defaults.set(resetAll, forKey: Self.accountSectionsKey)
+        defaults.removeObject(forKey: Self.importedDefaultSectionsKey)
+        defaults.removeObject(forKey: Self.accountSectionsKey)
     }
 
     func syncSectionSettings(forAccountKey nextKey: String?) {
+        // 所有平台与账号统一共享唯一一套全局设置，切换账号时不再覆盖任何设置项。
         let target = nextKey ?? ""
-        guard target != activeSectionAccountKey else { return }
-        let defaults = UserDefaults.standard
-        var all = defaults.dictionary(forKey: Self.accountSectionsKey) as? [String: [String: Any]] ?? [:]
-        let previous = activeSectionAccountKey
-        let lastPersisted = defaults.string(forKey: Self.lastActiveSectionAccountKey) ?? ""
-        if !previous.isEmpty {
-            all[previous] = currentSectionSnapshot()
-        }
         activeSectionAccountKey = target
-        if !target.isEmpty {
-            // 同一账号冷启动（或首次升级记录前）：当前 UserDefaults 本身就是该账号的最新设置，
-            // 不能拿旧快照反向覆盖回去，而是把当前状态同步进快照。
-            let isColdStartSameAccount = previous.isEmpty && (lastPersisted.isEmpty || lastPersisted == target)
-            if isColdStartSameAccount {
-                all[target] = currentSectionSnapshot()
-            } else if let saved = all[target] {
-                applySectionSnapshot(saved)
-            } else {
-                let crossPlatform = !previous.isEmpty && previous.prefix(3) != target.prefix(3)
-                let initial = crossPlatform ? defaultSectionSnapshot() : currentSectionSnapshot()
-                if crossPlatform { applySectionSnapshot(initial) }
-                all[target] = initial
-            }
+        let defaults = UserDefaults.standard
+        if defaults.object(forKey: Self.accountSectionsKey) != nil {
+            defaults.removeObject(forKey: Self.accountSectionsKey)
         }
-        isApplyingSectionSnapshot = true
-        defer { isApplyingSectionSnapshot = false }
-        defaults.set(all, forKey: Self.accountSectionsKey)
+        if defaults.object(forKey: Self.importedDefaultSectionsKey) != nil {
+            defaults.removeObject(forKey: Self.importedDefaultSectionsKey)
+        }
         if !target.isEmpty {
             defaults.set(target, forKey: Self.lastActiveSectionAccountKey)
         }
@@ -1647,10 +1556,24 @@ final class SettingsManager: ObservableObject {
         #if os(iOS)
         systemPlayerLyricsEnabled = defaults.object(forKey: Keys.systemPlayerLyricsEnabled) as? Bool ?? true
         #endif
-        appleMusicPlayerEnabled = defaults.object(forKey: Keys.appleMusicPlayerEnabled) as? Bool ?? false
+        let savedAM = defaults.object(forKey: Keys.appleMusicPlayerEnabled) as? Bool ?? false
+        let savedStyle = defaults.string(forKey: Keys.playerStyleID) ?? (savedAM ? "appleMusic" : "default")
+        appleMusicPlayerEnabled = savedStyle == "appleMusic"
+        playerStyleID = savedStyle
         chorusDisplayMode = defaults.string(forKey: Keys.chorusDisplayMode)
             .flatMap(ChorusDisplayMode.init(rawValue:)) ?? .region
         playerBottomActions = PlayerBottomAction.normalize(defaults.stringArray(forKey: Keys.playerBottomActions) ?? [])
+        appleMusicBottomActions = PlayerBottomAction.normalize(
+            defaults.stringArray(forKey: Keys.appleMusicBottomActions) ?? [],
+            defaultOrder: PlayerBottomAction.appleMusicDefaultOrder
+        )
+        var loadedPluginActions: [String: [PlayerBottomAction]] = [:]
+        if let rawMap = defaults.dictionary(forKey: Keys.pluginPlayerBottomActions) as? [String: [String]] {
+            for (k, v) in rawMap {
+                loadedPluginActions[k] = PlayerBottomAction.normalize(v)
+            }
+        }
+        pluginPlayerBottomActions = loadedPluginActions
         playerBottomLiquidButtons = defaults.object(forKey: Keys.playerBottomLiquidButtons) as? Bool ?? true
         lyricsScale = min(
             max(defaults.object(forKey: Keys.lyricsScale) as? Double ?? 1, Self.lyricsScaleRange.lowerBound),
@@ -1817,36 +1740,39 @@ final class PlaybackSources: ObservableObject {
         var allowsCustom: Bool { isAutomatic || self == .custom }
     }
     static let shared = PlaybackSources()
+    static let unifiedModeKey = "playbackSource.unified.v1"
     static let modeKey = "playbackSourceSelection.v3"
     static let importedDefaultModeKey = "playbackSourceDefault.v1"
 
-    /// 播放来源跟着账号走：每个账号各记一份选择。
-    private var scopeKey: String {
+    /// 历史分账号键，仅用于一次性平滑迁移到全局唯一配置。
+    private var legacyScopeKey: String {
         if let platform = ExtraPlatformAuthStore.shared.activePlatform, !ExtraPlatformAuthStore.shared.activeAccountID.isEmpty {
             return "\(platform.rawValue):\(ExtraPlatformAuthStore.shared.activeAccountID)"
         }
         return "netease:\(AccountStore.shared.authenticatedAccountID ?? 0)"
     }
 
-    private var selection: [String: String] {
-        (UserDefaults.standard.dictionary(forKey: Self.modeKey) as? [String: String]) ?? [:]
-    }
-
     var mode: Mode {
-        Mode(stored: selection[scopeKey] ?? UserDefaults.standard.string(forKey: Self.importedDefaultModeKey))
+        let defaults = UserDefaults.standard
+        if let unified = defaults.string(forKey: Self.unifiedModeKey) {
+            return Mode(stored: unified)
+        }
+        let legacyMap = (defaults.dictionary(forKey: Self.modeKey) as? [String: String]) ?? [:]
+        let migrated = Mode(stored: legacyMap[legacyScopeKey] ?? defaults.string(forKey: Self.importedDefaultModeKey))
+        defaults.set(migrated.rawValue, forKey: Self.unifiedModeKey)
+        return migrated
     }
 
     func setMode(_ value: Mode) {
         objectWillChange.send()
-        var map = selection
-        map[scopeKey] = value.rawValue
-        UserDefaults.standard.set(map, forKey: Self.modeKey)
+        let defaults = UserDefaults.standard
+        defaults.set(value.rawValue, forKey: Self.unifiedModeKey)
+        defaults.removeObject(forKey: Self.modeKey)
+        defaults.removeObject(forKey: Self.importedDefaultModeKey)
     }
 
     func setImportedDefaultMode(_ value: Mode) {
-        objectWillChange.send()
-        UserDefaults.standard.set(value.rawValue, forKey: Self.importedDefaultModeKey)
-        UserDefaults.standard.set([scopeKey: value.rawValue], forKey: Self.modeKey)
+        setMode(value)
     }
 
     /// 全部已保存账号（不按平台过滤，调用方自己按账号排除）。
@@ -1912,6 +1838,141 @@ enum PlaybackTrackMatch {
         value.applyingTransform(StringTransform(rawValue: "Traditional-Simplified"), reverse: false) ?? value
     }
 
+    nonisolated(unsafe) private static var lyricTitleCache: [String: (title: String, artist: String)?] = [:]
+    private static let lyricTitleLock = NSLock()
+
+    /// 隐藏式中文目录 + 歌词指纹解析：
+    /// 1) Apple Music 曲目优先查 cn/tw/hk 中文目录（如 Qi-Li-Xiang → 七里香）；
+    /// 2) 若全区目录都只提供英文名（如林宥嘉《Unrequited》=《浪费》、《Fairy Tale》=《说谎》），
+    ///    则取该曲目官方歌词中的中文首句 + 歌手名做一次歌词反查，精准拿到真实中文歌名（浪费 / 说谎），
+    ///    仅用于后台借源与歌词匹配，不改动界面和锁屏原本展示。
+    static func resolveMatchingTrack(_ track: Track) async -> Track {
+        guard !hasCJK(track.name),
+              let src = track.platformSong?.source,
+              !src.platform.hasOfficialAudioStream else { return track }
+
+        let cacheKey = "\(src.rawValue):\(String(track.platformSong?.id ?? track.id))"
+        if let hit = lyricTitleLock.withLock({ lyricTitleCache[cacheKey] }) {
+            if let hit, !hit.title.isEmpty {
+                return track.withMatchingMetadata(name: hit.title, artist: hit.artist.isEmpty ? nil : hit.artist)
+            }
+            return track
+        }
+
+        // 1. Apple Music 隐藏式中文目录（cn → tw → hk）
+        if let am = track.platformSong?.appleMusic {
+            let cid = am.catalogID.isEmpty ? am.rawID : am.catalogID
+            if !cid.isEmpty, !cid.hasPrefix("i.") {
+                let creds = await MainActor.run {
+                    ProviderPlatformOverride.homeCredentials(for: .appleMusic)
+                        ?? ExtraPlatformAuthStore.shared.savedHomeAccount(for: .appleMusic)?.credentials
+                }
+                if let zh = await AppleMusicAPI.shared.fetchChineseMetadata(catalogID: cid, credentials: creds),
+                   !zh.title.isEmpty {
+                    lyricTitleLock.withLock { lyricTitleCache[cacheKey] = zh }
+                    return track.withMatchingMetadata(name: zh.title, artist: zh.artist.isEmpty ? nil : zh.artist)
+                }
+            }
+        }
+
+        // 2. 官方歌词指纹反查（解决 Unrequited → 浪费、Fairy Tale → 说谎 等全区英文名华语歌）
+        var rawLRC = ""
+        if let am = track.platformSong?.appleMusic {
+            let creds = await MainActor.run {
+                ProviderPlatformOverride.homeCredentials(for: .appleMusic)
+                    ?? ExtraPlatformAuthStore.shared.savedHomeAccount(for: .appleMusic)?.credentials
+            }
+            if let parsed = try? await AppleMusicAPI.shared.getLyrics(rawID: am.rawID, catalogID: am.catalogID, credentials: creds) {
+                rawLRC = parsed.lrc
+            }
+        } else if let sp = track.platformSong?.spotify, !sp.trackID.isEmpty {
+            let creds = await MainActor.run {
+                ProviderPlatformOverride.homeCredentials(for: .spotify)
+                    ?? ExtraPlatformAuthStore.shared.savedHomeAccount(for: .spotify)?.credentials
+            }
+            if let creds, !creds.isEmpty { try? SpotifyMusicAPI.shared.restore(creds) }
+            rawLRC = (try? await SpotifyMusicAPI.shared.getLyrics(trackID: sp.trackID)) ?? ""
+        }
+
+        if let snippet = extractChineseLyricSnippet(from: rawLRC),
+           let resolved = await lookupChineseTitleByLyric(snippet: snippet, artist: track.artistNames) {
+            lyricTitleLock.withLock {
+                if lyricTitleCache.count >= 512 { lyricTitleCache.removeAll(keepingCapacity: true) }
+                lyricTitleCache[cacheKey] = resolved
+            }
+            return track.withMatchingMetadata(name: resolved.title, artist: resolved.artist.isEmpty ? nil : resolved.artist)
+        }
+
+        lyricTitleLock.withLock {
+            if lyricTitleCache.count >= 512 { lyricTitleCache.removeAll(keepingCapacity: true) }
+            lyricTitleCache[cacheKey] = nil
+        }
+        return track
+    }
+
+    nonisolated private static func extractChineseLyricSnippet(from lrc: String) -> String? {
+        guard !lrc.isEmpty else { return nil }
+        let skipKeywords = ["作词", "作曲", "编曲", "制作", "演唱", "监制", "混音", "录音", "母带", "词：", "曲：", "词:", "曲:"]
+        for rawLine in lrc.components(separatedBy: .newlines) {
+            let cleaned = rawLine
+                .replacingOccurrences(of: #"\[[^\]]*\]"#, with: "", options: .regularExpression)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleaned.isEmpty, hasCJK(cleaned) else { continue }
+            if skipKeywords.contains(where: { cleaned.contains($0) }) { continue }
+            let simp = toSimplified(cleaned)
+            let cjkCount = simp.unicodeScalars.filter { (0x4E00...0x9FFF).contains($0.value) }.count
+            if cjkCount >= 5 { return simp }
+        }
+        return nil
+    }
+
+    private static func lookupChineseTitleByLyric(snippet: String, artist: String) async -> (title: String, artist: String)? {
+        let primaryArtist = artist.components(separatedBy: CharacterSet(charactersIn: "、/,，;；&")).first?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let artistHint = preferredChineseAlias(for: primaryArtist) ?? toSimplified(primaryArtist)
+        let query = artistHint.isEmpty ? snippet : "\(snippet) \(artistHint)"
+        guard var comps = URLComponents(string: "https://music.163.com/api/search/get/web") else { return nil }
+        comps.queryItems = [
+            URLQueryItem(name: "s", value: query),
+            URLQueryItem(name: "type", value: "1"),
+            URLQueryItem(name: "limit", value: "5"),
+            URLQueryItem(name: "offset", value: "0"),
+        ]
+        guard let url = comps.url else { return nil }
+        var req = URLRequest(url: url, timeoutInterval: 5)
+        req.setValue("https://music.163.com/", forHTTPHeaderField: "Referer")
+        req.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
+        guard let (data, _) = try? await URLSession.shared.data(for: req),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let result = root["result"] as? [String: Any],
+              let songs = result["songs"] as? [[String: Any]] else { return nil }
+        for song in songs {
+            let name = (song["name"] as? String) ?? ""
+            let cleanName = toSimplified(strippedTitle(name)).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleanName.isEmpty, hasCJK(cleanName) else { continue }
+            let candArtists = (song["artists"] as? [[String: Any]] ?? [])
+                .compactMap { $0["name"] as? String }.joined(separator: " / ")
+            if !artist.isEmpty && !candArtists.isEmpty && !artistMatches(artist, candArtists) { continue }
+            return (cleanName, candArtists.isEmpty ? artistHint : toSimplified(candArtists))
+        }
+        return nil
+    }
+
+    /// 汉字转无声调小写拼音字母串（用于 `Qi-Li-Xiang` ↔ `七里香`、`Zhou Jielun` ↔ `周杰伦` 等拼音跨语种匹配）。
+    nonisolated static func pinyinKey(_ value: String) -> String {
+        let simplified = toSimplified(value)
+        let latin = simplified.applyingTransform(.toLatin, reverse: false) ?? simplified
+        let ascii = latin.applyingTransform(.stripDiacritics, reverse: false) ?? latin
+        return ascii.lowercased().replacingOccurrences(of: #"[^a-z0-9]+"#, with: "", options: .regularExpression)
+    }
+
+    /// 返回与 `artist` 等价的其他中英文别名（不含自身，供歌手页跨平台切换与搜索兜底）。
+    nonisolated static func artistAliasCandidates(for artist: String) -> [String] {
+        let k = key(artist)
+        guard let group = artistAliasMap[k] else { return [] }
+        return group.filter { $0 != k }
+    }
+
     /// 构造跨平台借源搜索关键词列表（去版本后缀、取主歌手、附带繁转简与常见英文→中文歌手别名），
     /// 避免 `A / B`、`- Remaster` 或 `Jay Chou` 拖垮国内搜索命中率；始终携带歌手名以防搜到翻唱。
     nonisolated static func searchQueries(for track: Track) -> [String] {
@@ -1920,8 +1981,21 @@ enum PlaybackTrackMatch {
         let stripped = strippedTitle(track.name)
         let cleanTitle = toSimplified(stripped.isEmpty ? track.name : stripped)
         var candidates: [String] = []
+        let targetArtist = preferredChineseAlias(for: artistHint) ?? toSimplified(artistHint)
         if let cnAlias = preferredChineseAlias(for: artistHint) {
             candidates.append(cleanTitle + " " + cnAlias)
+        }
+        // 带连字符的拼音歌名（如 Qi-Li-Xiang）：国内搜索把 `-` 当分隔/排除符，补充去连字符和紧凑拼音词（qilixiang 周杰伦）
+        if !hasCJK(cleanTitle), cleanTitle.contains("-") || cleanTitle.contains("_") {
+            let spaced = cleanTitle.replacingOccurrences(of: #"[-_]+"#, with: " ", options: .regularExpression)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let compact = pinyinKey(cleanTitle)
+            if compact.count >= 4 {
+                candidates.append(compact + " " + targetArtist)
+            }
+            if !spaced.isEmpty {
+                candidates.append(spaced + " " + targetArtist)
+            }
         }
         candidates.append(cleanTitle + " " + toSimplified(artistHint))
         candidates.append(track.name + " " + artistHint)
@@ -2009,10 +2083,27 @@ enum PlaybackTrackMatch {
         return map
     }()
 
-    nonisolated private static func preferredChineseAlias(for artist: String) -> String? {
+    nonisolated static func preferredChineseAlias(for artist: String) -> String? {
         let k = key(artist)
         guard !hasCJK(k), let group = artistAliasMap[k] else { return nil }
         return group.first { hasCJK($0) }
+    }
+
+    nonisolated static func artistMatches(_ actual: String, _ candidate: String) -> Bool {
+        let wanted = expandedArtistSet(artistNames(actual))
+        let found = expandedArtistSet(artistNames(candidate))
+        guard !wanted.isEmpty, !found.isEmpty else { return false }
+        if !wanted.isDisjoint(with: found) { return true }
+        return wanted.contains { w in
+            found.contains { f in
+                if (w.count >= 2 && f.contains(w)) || (f.count >= 2 && w.contains(f)) { return true }
+                if hasCJK(w) != hasCJK(f) {
+                    let pw = pinyinKey(w), pf = pinyinKey(f)
+                    if pw.count >= 4 && pw == pf { return true }
+                }
+                return false
+            }
+        }
     }
 
     nonisolated private static func expandedArtistSet(_ names: Set<String>) -> Set<String> {
@@ -2023,49 +2114,81 @@ enum PlaybackTrackMatch {
         return out
     }
 
-    /// 第二轮兜底搜索词（仅第一轮所有平台严格匹配都未命中，且来源为 Spotify 跨语种歌手时使用）：
-    /// 优先「歌名 + 专辑名」，其次「纯歌名」，再由专辑/精确时长过滤原唱。
+    /// 第二轮兜底搜索词（仅第一轮所有平台严格匹配都未命中，且来源为 Spotify / Apple Music 跨语种元数据时使用）：
+    /// 英文/拼音歌名优先带中文歌手别名搜一次，其次「歌名 + 专辑名」，最后「纯歌名」，再由专辑/精确时长过滤原唱。
     nonisolated static func crossScriptFallbackQueries(for track: Track) -> [String] {
         let stripped = strippedTitle(track.name)
         let cleanTitle = toSimplified(stripped.isEmpty ? track.name : stripped).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanTitle.isEmpty else { return [] }
+        let primaryArtist = track.artists.first?.name.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let artistHint = primaryArtist.isEmpty ? track.artistNames : primaryArtist
         let cleanAlbum = toSimplified(strippedTitle(track.album.name)).trimmingCharacters(in: .whitespacesAndNewlines)
-        var out: [String] = []
-        if !cleanAlbum.isEmpty, key(cleanAlbum) != key(cleanTitle) {
-            out.append(cleanTitle + " " + cleanAlbum)
+        var raw: [String] = []
+        if !hasCJK(cleanTitle) {
+            if let cnAlias = preferredChineseAlias(for: artistHint) {
+                raw.append(cleanTitle + " " + cnAlias)
+            }
+            if !artistHint.isEmpty {
+                raw.append(cleanTitle + " " + toSimplified(artistHint))
+            }
         }
-        out.append(cleanTitle)
+        if !cleanAlbum.isEmpty, key(cleanAlbum) != key(cleanTitle) {
+            raw.append(cleanTitle + " " + cleanAlbum)
+        }
+        raw.append(cleanTitle)
+        var seen = Set<String>()
+        var out: [String] = []
+        for q in raw {
+            let t = q.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !t.isEmpty, seen.insert(t.lowercased()).inserted { out.append(t) }
+        }
         return out
     }
 
     nonisolated static func matches(_ original: Track, title: String, artist: String, album: String = "",
                                     durationMS: Double, allowCrossScriptArtist: Bool = false) -> Bool {
         guard !original.isCloud, !key(original.name).isEmpty else { return false }
+        // 歌名必须匹配（精确 / 繁简归一 / 去括号 / 汉字↔拼音精确一致）；绝不因为同歌手+相近时长把两首不同的歌误配成一首。
         guard sameTitle(original.name, title) else { return false }
-        // 严格核对歌手身份：完全相同、中英文等价别名命中、或互相包含（如 G.E.M. vs G.E.M.邓紫棋）才算同一位歌手；
+        // 严格核对歌手身份：完全相同、中英文等价别名命中、互相包含、或汉字↔拼音一致才算同一位歌手；
         // 绝不把无版权平台上的其他翻唱歌手误判成原唱，确保继续向后续有版权的平台借源。
         let wanted = expandedArtistSet(artistNames(original.artistNames))
         let found = expandedArtistSet(artistNames(artist))
+        let artistMatched: Bool
         if !wanted.isEmpty && !found.isEmpty {
-            let artistMatched = !wanted.isDisjoint(with: found) || wanted.contains { w in
-                found.contains { f in (w.count >= 2 && f.contains(w)) || (f.count >= 2 && w.contains(f)) }
+            artistMatched = !wanted.isDisjoint(with: found) || wanted.contains { w in
+                found.contains { f in
+                    if (w.count >= 2 && f.contains(w)) || (f.count >= 2 && w.contains(f)) { return true }
+                    if hasCJK(w) != hasCJK(f) {
+                        let pw = pinyinKey(w), pf = pinyinKey(f)
+                        if pw.count >= 4 && pw == pf { return true }
+                    }
+                    return false
+                }
             }
-            if !artistMatched {
-                guard allowCrossScriptArtist,
-                      let src = original.platformSong?.source, !src.platform.hasOfficialAudioStream,
-                      hasCJK(original.artistNames) != hasCJK(artist) else { return false }
-                let albumMatched = !album.isEmpty && !original.album.name.isEmpty
-                    && sameTitle(original.album.name, album)
-                let tightDuration = original.durationMS > 0 && durationMS > 0
-                    && abs(Double(original.durationMS) - durationMS) <= 3_000
-                guard albumMatched || tightDuration else { return false }
-            }
+        } else {
+            artistMatched = true
+        }
+        if !artistMatched {
+            let isExternalCatalog = original.platformSong?.source.platform.hasOfficialAudioStream == false
+            guard allowCrossScriptArtist, isExternalCatalog,
+                  hasCJK(original.artistNames) != hasCJK(artist) else { return false }
+            let albumMatched = !album.isEmpty && !original.album.name.isEmpty
+                && sameTitle(original.album.name, album)
+            let duration3s = original.durationMS > 0 && durationMS > 0
+                && abs(Double(original.durationMS) - durationMS) <= 3_000
+            guard albumMatched || duration3s else { return false }
         }
         guard original.durationMS > 0, durationMS > 0 else { return true }
         return abs(Double(original.durationMS) - durationMS) <= 10_000
     }
 
-    nonisolated private static func hasCJK(_ value: String) -> Bool {
+    nonisolated static func hasVersionMismatch(_ actual: String, _ candidate: String) -> Bool {
+        let a = key(actual), b = key(candidate)
+        return versionTags.contains { a.contains($0) != b.contains($0) }
+    }
+
+    nonisolated static func hasCJK(_ value: String) -> Bool {
         value.unicodeScalars.contains { scalar in
             (0x4E00...0x9FFF).contains(scalar.value)
                 || (0x3400...0x4DBF).contains(scalar.value)
@@ -2104,6 +2227,15 @@ enum PlaybackTrackMatch {
         if !ba.isEmpty, ba == bb {
             let sameVersionFlags = !versionTags.contains { a.contains($0) != b.contains($0) }
             if sameVersionFlags { return true }
+        }
+        // 拼音 ↔ 汉字比对（如 Qi-Li-Xiang ↔ 七里香、Fa Ru Xue ↔ 发如雪）
+        if hasCJK(actual) != hasCJK(candidate) {
+            let sa = strippedTitle(actual), sb = strippedTitle(candidate)
+            let pa = pinyinKey(sa.isEmpty ? actual : sa)
+            let pb = pinyinKey(sb.isEmpty ? candidate : sb)
+            if pa.count >= 4 && pb.count >= 4 && pa == pb && !hasVersionMismatch(actual, candidate) {
+                return true
+            }
         }
         let (shorter, longer) = a.count <= b.count ? (a, b) : (b, a)
         guard shorter.count >= 4, longer.contains(shorter) else { return false }

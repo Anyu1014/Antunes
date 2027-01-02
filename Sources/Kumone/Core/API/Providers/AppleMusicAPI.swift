@@ -65,6 +65,7 @@ final class AppleMusicAPI: @unchecked Sendable {
     private let lock = NSLock()
     private var activeCredentials: [String: String] = [:]
     private var storefrontCache: [String: String] = [:]
+    private var chineseMetaCache: [String: (title: String, artist: String)?] = [:]
     private var edgeDownUntil: Date = .distantPast
     private var devTokenOverride: String?
 
@@ -88,6 +89,13 @@ final class AppleMusicAPI: @unchecked Sendable {
         lock.withLock {
             storefrontCache.removeAll()
         }
+    }
+
+    nonisolated static func validSession(_ credentials: [String: String]) -> Bool {
+        let token = (credentials["token"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !token.isEmpty { return true }
+        let cookie = (credentials["cookie"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return !AppleMusicAuthHelper.tokenFromCookieHeader(cookie).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     private func currentCredentials(_ override: [String: String]? = nil) -> [String: String] {
@@ -773,9 +781,9 @@ final class AppleMusicAPI: @unchecked Sendable {
         return (album, trackRows.compactMap { parseSong($0, fallbackAlbumName: album?.name, fallbackCover: album?.coverURL) }, desc)
     }
 
-    func getArtistDetail(id: String, credentials: [String: String]? = nil) async throws -> (artist: ProviderArtist?, songs: [ProviderSong], albums: [ProviderAlbum], description: String) {
+    func getArtistDetail(id: String, fallbackName: String? = nil, credentials: [String: String]? = nil) async throws -> (artist: ProviderArtist?, songs: [ProviderSong], albums: [ProviderAlbum], description: String) {
         let sf = await storefront(credentials: credentials)
-        let catalogID: String
+        var catalogID: String
         if id.hasPrefix("r.") {
             let lib = try await requestJSON(
                 path: "/v1/me/library/artists/\(id)",
@@ -789,11 +797,35 @@ final class AppleMusicAPI: @unchecked Sendable {
             catalogID = id
         }
 
-        let json = try await requestJSON(
-            path: "/v1/catalog/\(sf)/artists/\(catalogID)",
-            query: ["views": "top-songs,featured-albums,full-albums,singles"],
-            credentials: credentials
-        )
+        // 从播放器点击歌手进入时，部分接口未带 relationships.artists，id 可能是合成 ID 或歌手名；先自动按名字解析真实目录 ID。
+        let looksLikeCatalogID = catalogID.allSatisfy(\.isNumber) && (Int64(catalogID) ?? 0) < 7_000_000_000
+        if !looksLikeCatalogID, let nameHint = fallbackName?.trimmingCharacters(in: .whitespacesAndNewlines), !nameHint.isEmpty {
+            if let resolved = await resolveCatalogArtistID(name: nameHint, credentials: credentials) {
+                catalogID = resolved
+            }
+        }
+
+        let json: [String: Any]
+        do {
+            json = try await requestJSON(
+                path: "/v1/catalog/\(sf)/artists/\(catalogID)",
+                query: ["views": "top-songs,featured-albums,full-albums,singles"],
+                credentials: credentials
+            )
+        } catch {
+            if let nameHint = fallbackName?.trimmingCharacters(in: .whitespacesAndNewlines), !nameHint.isEmpty,
+               let resolved = await resolveCatalogArtistID(name: nameHint, credentials: credentials),
+               resolved != catalogID {
+                catalogID = resolved
+                json = try await requestJSON(
+                    path: "/v1/catalog/\(sf)/artists/\(catalogID)",
+                    query: ["views": "top-songs,featured-albums,full-albums,singles"],
+                    credentials: credentials
+                )
+            } else {
+                throw error
+            }
+        }
         guard let first = (json["data"] as? [[String: Any]])?.first else {
             throw AppleMusicAPIError.invalidResponse(L("未能读取该 Apple Music 歌手"))
         }
@@ -802,8 +834,41 @@ final class AppleMusicAPI: @unchecked Sendable {
         let notes = (attrs["editorialNotes"] as? [String: Any]) ?? [:]
         let brief = (notes["standard"] as? String) ?? (notes["short"] as? String) ?? ""
         let views = (first["views"] as? [String: Any]) ?? [:]
-        let topSongRows = ((views["top-songs"] as? [String: Any])?["data"] as? [[String: Any]]) ?? []
-        let songs = topSongRows.compactMap { parseSong($0) }
+        var songs: [ProviderSong] = []
+        var seenSongs = Set<Int>()
+        let topSongsView = views["top-songs"] as? [String: Any]
+        for row in (topSongsView?["data"] as? [[String: Any]]) ?? [] {
+            if let s = parseSong(row, fallbackArtist: artist), seenSongs.insert(s.id).inserted {
+                songs.append(s)
+            }
+        }
+        // Apple Music 默认内联 views.top-songs 只给 10 首；沿着 next 或 /view/top-songs 继续分页补齐到最多 50 首。
+        var nextSongsPath = (topSongsView?["next"] as? String) ?? ""
+        var songPages = 0
+        while !nextSongsPath.isEmpty && songs.count < 50 && songPages < 4 {
+            songPages += 1
+            guard let page = try? await requestJSON(path: nextSongsPath, credentials: credentials),
+                  let rows = page["data"] as? [[String: Any]], !rows.isEmpty else { break }
+            for row in rows {
+                if let s = parseSong(row, fallbackArtist: artist), seenSongs.insert(s.id).inserted {
+                    songs.append(s)
+                }
+            }
+            nextSongsPath = (page["next"] as? String) ?? ""
+        }
+        if songs.count <= 10 {
+            if let page = try? await requestJSON(
+                path: "/v1/catalog/\(sf)/artists/\(catalogID)/view/top-songs",
+                query: ["limit": "30"],
+                credentials: credentials
+            ), let rows = page["data"] as? [[String: Any]] {
+                for row in rows {
+                    if let s = parseSong(row, fallbackArtist: artist), seenSongs.insert(s.id).inserted {
+                        songs.append(s)
+                    }
+                }
+            }
+        }
 
         var albums: [ProviderAlbum] = []
         var seen = Set<String>()
@@ -815,7 +880,74 @@ final class AppleMusicAPI: @unchecked Sendable {
                 }
             }
         }
+        // 拉取完整专辑关系列表（单页最多 100 张，最多翻 2 页 = 200 张），避免只显示内联视图的 10~15 张。
+        var nextAlbumsPath: String? = "/v1/catalog/\(sf)/artists/\(catalogID)/relationships/albums?limit=100"
+        var albumPages = 0
+        while let path = nextAlbumsPath, !path.isEmpty, albumPages < 2 {
+            albumPages += 1
+            guard let page = try? await requestJSON(path: path, credentials: credentials),
+                  let rows = page["data"] as? [[String: Any]], !rows.isEmpty else { break }
+            for row in rows {
+                if let alb = parseAlbum(row), seen.insert(alb.id).inserted {
+                    albums.append(alb)
+                }
+            }
+            nextAlbumsPath = page["next"] as? String
+        }
         return (artist, songs, albums, brief)
+    }
+
+    /// 隐藏式按 catalogID 查询 Apple Music 中文目录（依次尝试 cn / tw / hk），
+    /// 仅用于后台跨平台借源与歌词匹配，不改变界面上原本的英文/原语种显示。
+    func fetchChineseMetadata(catalogID: String, credentials: [String: String]? = nil) async -> (title: String, artist: String)? {
+        let cid = catalogID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cid.isEmpty else { return nil }
+        if let hit = lock.withLock({ chineseMetaCache[cid] }) {
+            return hit
+        }
+        let targets: [(sf: String, lang: String)] = [
+            ("cn", "zh-Hans-CN"),
+            ("tw", "zh-Hant-TW"),
+            ("hk", "zh-Hant-HK"),
+        ]
+        var resolved: (title: String, artist: String)? = nil
+        for target in targets {
+            guard let json = try? await requestJSON(
+                path: "/v1/catalog/\(target.sf)/songs/\(cid)",
+                query: ["l": target.lang],
+                credentials: credentials
+            ),
+            let first = (json["data"] as? [[String: Any]])?.first,
+            let attrs = first["attributes"] as? [String: Any],
+            let rawName = attrs["name"] as? String, !rawName.isEmpty else { continue }
+            if PlaybackTrackMatch.hasCJK(rawName) {
+                let zhTitle = PlaybackTrackMatch.toSimplified(rawName).trimmingCharacters(in: .whitespacesAndNewlines)
+                let rawArtist = (attrs["artistName"] as? String) ?? ""
+                let zhArtist = PlaybackTrackMatch.hasCJK(rawArtist)
+                    ? PlaybackTrackMatch.toSimplified(rawArtist).trimmingCharacters(in: .whitespacesAndNewlines)
+                    : rawArtist
+                resolved = (zhTitle, zhArtist)
+                break
+            }
+        }
+        lock.withLock {
+            if chineseMetaCache.count >= 512 { chineseMetaCache.removeAll(keepingCapacity: true) }
+            chineseMetaCache[cid] = resolved
+        }
+        return resolved
+    }
+
+    private func resolveCatalogArtistID(name: String, credentials: [String: String]? = nil) async -> String? {
+        let queries = [name] + PlaybackTrackMatch.artistAliasCandidates(for: name)
+        for q in queries {
+            guard let bundle = try? await search(keyword: q, limit: 5, offset: 0, credentials: credentials),
+                  !bundle.artists.isEmpty else { continue }
+            if let exact = bundle.artists.first(where: { PlaybackTrackMatch.artistMatches(name, $0.name) }) {
+                return exact.id
+            }
+            if let first = bundle.artists.first { return first.id }
+        }
+        return nil
     }
 
     // MARK: - Search
@@ -1292,17 +1424,36 @@ final class AppleMusicAPI: @unchecked Sendable {
         return Int(value & 0x3FFF_FFFF) + 7_000_000_000
     }
 
-    private func artworkURL(from value: Any?, size: Int = 600) -> String {
+    private func artworkURL(from value: Any?, size: Int = 2000) -> String {
         guard let dict = value as? [String: Any],
               var raw = dict["url"] as? String, !raw.isEmpty else { return "" }
-        raw = raw.replacingOccurrences(of: "{w}", with: "\(size)")
-            .replacingOccurrences(of: "{h}", with: "\(size)")
+        let origW = (dict["width"] as? Int) ?? 0
+        let origH = (dict["height"] as? Int) ?? 0
+        let targetW: Int
+        let targetH: Int
+        if origW > 0 && origH > 0 {
+            // 按原始比例取高清原图（上限 2000px，避免超大图占爆内存同时保证播放器/锁屏清晰）
+            let maxSide = max(origW, origH)
+            if maxSide > size {
+                let scale = Double(size) / Double(maxSide)
+                targetW = max(1, Int((Double(origW) * scale).rounded()))
+                targetH = max(1, Int((Double(origH) * scale).rounded()))
+            } else {
+                targetW = origW
+                targetH = origH
+            }
+        } else {
+            targetW = size
+            targetH = size
+        }
+        raw = raw.replacingOccurrences(of: "{w}", with: "\(targetW)")
+            .replacingOccurrences(of: "{h}", with: "\(targetH)")
             .replacingOccurrences(of: "{f}", with: "jpg")
         if raw.hasPrefix("//") { raw = "https:" + raw }
         return raw
     }
 
-    private func parseSong(_ dict: [String: Any], fallbackAlbumName: String? = nil, fallbackCover: URL? = nil) -> ProviderSong? {
+    private func parseSong(_ dict: [String: Any], fallbackAlbumName: String? = nil, fallbackCover: URL? = nil, fallbackArtist: ProviderArtist? = nil) -> ProviderSong? {
         guard let rawID = dict["id"] as? String, !rawID.isEmpty,
               let attrs = dict["attributes"] as? [String: Any],
               let name = attrs["name"] as? String, !name.isEmpty else { return nil }
@@ -1318,6 +1469,9 @@ final class AppleMusicAPI: @unchecked Sendable {
         if let artistRel = (((dict["relationships"] as? [String: Any])?["artists"] as? [String: Any])?["data"] as? [[String: Any]]),
            !artistRel.isEmpty {
             artistRefs = artistRel.compactMap { parseArtist($0) }
+        } else if let fallbackArtist, !fallbackArtist.id.isEmpty,
+                  artistName.isEmpty || PlaybackTrackMatch.artistMatches(artistName, fallbackArtist.name) {
+            artistRefs = [ProviderArtist(id: fallbackArtist.id, name: artistName.isEmpty ? fallbackArtist.name : artistName, coverURL: fallbackArtist.coverURL, source: .appleMusic)]
         }
         let albumRel = (((dict["relationships"] as? [String: Any])?["albums"] as? [String: Any])?["data"] as? [[String: Any]])?.first
         let albumID = albumRel?["id"] as? String

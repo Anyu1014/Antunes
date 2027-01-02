@@ -660,48 +660,101 @@ struct AppleMusicNowPlayingView: View {
                 .layoutPriority(-1)
             Spacer(minLength: 8)
             HStack(spacing: 6) {
-                playbackModeButton
-                panelToggleButton(
-                    icon: "text.bubble",
-                    label: "歌曲评论",
-                    selected: activePanel == .comments
-                ) {
-                    activePanel = activePanel == .comments ? .lyrics : .comments
-                    registerActivity()
-                }
-                .disabled(player.currentTrack == nil)
-
-                panelToggleButton(
-                    icon: "list.bullet",
-                    label: "待播清单",
-                    selected: activePanel == .queue
-                ) {
-                    activePanel = activePanel == .queue ? .lyrics : .queue
-                    registerActivity()
-                }
-
-                panelToggleButton(
-                    icon: "quote.bubble",
-                    label: "歌词",
-                    selected: activePanel == .lyrics && showsLyrics
-                ) {
-                    var transaction = Transaction(animation: nil)
-                    transaction.disablesAnimations = true
-                    withTransaction(transaction) {
-                        controlsCollapsed = false
-                    }
-                    withAnimation(AppleMusicMotion.artwork(reduced: reduceMotion)) {
-                        if activePanel == .lyrics {
-                            showsLyrics.toggle()
-                        } else {
-                            activePanel = .lyrics
-                            showsLyrics = true
-                        }
-                    }
-                    registerActivity()
+                ForEach(settings.appleMusicBottomActions) { action in
+                    appleMusicUtilityButton(for: action)
                 }
             }
             .fixedSize(horizontal: true, vertical: false)
+        }
+    }
+
+    @ViewBuilder
+    private func appleMusicUtilityButton(for action: PlayerBottomAction) -> some View {
+        switch action {
+        case .playMode:
+            playbackModeButton
+        case .comments:
+            panelToggleButton(
+                icon: "text.bubble",
+                label: "歌曲评论",
+                selected: activePanel == .comments
+            ) {
+                activePanel = activePanel == .comments ? .lyrics : .comments
+                registerActivity()
+            }
+            .disabled(player.currentTrack == nil)
+        case .queue:
+            panelToggleButton(
+                icon: "list.bullet",
+                label: "待播清单",
+                selected: activePanel == .queue
+            ) {
+                activePanel = activePanel == .queue ? .lyrics : .queue
+                registerActivity()
+            }
+        case .lyrics:
+            panelToggleButton(
+                icon: "quote.bubble",
+                label: "歌词",
+                selected: activePanel == .lyrics && showsLyrics
+            ) {
+                var transaction = Transaction(animation: nil)
+                transaction.disablesAnimations = true
+                withTransaction(transaction) {
+                    controlsCollapsed = false
+                }
+                withAnimation(AppleMusicMotion.artwork(reduced: reduceMotion)) {
+                    if activePanel == .lyrics {
+                        showsLyrics.toggle()
+                    } else {
+                        activePanel = .lyrics
+                        showsLyrics = true
+                    }
+                }
+                registerActivity()
+            }
+        case .soundEffects:
+            panelToggleButton(icon: "waveform", label: "音效", selected: false) {
+                showSoundEffects = true
+                registerActivity()
+            }
+        case .addToPlaylist:
+            panelToggleButton(icon: "music.note.list", label: "加入歌单", selected: false) {
+                guard player.currentTrack != nil else { return }
+                showAddToPlaylist = true
+                registerActivity()
+            }
+            .disabled(player.currentTrack == nil)
+        case .playNext:
+            panelToggleButton(icon: "text.line.first.and.arrowtriangle.forward", label: "下一首播放", selected: false) {
+                guard let track = player.currentTrack else { return }
+                player.addToPlayNext(track)
+                registerActivity()
+            }
+            .disabled(player.currentTrack == nil)
+        case .source:
+            PlaybackSourceMenu()
+                .foregroundStyle(.white.opacity(0.85))
+                .frame(width: 44, height: 44)
+        case .sleep:
+            SleepTimerMenu(player: player)
+                .foregroundStyle(.white.opacity(0.85))
+                .frame(width: 44, height: 44)
+        case .download:
+            if let track = player.currentTrack {
+                Menu {
+                    TrackDownloadActions(track: track, showsIcons: true)
+                } label: {
+                    Image(systemName: "arrow.down.circle")
+                        .font(.system(size: 20, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.85))
+                        .frame(width: 44, height: 44)
+                }
+                .accessibilityLabel("下载")
+            } else {
+                panelToggleButton(icon: "arrow.down.circle", label: "下载", selected: false) {}
+                    .disabled(true)
+            }
         }
     }
 

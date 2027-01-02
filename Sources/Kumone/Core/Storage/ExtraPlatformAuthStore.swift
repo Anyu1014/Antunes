@@ -136,6 +136,33 @@ final class ExtraPlatformAuthStore: ObservableObject {
         }
     }
 
+    /// 跨平台推荐/探索/搜索/详情用：包含 Spotify 与 Apple Music 在内的全部已保存扩展平台账号凭证
+    /// （不放进 `savedPlaybackAccounts()`，以免跨平台借源误向无官方音频流的平台请求播放链）。
+    func savedHomeAccount(for target: MusicPlatform) -> SavedPlaybackAccount? {
+        let source = target.source
+        for record in records where record.platform == target {
+            guard !AccountSessionHealth.isExpired(platform: target, id: record.id) else { continue }
+            let valid: Bool
+            switch target {
+            case .kugou: valid = record.credentials["token"]?.isEmpty == false
+            case .bodian: valid = BodianMusicAPI.validSession(record.credentials)
+            case .qishui: valid = QishuiMusicAPI.validSessionID(record.credentials["sessionid"] ?? "")
+            case .spotify: valid = SpotifyMusicAPI.validSession(record.credentials)
+            case .appleMusic: valid = AppleMusicAPI.validSession(record.credentials)
+            default: valid = false
+            }
+            if valid {
+                return SavedPlaybackAccount(
+                    platform: source,
+                    id: record.id,
+                    isMember: SavedPlaybackAccount.memberBadge(record.vipBadge),
+                    credentials: record.credentials
+                )
+            }
+        }
+        return nil
+    }
+
 
     func savedAccounts(for platform: MusicPlatform) -> [SavedAccountSummary] {
         savedAccounts.filter { $0.platform == platform }

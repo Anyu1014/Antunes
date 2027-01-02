@@ -80,13 +80,22 @@ struct HomeFeedBlockHeader: View {
     }
 }
 
+/// 在内存里持久保存「推荐页」和「精选/探索页」当前选中的平台板块与折叠态，
+/// 避免横竖屏切换导致视图重建时 `@State` 清零、跳回第一个平台。
+@MainActor
+final class DiscoveryPlatformSelectionStore: ObservableObject {
+    static let shared = DiscoveryPlatformSelectionStore()
+    @Published var homePlatform: HomeFeedBlock?
+    @Published var homeCollapsed: Set<HomeFeedBlock> = []
+    @Published var explorePlatform: MusicPlatform?
+    private init() {}
+}
+
 struct HomeFeedBlocksShelf: View {
     @EnvironmentObject private var account: AccountStore
     @AppStorage(HomeFeedBlock.blocksKey) private var homeFeedBlocks = ""
     @AppStorage(HomeFeedBlock.orderKey) private var homeFeedOrder = HomeFeedBlock.defaultOrder
-    /// 折叠状态只在本页生命周期内有效：重新进入推荐页恢复全部展开。
-    @State private var collapsed: Set<HomeFeedBlock> = []
-    @State private var selectedPlatform: HomeFeedBlock?
+    @ObservedObject private var selection = DiscoveryPlatformSelectionStore.shared
     @AppStorage(HomeFeedGrouping.storageKey) private var storedGrouping = ""
 
     private var grouping: HomeFeedGrouping {
@@ -104,10 +113,10 @@ struct HomeFeedBlocksShelf: View {
     var body: some View {
         Group {
             if grouping == .horizontal,
-               let active = ordered.first(where: { $0 == selectedPlatform }) ?? ordered.first {
+               let active = ordered.first(where: { $0 == selection.homePlatform }) ?? ordered.first {
                 let isIOS26 = ProcessInfo.processInfo.operatingSystemVersion.majorVersion == 26
                 let tabs = DiscoveryPlatformTabs(platforms: ordered.map(\.platform), selected: active.platform, label: "推荐平台") {
-                    selectedPlatform = HomeFeedBlock(rawValue: $0.rawValue)
+                    selection.homePlatform = HomeFeedBlock(rawValue: $0.rawValue)
                 }
                 let scroll = ScrollView {
                     VStack(spacing: 0) {
@@ -150,10 +159,10 @@ struct HomeFeedBlocksShelf: View {
         let header = HomeFeedBlockHeader(
             platform: block.platform,
             headerBar: headerBarEnabled,
-            isCollapsed: collapsed.contains(block)
+            isCollapsed: selection.homeCollapsed.contains(block)
         ) { toggleCollapsed(block) }
 
-        let isCollapsed = headerBarEnabled && collapsed.contains(block)
+        let isCollapsed = headerBarEnabled && selection.homeCollapsed.contains(block)
         // 始终是同一个 VStack：折叠只把内容换成空，展开/收起共用一条过渡，
         // 不会因为分支切换丢掉动画（原来折叠后整块换成 header 是瞬切）。
         VStack(alignment: .leading, spacing: headerBarEnabled ? Theme.Layout.sectionSpacing : 10) {
@@ -175,7 +184,7 @@ struct HomeFeedBlocksShelf: View {
 
     private func toggleCollapsed(_ block: HomeFeedBlock) {
         withAnimation(Self.collapseAnimation) {
-            if collapsed.contains(block) { collapsed.remove(block) } else { collapsed.insert(block) }
+            if selection.homeCollapsed.contains(block) { selection.homeCollapsed.remove(block) } else { selection.homeCollapsed.insert(block) }
         }
     }
 

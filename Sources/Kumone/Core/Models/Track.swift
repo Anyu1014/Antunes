@@ -58,9 +58,9 @@ struct AlbumRef: Codable, Hashable, Identifiable {
 /// and the legacy shape (`artists`/`album`/`duration`).
 struct Track: Codable, Hashable, Identifiable {
     let id: Int
-    let name: String
+    private(set) var name: String
     let platformSong: ProviderSong?
-    let artists: [ArtistRef]
+    private(set) var artists: [ArtistRef]
     private(set) var album: AlbumRef
     private(set) var preferActiveOfficial = false
     let durationMS: Int
@@ -83,6 +83,16 @@ struct Track: Codable, Hashable, Identifiable {
     func preferringActiveOfficial(_ value: Bool) -> Track {
         var copy = self
         copy.preferActiveOfficial = value
+        return copy
+    }
+
+    /// 仅用于后台跨平台借源与歌词匹配的临时副本，不改动界面与锁屏展示的原曲目信息。
+    func withMatchingMetadata(name newName: String, artist newArtist: String?) -> Track {
+        var copy = self
+        if !newName.isEmpty { copy.name = newName }
+        if let a = newArtist, !a.isEmpty {
+            copy.artists = [ArtistRef(id: artists.first?.id ?? 0, name: a)]
+        }
         return copy
     }
 

@@ -1,6 +1,10 @@
 import Combine
 import Foundation
 import Security
+#if os(iOS)
+import SwiftUI
+import UIKit
+#endif
 
 /// Login state and the user's library: profile, liked track IDs, playlists.
 @MainActor
@@ -737,6 +741,9 @@ final class ToastCenter: ObservableObject {
     private init() {}
 
     func show(_ message: String) {
+        #if os(iOS)
+        TopmostToastWindowHost.shared.ensureAttached()
+        #endif
         current = Toast(message: message)
         dismissTask?.cancel()
         dismissTask = Task {
@@ -746,3 +753,68 @@ final class ToastCenter: ObservableObject {
         }
     }
 }
+
+#if os(iOS)
+/// 透明且完全触摸穿透的最顶层窗口，保证 Toast 永远显示在所有 sheet / fullScreenCover / 插件弹窗之上。
+private final class PassthroughToastWindow: UIWindow {
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        nil
+    }
+}
+
+private struct TopmostToastOverlayView: View {
+    @ObservedObject private var toasts = ToastCenter.shared
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if let toast = toasts.current {
+                ToastView(toast: toast)
+                    .padding(.top, 8)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+            }
+            Spacer(minLength: 0)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .allowsHitTesting(false)
+        .animation(.spring(duration: 0.3), value: toasts.current)
+    }
+}
+
+@MainActor
+private final class TopmostToastWindowHost {
+    static let shared = TopmostToastWindowHost()
+    private var window: PassthroughToastWindow?
+
+    func ensureAttached() {
+        let activeScene = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .first { $0.activationState == .foregroundActive }
+            ?? UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+        guard let scene = activeScene else { return }
+        if let existing = window, existing.windowScene === scene {
+            existing.overrideUserInterfaceStyle = Self.resolvedInterfaceStyle()
+            existing.isHidden = false
+            return
+        }
+        let win = PassthroughToastWindow(windowScene: scene)
+        win.windowLevel = UIWindow.Level(rawValue: UIWindow.Level.alert.rawValue + 100)
+        win.backgroundColor = .clear
+        win.isUserInteractionEnabled = false
+        win.overrideUserInterfaceStyle = Self.resolvedInterfaceStyle()
+        let host = UIHostingController(rootView: TopmostToastOverlayView())
+        host.view.backgroundColor = .clear
+        host.view.isUserInteractionEnabled = false
+        win.rootViewController = host
+        win.isHidden = false
+        window = win
+    }
+
+    private static func resolvedInterfaceStyle() -> UIUserInterfaceStyle {
+        switch SettingsManager.shared.appearance {
+        case .light: return .light
+        case .dark: return .dark
+        case .auto: return .unspecified
+        }
+    }
+}
+#endif

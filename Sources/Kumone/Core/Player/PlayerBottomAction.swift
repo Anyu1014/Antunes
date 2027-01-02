@@ -17,6 +17,7 @@ enum PlayerBottomAction: String, CaseIterable, Codable, Identifiable, Hashable, 
     var id: String { rawValue }
 
     static let defaultOrder: [PlayerBottomAction] = [.lyrics, .comments, .queue]
+    static let appleMusicDefaultOrder: [PlayerBottomAction] = [.playMode, .comments, .queue, .lyrics]
     static let minimumCount = 2
     static let maximumCount = 5
 
@@ -52,14 +53,14 @@ enum PlayerBottomAction: String, CaseIterable, Codable, Identifiable, Hashable, 
 
     /// Keeps the user's order, drops unknown/duplicate entries, default-fills a
     /// missing selection and enforces the 2...5 button range.
-    static func normalize(_ rawValues: [String]) -> [PlayerBottomAction] {
+    static func normalize(_ rawValues: [String], defaultOrder fallback: [PlayerBottomAction] = defaultOrder) -> [PlayerBottomAction] {
         var result: [PlayerBottomAction] = []
         for raw in rawValues {
             guard let action = PlayerBottomAction(rawValue: raw), !result.contains(action) else { continue }
             result.append(action)
         }
-        if result.isEmpty { return defaultOrder }
-        for action in defaultOrder where result.count < minimumCount && !result.contains(action) {
+        if result.isEmpty { return fallback }
+        for action in fallback where result.count < minimumCount && !result.contains(action) {
             result.append(action)
         }
         for action in allCases where result.count < minimumCount && !result.contains(action) {

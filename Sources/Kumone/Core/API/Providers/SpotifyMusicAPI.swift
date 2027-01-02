@@ -413,19 +413,43 @@ final class SpotifyMusicAPI: @unchecked Sendable {
         return String(text[range])
     }
 
+    private static func upgradeSpotifyImageURL(_ raw: String) -> String {
+        var u = raw
+        if u.hasPrefix("http://") { u = "https://" + u.dropFirst(7) }
+        // Spotify CDN 用 hash 前缀编码分辨率：把 64px/160px/300px 缩略图直接升到 640px 原图。
+        u = u.replacingOccurrences(of: "ab67616d00004851", with: "ab67616d0000b273")
+        u = u.replacingOccurrences(of: "ab67616d00001e02", with: "ab67616d0000b273")
+        u = u.replacingOccurrences(of: "ab6761610000f178", with: "ab6761610000e5eb")
+        u = u.replacingOccurrences(of: "ab67616100005174", with: "ab6761610000e5eb")
+        u = u.replacingOccurrences(of: "ab67706f00000002", with: "ab67706f00000003")
+        return u
+    }
+
+    private static func inferredSpotifyImageWidth(_ url: String, width: Int, height: Int) -> Int {
+        let explicit = max(width, height)
+        if explicit > 0 { return explicit }
+        if url.contains("ab67616d0000b273") || url.contains("ab67616d000082c1")
+            || url.contains("ab6761610000e5eb") || url.contains("ab67706f00000003") { return 640 }
+        if url.contains("ab67616d00001e02") || url.contains("ab67616100005174")
+            || url.contains("ab67706f00000002") { return 300 }
+        if url.contains("ab6761610000f178") { return 160 }
+        if url.contains("ab67616d00004851") { return 64 }
+        return 1
+    }
+
     private static func bestImageURL(_ sources: Any?) -> URL? {
         guard let arr = sources as? [[String: Any]] else { return nil }
         var bestURL: String?
         var bestWidth = -1
         for item in arr {
             guard let raw = item["url"] as? String, !raw.isEmpty else { continue }
-            let w = item["width"] as? Int ?? 0
+            let w = inferredSpotifyImageWidth(raw, width: item["width"] as? Int ?? 0, height: item["height"] as? Int ?? 0)
             if bestURL == nil || w > bestWidth {
                 bestURL = raw
                 bestWidth = w
             }
         }
-        return bestURL.flatMap(URL.init(string:))
+        return bestURL.map(upgradeSpotifyImageURL).flatMap(URL.init(string:))
     }
 
     private static func stripHTML(_ html: String?) -> String {
@@ -828,7 +852,26 @@ final class SpotifyMusicAPI: @unchecked Sendable {
         let albumsCount = ((works["albums"] as? [String: Any])?["totalCount"] as? Int ?? 0)
             + ((works["singles"] as? [String: Any])?["totalCount"] as? Int ?? 0)
         let topRows = (works["topTracks"] as? [String: Any])?["items"] as? [[String: Any]] ?? []
-        let songs = topRows.compactMap { Self.parseSong($0["track"] as? [String: Any]) }
+        var songs: [ProviderSong] = []
+        var seenTrackIDs = Set<String>()
+        for row in topRows {
+            if let s = Self.parseSong(row["track"] as? [String: Any]),
+               let tid = s.spotify?.trackID, seenTrackIDs.insert(tid).inserted {
+                songs.append(s)
+            }
+        }
+        // Spotify queryArtistOverview 默认只返回前 10 首热门曲目；用 searchTracks 按歌手精确过滤补齐到最多 50 首。
+        let expandQueries = ["artist:\"\(name)\"", name]
+        for q in expandQueries where songs.count < 50 {
+            guard let extra = try? await searchSongs(keyword: q, limit: 50, offset: 0) else { continue }
+            for s in extra where songs.count < 50 {
+                guard let tid = s.spotify?.trackID,
+                      (s.spotify?.artists ?? []).contains(where: { $0.id == id }),
+                      seenTrackIDs.insert(tid).inserted else { continue }
+                songs.append(s)
+            }
+            if songs.count >= 30 { break }
+        }
         let artist = ProviderArtist(id: id, name: name, coverURL: avatar, source: .spotify)
         return (artist, songs, albumsCount)
     }
@@ -893,6 +936,103 @@ final class SpotifyMusicAPI: @unchecked Sendable {
         }
         let pub = try await getPublicPlaylist(id: pid)
         return [pub.playlist]
+    }
+
+    func searchArtists(keyword: String, limit: Int = 15) async throws -> [ProviderArtist] {
+        let trimmed = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+        let capped = max(1, min(limit, 30))
+        // 优先走官方 Web API /v1/search?type=artist（带头像）；若 WebPlayer token 受限再回退从 searchTracks 聚合歌手。
+        if var comps = URLComponents(string: "https://api.spotify.com/v1/search") {
+            comps.queryItems = [
+                URLQueryItem(name: "q", value: trimmed),
+                URLQueryItem(name: "type", value: "artist"),
+                URLQueryItem(name: "limit", value: "\(capped)"),
+            ]
+            if let url = comps.url,
+               let body = try? await sendJSON(url: url, allow404Nil: true),
+               let items = ((body["artists"] as? [String: Any])?["items"] as? [[String: Any]]),
+               !items.isEmpty {
+                var out: [ProviderArtist] = []
+                var seen = Set<String>()
+                for item in items {
+                    let id = (item["id"] as? String) ?? ""
+                    let name = ((item["name"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !id.isEmpty, !name.isEmpty, seen.insert(id).inserted else { continue }
+                    let imgs = (item["images"] as? [[String: Any]]) ?? []
+                    let cover = (imgs.first?["url"] as? String).flatMap(URL.init(string:))
+                    out.append(ProviderArtist(id: id, name: name, coverURL: cover, source: .spotify))
+                }
+                if !out.isEmpty { return out }
+            }
+        }
+        let songs = try await searchSongs(keyword: trimmed, limit: 30, offset: 0)
+        var counts: [String: Int] = [:]
+        var byID: [String: (name: String, cover: URL?)] = [:]
+        for song in songs {
+            for ar in song.spotify?.artists ?? [] where !ar.id.isEmpty && !ar.name.isEmpty {
+                counts[ar.id, default: 0] += 1
+                if byID[ar.id] == nil {
+                    byID[ar.id] = (ar.name, song.coverURL)
+                }
+            }
+        }
+        let lower = trimmed.lowercased()
+        let sortedIDs = byID.keys.sorted { lhs, rhs in
+            let ln = byID[lhs]?.name.lowercased() ?? ""
+            let rn = byID[rhs]?.name.lowercased() ?? ""
+            let le = ln == lower ? 2 : (ln.contains(lower) || lower.contains(ln) ? 1 : 0)
+            let re = rn == lower ? 2 : (rn.contains(lower) || lower.contains(rn) ? 1 : 0)
+            if le != re { return le > re }
+            return (counts[lhs] ?? 0) > (counts[rhs] ?? 0)
+        }
+        return sortedIDs.prefix(capped).compactMap { id in
+            guard let info = byID[id] else { return nil }
+            return ProviderArtist(id: id, name: info.name, coverURL: info.cover, source: .spotify)
+        }
+    }
+
+    func searchAlbums(keyword: String, limit: Int = 20) async throws -> [ProviderAlbum] {
+        let trimmed = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+        let capped = max(1, min(limit, 30))
+        if var comps = URLComponents(string: "https://api.spotify.com/v1/search") {
+            comps.queryItems = [
+                URLQueryItem(name: "q", value: trimmed),
+                URLQueryItem(name: "type", value: "album"),
+                URLQueryItem(name: "limit", value: "\(capped)"),
+            ]
+            if let url = comps.url,
+               let body = try? await sendJSON(url: url, allow404Nil: true),
+               let items = ((body["albums"] as? [String: Any])?["items"] as? [[String: Any]]),
+               !items.isEmpty {
+                var out: [ProviderAlbum] = []
+                var seen = Set<String>()
+                for item in items {
+                    let id = (item["id"] as? String) ?? ""
+                    let name = ((item["name"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !id.isEmpty, !name.isEmpty, seen.insert(id).inserted else { continue }
+                    let imgs = (item["images"] as? [[String: Any]]) ?? []
+                    let cover = (imgs.first?["url"] as? String).flatMap(URL.init(string:))
+                    let artistNames = ((item["artists"] as? [[String: Any]]) ?? [])
+                        .compactMap { $0["name"] as? String }.joined(separator: " / ")
+                    let total = (item["total_tracks"] as? Int) ?? 0
+                    out.append(ProviderAlbum(id: id, name: name, artistName: artistNames, coverURL: cover, source: .spotify, trackCount: total))
+                }
+                if !out.isEmpty { return out }
+            }
+        }
+        let songs = try await searchSongs(keyword: trimmed, limit: 30, offset: 0)
+        var out: [ProviderAlbum] = []
+        var seen = Set<String>()
+        for song in songs {
+            let aid = song.spotify?.albumID ?? ""
+            let aname = song.album.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !aid.isEmpty, !aname.isEmpty, seen.insert(aid).inserted else { continue }
+            out.append(ProviderAlbum(id: aid, name: aname, artistName: song.artists, coverURL: song.coverURL, source: .spotify, trackCount: 0))
+            if out.count >= capped { break }
+        }
+        return out
     }
 
     func getLyrics(trackID: String) async throws -> String? {

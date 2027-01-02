@@ -348,7 +348,7 @@ final class SpotifyMusicApi {
             headers.put("Accept", "application/json");
             headers.put("Accept-Language", "en-US,en;q=0.9");
             headers.put("App-Platform", "WebPlayer");
-            headers.put("Origin", "https://open.spotify.com/");
+            headers.put("Origin", "https://open.spotify.com");
             headers.put("Referer", "https://open.spotify.com/");
             headers.put("Cookie", "sp_dc=" + spDc);
 
@@ -461,7 +461,7 @@ final class SpotifyMusicApi {
             Map<String, String> headers = new LinkedHashMap<>();
             headers.put("User-Agent", WEB_UA);
             headers.put("Accept", "application/json");
-            headers.put("Origin", "https://open.spotify.com/");
+            headers.put("Origin", "https://open.spotify.com");
             headers.put("Referer", "https://open.spotify.com/");
             HttpResult res = httpRequest(SERVER_TIME_URL, "GET", null, headers, 6000);
             if (res.status >= 200 && res.status < 300) {
@@ -507,8 +507,19 @@ final class SpotifyMusicApi {
         } else if (res.status == 403 && bundle.refresh.startsWith(WEB_PREFIX)) {
             ctok = getClientToken(bundle.clientId, true);
             res = execAuth(url, method, jsonBody, extraHeaders, bundle.access, ctok);
+            if (res.status == 403) {
+                bundle = accessTokenBundle(creds, bundle.access);
+                ctok = getClientToken(bundle.clientId, true);
+                res = execAuth(url, method, jsonBody, extraHeaders, bundle.access, ctok);
+            }
         }
         if (res.status == 404 && allow404Null) return null;
+        if (res.status == 401) {
+            throw new IllegalStateException(I18n.t("Spotify 登录已失效，请重新登录", "Spotify session expired. Please sign in again."));
+        }
+        if (res.status == 403) {
+            throw new IllegalStateException(I18n.t("Spotify 拒绝了请求（HTTP 403）", "Spotify refused the request (HTTP 403)."));
+        }
         if (res.status < 200 || res.status >= 300) {
             throw new IllegalStateException("Spotify HTTP " + res.status);
         }
@@ -819,13 +830,40 @@ final class SpotifyMusicApi {
             .put("name", profile.optString("name", ""))
             .put("coverUrl", bestImageUrl(avatar != null ? avatar.optJSONArray("sources") : null));
         JSONArray tracks = new JSONArray();
+        Set<String> seenTrackIds = new HashSet<>();
         JSONObject disc = union.optJSONObject("discography");
         JSONObject top = disc != null ? disc.optJSONObject("topTracks") : null;
         JSONArray items = top != null ? top.optJSONArray("items") : null;
         for (int i = 0; items != null && i < items.length(); i++) {
             JSONObject row = items.optJSONObject(i);
             JSONObject s = parseSong(row != null ? row.optJSONObject("track") : null, null, null);
-            if (s != null) tracks.put(s);
+            if (s != null && seenTrackIds.add(s.optString("spotifyTrackId", s.optString("id")))) {
+                tracks.put(s);
+            }
+        }
+        String artistName = profile.optString("name", "").trim();
+        if (!artistName.isEmpty() && tracks.length() < 50) {
+            String[] expandQueries = new String[]{"artist:\"" + artistName + "\"", artistName};
+            for (String eq : expandQueries) {
+                if (tracks.length() >= 30) break;
+                try {
+                    JSONObject sr = search(eq, 1, 50, creds);
+                    JSONArray extra = sr != null ? sr.optJSONArray("songs") : null;
+                    for (int i = 0; extra != null && i < extra.length() && tracks.length() < 50; i++) {
+                        JSONObject s = extra.optJSONObject(i);
+                        if (s == null) continue;
+                        String tid = s.optString("spotifyTrackId", "");
+                        if (tid.isEmpty() || seenTrackIds.contains(tid)) continue;
+                        JSONArray ars = s.optJSONArray("ar");
+                        boolean belongs = false;
+                        for (int j = 0; ars != null && j < ars.length(); j++) {
+                            JSONObject a = ars.optJSONObject(j);
+                            if (a != null && artistId.equals(a.optString("id", ""))) { belongs = true; break; }
+                        }
+                        if (belongs && seenTrackIds.add(tid)) tracks.put(s);
+                    }
+                } catch (Exception ignored) {}
+            }
         }
         return new JSONObject().put("artist", artist).put("tracks", tracks);
     }
@@ -877,7 +915,101 @@ final class SpotifyMusicApi {
             }
             return out;
         }
-        if (type != 1 || creds == null || creds.optString("refresh_token", "").isEmpty()) return out;
+        if ((type != 1 && type != 10 && type != 100) || creds == null || creds.optString("refresh_token", "").isEmpty()) return out;
+
+        if (type == 100) {
+            JSONArray artists = new JSONArray();
+            Set<String> seen = new HashSet<>();
+            try {
+                String url = "https://api.spotify.com/v1/search?q=" + java.net.URLEncoder.encode(trimmed, "UTF-8")
+                    + "&type=artist&limit=" + Math.min(Math.max(limit, 1), 30);
+                JSONObject body = sendJson(url, "GET", null, null, true, creds);
+                JSONObject artistsObj = body != null ? body.optJSONObject("artists") : null;
+                JSONArray items = artistsObj != null ? artistsObj.optJSONArray("items") : null;
+                for (int i = 0; items != null && i < items.length(); i++) {
+                    JSONObject it = items.optJSONObject(i);
+                    if (it == null) continue;
+                    String id = it.optString("id", "");
+                    String name = it.optString("name", "").trim();
+                    if (id.isEmpty() || name.isEmpty() || !seen.add(id)) continue;
+                    JSONArray imgs = it.optJSONArray("images");
+                    String cover = (imgs != null && imgs.length() > 0 && imgs.optJSONObject(0) != null)
+                        ? imgs.optJSONObject(0).optString("url", "") : "";
+                    artists.put(new JSONObject().put("id", id).put("name", name).put("picUrl", cover).put("platform", "spotify"));
+                }
+            } catch (Exception ignored) {}
+            if (artists.length() == 0) {
+                JSONObject songRes = search(trimmed, 1, 25, creds);
+                JSONArray songs = songRes.optJSONArray("songs");
+                for (int i = 0; songs != null && i < songs.length(); i++) {
+                    JSONObject s = songs.optJSONObject(i);
+                    if (s == null) continue;
+                    JSONArray ar = s.optJSONArray("ar");
+                    for (int j = 0; ar != null && j < ar.length(); j++) {
+                        JSONObject a = ar.optJSONObject(j);
+                        if (a == null) continue;
+                        String id = a.optString("id", "");
+                        String name = a.optString("name", "").trim();
+                        if (id.isEmpty() || name.isEmpty() || !seen.add(id)) continue;
+                        artists.put(new JSONObject().put("id", id).put("name", name).put("picUrl", s.optString("cover", "")).put("platform", "spotify"));
+                    }
+                }
+            }
+            out.put("artists", artists);
+            return out;
+        }
+        if (type == 10) {
+            JSONArray albums = new JSONArray();
+            Set<String> seen = new HashSet<>();
+            try {
+                String url = "https://api.spotify.com/v1/search?q=" + java.net.URLEncoder.encode(trimmed, "UTF-8")
+                    + "&type=album&limit=" + Math.min(Math.max(limit, 1), 30);
+                JSONObject body = sendJson(url, "GET", null, null, true, creds);
+                JSONObject albumsObj = body != null ? body.optJSONObject("albums") : null;
+                JSONArray items = albumsObj != null ? albumsObj.optJSONArray("items") : null;
+                for (int i = 0; items != null && i < items.length(); i++) {
+                    JSONObject it = items.optJSONObject(i);
+                    if (it == null) continue;
+                    String id = it.optString("id", "");
+                    String name = it.optString("name", "").trim();
+                    if (id.isEmpty() || name.isEmpty() || !seen.add(id)) continue;
+                    JSONArray imgs = it.optJSONArray("images");
+                    String cover = (imgs != null && imgs.length() > 0 && imgs.optJSONObject(0) != null)
+                        ? imgs.optJSONObject(0).optString("url", "") : "";
+                    JSONArray ar = it.optJSONArray("artists");
+                    String artistName = (ar != null && ar.length() > 0 && ar.optJSONObject(0) != null)
+                        ? ar.optJSONObject(0).optString("name", "") : "";
+                    albums.put(new JSONObject()
+                        .put("id", id)
+                        .put("name", name)
+                        .put("picUrl", cover)
+                        .put("artist", new JSONObject().put("name", artistName))
+                        .put("size", it.optInt("total_tracks", 0))
+                        .put("platform", "spotify"));
+                }
+            } catch (Exception ignored) {}
+            if (albums.length() == 0) {
+                JSONObject songRes = search(trimmed, 1, 25, creds);
+                JSONArray songs = songRes.optJSONArray("songs");
+                for (int i = 0; songs != null && i < songs.length(); i++) {
+                    JSONObject s = songs.optJSONObject(i);
+                    JSONObject al = s != null ? s.optJSONObject("al") : null;
+                    if (al == null) continue;
+                    String id = al.optString("id", "");
+                    String name = al.optString("name", "").trim();
+                    if (id.isEmpty() || name.isEmpty() || !seen.add(id)) continue;
+                    albums.put(new JSONObject()
+                        .put("id", id)
+                        .put("name", name)
+                        .put("picUrl", al.optString("picUrl", s.optString("cover", "")))
+                        .put("artist", new JSONObject().put("name", s.optString("artist", "")))
+                        .put("size", 0)
+                        .put("platform", "spotify"));
+                }
+            }
+            out.put("albums", albums);
+            return out;
+        }
 
         JSONArray songs = new JSONArray();
         Set<String> seen = new HashSet<>();
@@ -1508,6 +1640,29 @@ final class SpotifyMusicApi {
         }
     }
 
+    private static String upgradeSpotifyImageUrl(String raw) {
+        if (raw == null || raw.isEmpty()) return "";
+        String u = raw.startsWith("http://") ? ("https://" + raw.substring(7)) : raw;
+        u = u.replace("ab67616d00004851", "ab67616d0000b273");
+        u = u.replace("ab67616d00001e02", "ab67616d0000b273");
+        u = u.replace("ab6761610000f178", "ab6761610000e5eb");
+        u = u.replace("ab67616100005174", "ab6761610000e5eb");
+        u = u.replace("ab67706f00000002", "ab67706f00000003");
+        return u;
+    }
+
+    private static int inferredSpotifyImageWidth(String url, int width, int height) {
+        int explicit = Math.max(width, height);
+        if (explicit > 0) return explicit;
+        if (url.contains("ab67616d0000b273") || url.contains("ab67616d000082c1")
+            || url.contains("ab6761610000e5eb") || url.contains("ab67706f00000003")) return 640;
+        if (url.contains("ab67616d00001e02") || url.contains("ab67616100005174")
+            || url.contains("ab67706f00000002")) return 300;
+        if (url.contains("ab6761610000f178")) return 160;
+        if (url.contains("ab67616d00004851")) return 64;
+        return 1;
+    }
+
     private static String bestImageUrl(JSONArray sources) {
         if (sources == null) return "";
         String best = "";
@@ -1516,13 +1671,14 @@ final class SpotifyMusicApi {
             JSONObject s = sources.optJSONObject(i);
             if (s == null) continue;
             String u = s.optString("url", "");
-            int w = s.optInt("width", 0);
-            if (!u.isEmpty() && (best.isEmpty() || w > bestW)) {
+            if (u.isEmpty()) continue;
+            int w = inferredSpotifyImageWidth(u, s.optInt("width", 0), s.optInt("height", 0));
+            if (best.isEmpty() || w > bestW) {
                 best = u;
                 bestW = w;
             }
         }
-        return best;
+        return upgradeSpotifyImageUrl(best);
     }
 
     private static String formatTimestamp(long ms) {
@@ -1591,7 +1747,7 @@ final class SpotifyMusicApi {
         conn.setRequestMethod(method);
         conn.setConnectTimeout(timeoutMs);
         conn.setReadTimeout(timeoutMs);
-        conn.setInstanceFollowRedirects(false);
+        conn.setInstanceFollowRedirects("GET".equalsIgnoreCase(method));
         if (headers != null) {
             for (Map.Entry<String, String> e : headers.entrySet()) {
                 conn.setRequestProperty(e.getKey(), e.getValue());

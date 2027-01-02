@@ -795,12 +795,10 @@ final class ExtraPlatformRouter {
         case .bodian:
             songs = try await BodianMusicAPI.shared.albumDetail(item.id).songs
         case .spotify:
-            if let creds = ProviderPlatformOverride.homeCredentials(for: .spotify), !creds.isEmpty {
-                try? SpotifyMusicAPI.shared.restore(creds)
-            }
+            await ensureSpotifyRestored()
             songs = try await SpotifyMusicAPI.shared.getAlbumDetail(id: item.id).songs
         case .appleMusic:
-            let creds = ProviderPlatformOverride.homeCredentials(for: .appleMusic)
+            let creds = await savedCredentials(for: .appleMusic)
             songs = try await AppleMusicAPI.shared.getAlbumDetail(id: item.id, credentials: creds).songs
         case .netease, .qq:
             throw MusicProviderError.unsupported
@@ -860,13 +858,19 @@ final class ExtraPlatformRouter {
             let resolvedID = try await resolveBodianArtistID(catalogID: id, item: item)
             songs = try await BodianMusicAPI.shared.artistDetail(resolvedID).songs
         case .spotify:
-            if let creds = ProviderPlatformOverride.homeCredentials(for: .spotify), !creds.isEmpty {
-                try? SpotifyMusicAPI.shared.restore(creds)
+            await ensureSpotifyRestored()
+            let detail = try await SpotifyMusicAPI.shared.getArtistDetail(id: item.id)
+            songs = detail.songs
+            if let cover = detail.artist.coverURL {
+                catalog.artists[id] = ProviderArtist(id: item.id, name: detail.artist.name.isEmpty ? item.name : detail.artist.name, coverURL: cover, source: .spotify)
             }
-            songs = try await SpotifyMusicAPI.shared.getArtistDetail(id: item.id).songs
         case .appleMusic:
-            let creds = ProviderPlatformOverride.homeCredentials(for: .appleMusic)
-            songs = try await AppleMusicAPI.shared.getArtistDetail(id: item.id, credentials: creds).songs
+            let creds = await savedCredentials(for: .appleMusic)
+            let detail = try await AppleMusicAPI.shared.getArtistDetail(id: item.id, fallbackName: item.name, credentials: creds)
+            songs = detail.songs
+            if let artist = detail.artist, let cover = artist.coverURL {
+                catalog.artists[id] = ProviderArtist(id: artist.id.isEmpty ? item.id : artist.id, name: artist.name.isEmpty ? item.name : artist.name, coverURL: cover, source: .appleMusic)
+            }
         case .netease, .qq:
             throw MusicProviderError.unsupported
         }
@@ -877,11 +881,12 @@ final class ExtraPlatformRouter {
                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
             return obj
         }
+        let resolvedItem = catalog.artists[id] ?? item
         let artistObj: [String: Any] = [
             "id": id,
-            "name": item.name,
-            "picUrl": item.coverURL?.absoluteString ?? mapped.first?.album.picUrl ?? "",
-            "img1v1Url": item.coverURL?.absoluteString ?? "",
+            "name": resolvedItem.name,
+            "picUrl": resolvedItem.coverURL?.absoluteString ?? mapped.first?.album.picUrl ?? "",
+            "img1v1Url": resolvedItem.coverURL?.absoluteString ?? "",
             "briefDesc": "",
         ]
         return try PlatformMusicAPI.decode(MusicAPI.ArtistResponse.self, ["artist": artistObj, "hotSongs": songJSONs])
@@ -909,10 +914,12 @@ final class ExtraPlatformRouter {
             albums = page.albums
             hasMore = page.hasMore && !albums.isEmpty
         case .spotify:
+            await ensureSpotifyRestored()
             albums = try await SpotifyMusicAPI.shared.getArtistAlbums(id: item.id, limit: limit, offset: offset)
             hasMore = albums.count >= limit
         case .appleMusic:
-            albums = offset == 0 ? (try await AppleMusicAPI.shared.getArtistDetail(id: item.id).albums) : []
+            let creds = await savedCredentials(for: .appleMusic)
+            albums = offset == 0 ? (try await AppleMusicAPI.shared.getArtistDetail(id: item.id, fallbackName: item.name, credentials: creds).albums) : []
             hasMore = false
         case .netease, .qq:
             albums = []
@@ -948,10 +955,12 @@ final class ExtraPlatformRouter {
             songs = page.songs
             hasMore = page.hasMore && !songs.isEmpty
         case .spotify:
+            await ensureSpotifyRestored()
             songs = offset == 0 ? (try await SpotifyMusicAPI.shared.getArtistDetail(id: item.id).songs) : []
             hasMore = false
         case .appleMusic:
-            songs = offset == 0 ? (try await AppleMusicAPI.shared.getArtistDetail(id: item.id).songs) : []
+            let creds = await savedCredentials(for: .appleMusic)
+            songs = offset == 0 ? (try await AppleMusicAPI.shared.getArtistDetail(id: item.id, fallbackName: item.name, credentials: creds).songs) : []
             hasMore = false
         case .netease, .qq:
             songs = []
@@ -978,10 +987,30 @@ final class ExtraPlatformRouter {
         return matched.id
     }
 
+    private func savedCredentials(for platform: MusicPlatform) async -> [String: String]? {
+        if let creds = ProviderPlatformOverride.homeCredentials(for: platform), !creds.isEmpty {
+            return creds
+        }
+        return await MainActor.run {
+            ExtraPlatformAuthStore.shared.savedHomeAccount(for: platform)?.credentials
+        }
+    }
+
+    private func ensureSpotifyRestored() async {
+        if SpotifyMusicAPI.shared.isLoggedIn { return }
+        if let creds = await savedCredentials(for: .spotify), !creds.isEmpty {
+            try? SpotifyMusicAPI.shared.restore(creds)
+        }
+    }
+
     // MARK: - Search
 
     func search(_ keyword: String, type: MusicAPI.SearchType, limit: Int, offset: Int, platform: MusicPlatform? = nil) async throws -> MusicAPI.SearchResult {
         guard let provider = platform ?? activePlatform, provider.isExtraPlatform else { throw MusicProviderError.unsupported }
+        if provider == .spotify {
+            await ensureSpotifyRestored()
+        }
+        let appleCreds = provider == .appleMusic ? await savedCredentials(for: .appleMusic) : nil
         let ticket = MusicProviderContext.shared.ticket
         let page = max(1, offset / max(1, limit) + 1)
         var payload: [String: Any] = [:]
@@ -994,7 +1023,7 @@ final class ExtraPlatformRouter {
             case .qishui: songs = try await QishuiMusicAPI.shared.search(keyword: keyword, type: .songs, limit: limit, offset: offset).songs
             case .bodian: songs = try await BodianMusicAPI.shared.searchSongs(keyword: keyword, limit: limit, offset: offset).songs
             case .spotify: songs = try await SpotifyMusicAPI.shared.searchSongs(keyword: keyword, limit: limit, offset: offset)
-            case .appleMusic: songs = try await AppleMusicAPI.shared.search(keyword: keyword, limit: limit, offset: offset).songs
+            case .appleMusic: songs = try await AppleMusicAPI.shared.search(keyword: keyword, limit: limit, offset: offset, credentials: appleCreds).songs
             default: songs = []
             }
             try MusicProviderContext.shared.check(ticket)
@@ -1008,7 +1037,7 @@ final class ExtraPlatformRouter {
             case .qishui: lists = try await QishuiMusicAPI.shared.search(keyword: keyword, type: .playlists, limit: limit, offset: offset).playlists
             case .bodian: lists = try await BodianMusicAPI.shared.searchPlaylists(keyword: keyword, limit: limit, offset: offset).playlists
             case .spotify: lists = offset == 0 ? (try await SpotifyMusicAPI.shared.searchPlaylists(keyword: keyword)) : []
-            case .appleMusic: lists = try await AppleMusicAPI.shared.search(keyword: keyword, limit: limit, offset: offset).playlists
+            case .appleMusic: lists = try await AppleMusicAPI.shared.search(keyword: keyword, limit: limit, offset: offset, credentials: appleCreds).playlists
             default: lists = []
             }
             try MusicProviderContext.shared.check(ticket)
@@ -1021,7 +1050,8 @@ final class ExtraPlatformRouter {
             case .kugou: albums = try await KugouMusicAPI.shared.searchAlbums(keyword: keyword, limit: limit)
             case .qishui: albums = try await QishuiMusicAPI.shared.search(keyword: keyword, type: .albums, limit: limit, offset: offset).albums
             case .bodian: albums = try await BodianMusicAPI.shared.searchAlbums(keyword: keyword, limit: limit, offset: offset).albums
-            case .appleMusic: albums = try await AppleMusicAPI.shared.search(keyword: keyword, limit: limit, offset: offset).albums
+            case .spotify: albums = offset == 0 ? (try await SpotifyMusicAPI.shared.searchAlbums(keyword: keyword, limit: limit)) : []
+            case .appleMusic: albums = try await AppleMusicAPI.shared.search(keyword: keyword, limit: limit, offset: offset, credentials: appleCreds).albums
             default: albums = []
             }
             try MusicProviderContext.shared.check(ticket)
@@ -1033,7 +1063,8 @@ final class ExtraPlatformRouter {
             case .kugou: artists = try await KugouMusicAPI.shared.searchArtists(keyword: keyword, limit: limit)
             case .qishui: artists = try await QishuiMusicAPI.shared.search(keyword: keyword, type: .artists, limit: limit, offset: offset).artists
             case .bodian: artists = try await BodianMusicAPI.shared.searchArtists(keyword: keyword, limit: limit, offset: offset).artists
-            case .appleMusic: artists = try await AppleMusicAPI.shared.search(keyword: keyword, limit: limit, offset: offset).artists
+            case .spotify: artists = offset == 0 ? (try await SpotifyMusicAPI.shared.searchArtists(keyword: keyword, limit: limit)) : []
+            case .appleMusic: artists = try await AppleMusicAPI.shared.search(keyword: keyword, limit: limit, offset: offset, credentials: appleCreds).artists
             default: artists = []
             }
             try MusicProviderContext.shared.check(ticket)
@@ -1931,9 +1962,7 @@ final class ExtraPlatformRouter {
 
     func spotifyHomeDiscovery(refresh: Bool = false) async throws -> SpotifyHomeData {
         guard activePlatform == .spotify else { throw MusicProviderError.unsupported }
-        if let creds = ProviderPlatformOverride.homeCredentials(for: .spotify), !creds.isEmpty {
-            try? SpotifyMusicAPI.shared.restore(creds)
-        }
+        await ensureSpotifyRestored()
         let ticket = MusicProviderContext.shared.ticket
         async let feedTask = try SpotifyMusicAPI.shared.getHomeFeed(refresh: refresh)
         async let albumsTask = try? SpotifyMusicAPI.shared.getNewAlbums(limit: 20, offset: 0)
