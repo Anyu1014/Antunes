@@ -1844,6 +1844,26 @@ final class PlayerService: ObservableObject {
                 if await loadAlternateSource(for: track, generation: generation, resumeAt: resumeAt,
                                              requested: tier, exactTier: tier) { return }
             }
+            // 严格逐档降级仍未命中（例如目标设了无损以上，而各源最高仅极高/标准或存在未标注档位的可用流）：
+            // 绝不无故跳过，依次兜底：非试听官方流 → 非严格备用源 → 官方试听。
+            if let officialTop, !officialTop.isTrial,
+               generation == resolveGeneration, PlaybackSources.shared.mode == mode,
+               accountScope == offlineAccountScope {
+                await installOfficialPlayback(officialTop, for: track, generation: generation,
+                                              activeOfficial: activeOfficial, resumeAt: resumeAt)
+                return
+            }
+            attemptedPlaybackSources.removeAll()
+            if await loadAlternateSource(for: track, generation: generation, resumeAt: resumeAt,
+                                         requested: preferred, exactTier: nil) { return }
+            if let officialTop, generation == resolveGeneration, PlaybackSources.shared.mode == mode,
+               accountScope == offlineAccountScope {
+                isTrial = true
+                ToastCenter.shared.show(String(localized: "VIP 歌曲，当前为试听片段", bundle: AppLanguage.bundle))
+                await installOfficialPlayback(officialTop, for: track, generation: generation,
+                                              activeOfficial: activeOfficial, resumeAt: resumeAt)
+                return
+            }
             if generation == resolveGeneration { handleUnplayable(track) }
             return
         }

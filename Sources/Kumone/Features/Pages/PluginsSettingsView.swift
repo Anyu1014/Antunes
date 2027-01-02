@@ -1,19 +1,67 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// 设置 → 「插件」管理视图（与「音源管理」完全独立）。
-struct PluginsSettingsSection: View {
+/// 独立于 `Form`/`Section` 的插件弹窗状态，避免 SwiftUI 刷新 `Section` 时把详情 sheet 强制收回。
+@MainActor
+final class PluginsSettingsPresentation: ObservableObject {
+    struct SheetTarget: Identifiable, Equatable {
+        let id: String
+    }
+
+    @Published var selectedPluginID: SheetTarget?
+    @Published var showingURLPrompt = false
+    @Published var urlInput = ""
+    @Published var busy = false
+}
+
+/// 挂在 `SettingsView` 最外层（与 `CustomSourcesPresenter` 同级），脱离 `Form`/`Section` 生命周期。
+struct PluginsSettingsPresenter: ViewModifier {
+    @ObservedObject var presentation: PluginsSettingsPresentation
     @ObservedObject private var manager = AntunesPluginManager.shared
     @ObservedObject private var toasts = ToastCenter.shared
 
-    @State private var showingFileImporter = false
-    @State private var showingURLPrompt = false
-    @State private var urlInput = ""
-    @State private var busy = false
-    @State private var selectedPlugin: InstalledAntunesPlugin?
+    func body(content: Content) -> some View {
+        content
+            #if os(iOS)
+            .sheet(item: $presentation.selectedPluginID) { target in
+                PluginDetailSheet(pluginId: target.id)
+            }
+            .alert("从链接导入插件", isPresented: $presentation.showingURLPrompt) {
+                TextField("https://.../demo.antunesplugin", text: $presentation.urlInput)
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                Button("取消", role: .cancel) {}
+                Button("导入") {
+                    let raw = presentation.urlInput
+                    Task { await importFromURL(raw) }
+                }
+            } message: {
+                Text("输入 .antunesplugin 插件包的下载地址")
+            }
+            #endif
+    }
+
+    private func importFromURL(_ raw: String) async {
+        presentation.busy = true
+        defer { presentation.busy = false }
+        do {
+            let installed = try await manager.install(fromURLString: raw)
+            toasts.show("已安装插件：\(installed.manifest.name.localized)")
+        } catch {
+            toasts.show(error.localizedDescription)
+        }
+    }
+}
+
+/// 设置 → 「插件」管理视图（与「音源管理」完全独立）。
+struct PluginsSettingsSection: View {
+    @ObservedObject var presentation: PluginsSettingsPresentation
+    @ObservedObject private var manager = AntunesPluginManager.shared
+    @ObservedObject private var toasts = ToastCenter.shared
+    @EnvironmentObject private var fileImporter: FilePicker
 
     private static let pluginFileTypes: [UTType] = {
-        var types: [UTType] = [.json, .zip, .data]
+        var types: [UTType] = [.item, .data, .json, .zip]
         if let custom = UTType(filenameExtension: "antunesplugin") {
             types.insert(custom, at: 0)
         }
@@ -36,7 +84,7 @@ struct PluginsSettingsSection: View {
                 ForEach(manager.plugins) { plugin in
                     HStack(spacing: 12) {
                         Button {
-                            selectedPlugin = plugin
+                            presentation.selectedPluginID = PluginsSettingsPresentation.SheetTarget(id: plugin.id)
                         } label: {
                             VStack(alignment: .leading, spacing: 3) {
                                 HStack(spacing: 6) {
@@ -81,19 +129,21 @@ struct PluginsSettingsSection: View {
 
         Section {
             Button {
-                showingFileImporter = true
+                fileImporter.present(Self.pluginFileTypes, asCopy: true, allowsMultipleSelection: false) { result in
+                    handleFileImport(result)
+                }
             } label: {
                 Label("从文件导入插件 (.antunesplugin)", systemImage: "square.and.arrow.down")
             }
-            .disabled(busy)
+            .disabled(presentation.busy)
 
             Button {
-                urlInput = ""
-                showingURLPrompt = true
+                presentation.urlInput = ""
+                presentation.showingURLPrompt = true
             } label: {
                 Label("从链接导入插件", systemImage: "link")
             }
-            .disabled(busy)
+            .disabled(presentation.busy)
         } header: {
             Text("安装插件")
         } footer: {
@@ -127,37 +177,13 @@ struct PluginsSettingsSection: View {
             }
         }
         }
-        #if os(iOS)
-        .fileImporter(
-            isPresented: $showingFileImporter,
-            allowedContentTypes: Self.pluginFileTypes,
-            allowsMultipleSelection: false
-        ) { result in
-            handleFileImport(result)
-        }
-        .alert("从链接导入插件", isPresented: $showingURLPrompt) {
-            TextField("https://.../demo.antunesplugin", text: $urlInput)
-                .autocorrectionDisabled()
-                .textInputAutocapitalization(.never)
-            Button("取消", role: .cancel) {}
-            Button("导入") {
-                let raw = urlInput
-                Task { await importFromURL(raw) }
-            }
-        } message: {
-            Text("输入 .antunesplugin 插件包的下载地址")
-        }
-        .sheet(item: $selectedPlugin) { plugin in
-            PluginDetailSheet(pluginId: plugin.id)
-        }
-        #endif
     }
 
     private func handleFileImport(_ result: Result<[URL], Error>) {
         guard case .success(let urls) = result, let url = urls.first else { return }
-        busy = true
+        presentation.busy = true
         Task {
-            defer { busy = false }
+            defer { presentation.busy = false }
             let scoped = url.startAccessingSecurityScopedResource()
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
             do {
@@ -167,17 +193,6 @@ struct PluginsSettingsSection: View {
             } catch {
                 toasts.show(error.localizedDescription)
             }
-        }
-    }
-
-    private func importFromURL(_ raw: String) async {
-        busy = true
-        defer { busy = false }
-        do {
-            let installed = try await manager.install(fromURLString: raw)
-            toasts.show("已安装插件：\(installed.manifest.name.localized)")
-        } catch {
-            toasts.show(error.localizedDescription)
         }
     }
 }

@@ -44,7 +44,8 @@ enum CustomSourceResolver {
     }()
 
     /// 并行询问所有已启用的脚本，列表靠前的优先胜出。
-    static func resolve(track: Track, quality: AudioQuality) async -> ResolvedStream? {
+    /// `exactTier` 非空时（音质优先模式）只探测能满足该档位的 token，某平台未达标时继续探测后续平台和脚本，不提前降档返回。
+    static func resolve(track: Track, quality: AudioQuality, exactTier: AudioQuality? = nil) async -> ResolvedStream? {
         let scripts = await MainActor.run {
             CustomSourceStore.shared.enabledSources.map { (id: $0.id, name: $0.name) }
         }
@@ -58,8 +59,8 @@ enum CustomSourceResolver {
                 group.addTask {
                     do {
                         let (runtime, capabilities) = try await CustomSourceStore.shared.runtime(for: script.id)
-                        let stream = try await resolveSingle(track: track, quality: quality, scriptName: script.name,
-                                                             runtime: runtime, capabilities: capabilities)
+                        let stream = try await resolveSingle(track: track, quality: quality, exactTier: exactTier,
+                                                             scriptName: script.name, runtime: runtime, capabilities: capabilities)
                         return .finished(index, .found(stream))
                     } catch {
                         return .finished(index, .failed)
@@ -385,7 +386,13 @@ enum CustomSourceResolver {
             guard let probed = try? await audioFile(at: url, durationMS: track.durationMS),
                   let resolved = probeCandidate(url: url, token: token, track: track, sourceID: sourceID,
                                                 sourceName: sourceName, platform: platform,
-                                                audioResult: probed, allowUnprobedFallback: true) else { continue }
+                                                audioResult: probed,
+                                                allowUnprobedFallback: exactTier == nil || exactTier!.qualityRank < AudioQuality.lossless.qualityRank) else { continue }
+            if let exactTier, resolved.selectionTier.qualityRank < exactTier.qualityRank {
+                // 音质优先：实测档位未达标（例如请求母带/无损但实际只返回 320k MP3 或 16-bit 无损），
+                // 直接跳过本候选，继续探测本平台其他 token 或后续平台/脚本，不提前截断扫描。
+                continue
+            }
             rows.append(resolved)
             rememberStream(resolved.stream, key: streamKey(track: track, sourceID: sourceID, platform: platform, token: token))
             if onVerified != nil || onCandidate != nil, !Task.isCancelled, await lookupContext(track).1 == key {
@@ -586,23 +593,25 @@ enum CustomSourceResolver {
         let returnedTier = queryTier(for: token) ?? quality(forToken: token)
         if let (file, bitrate) = audioResult {
             guard let detected = deliveredTier(file, bitrate: bitrate, token: token) else { return nil }
-            let tier = queryTier(for: token) ?? detected
+            // 用实测档位经 selectionTier 确认实际可证明的档位：
+            // 24-bit/96kHz FLAC 才允许确认母带，16-bit 无损或 320k MP3 绝不虚报为母带/无损。
+            let confirmedTier = selectionTier(requested: returnedTier, measured: detected, isMP4: file.isMP4, bitrate: bitrate)
             let kbps: Double? = bitrate.map { $0 / 1000.0 }
                 ?? ((file.byteCount ?? 0) > 0 && track.durationMS > 10_000
                     ? Double(file.byteCount!) * 8.0 / Double(track.durationMS)
                     : nil)
             let isFlac = file.isFLAC || file.isFlacURLOrMime(url: url)
             let format: OfflineAudioFormat = isFlac ? .flac : (file.isMP4 || file.isAAC || file.isM4AHint(url: url)) ? .m4a : .mp3
-            let stream = ResolvedStream(url: url, quality: tier.rawValue, scriptName: sourceName,
+            let stream = ResolvedStream(url: url, quality: confirmedTier.rawValue, scriptName: sourceName,
                                         sourcePlatform: platform, isFLAC: isFlac, format: format, bitrateKbps: kbps)
             return Candidate(sourceID: sourceID, sourceName: sourceName, platform: platform, token: token,
-                             quality: tier, selectionTier: tier, stream: stream, format: format,
+                             quality: confirmedTier, selectionTier: confirmedTier, stream: stream, format: format,
                              byteCount: Int64(file.byteCount ?? 0), bitrateKbps: kbps)
         }
         guard allowUnprobedFallback else { return nil }
         let ext = url.pathExtension.lowercased()
-        let highTiers: Set<AudioQuality> = [.lossless, .hires, .jyeffect, .sky, .jymaster]
-        let isFlac = ext == "flac" || highTiers.contains(returnedTier)
+        // 未能探测文件头时，仅在扩展名明确为 .flac 时走 FLAC 播放器，避免把实际是 MP3/M4A 的流送进 FLAC 解码器导致报错跳歌。
+        let isFlac = ext == "flac"
         let format: OfflineAudioFormat = isFlac ? .flac : (ext == "m4a" || ext == "mp4" || ext == "aac" ? .m4a : .mp3)
         let stream = ResolvedStream(url: url, quality: returnedTier.rawValue, scriptName: sourceName,
                                     sourcePlatform: platform, isFLAC: isFlac, format: format, bitrateKbps: nil)
@@ -611,7 +620,8 @@ enum CustomSourceResolver {
                          byteCount: 0, bitrateKbps: nil)
     }
 
-    private static func resolveSingle(track: Track, quality: AudioQuality, scriptName: String,
+    private static func resolveSingle(track: Track, quality: AudioQuality, exactTier: AudioQuality? = nil,
+                                      scriptName: String,
                                       runtime: LXScriptRuntime, capabilities: LXScriptRuntime.Capabilities) async throws -> ResolvedStream {
         let origin: MusicPlatform = await MainActor.run {
             if let src = track.platformSong?.source { return MusicPlatform(rawValue: src.rawValue) ?? .netease }
@@ -623,13 +633,25 @@ enum CustomSourceResolver {
 
         var firstError: Error?
         for platform in platforms {
+            let candidateTokens: [String]
+            let allTokens = tokens(for: quality, declared: capabilities[platform] ?? [])
+            if let exactTier {
+                candidateTokens = allTokens.filter { Self.quality(forToken: $0).qualityRank >= exactTier.qualityRank }
+                guard !candidateTokens.isEmpty else { continue }
+            } else {
+                candidateTokens = allTokens
+            }
             guard let info = try? await musicInfo(platform: platform, track: track, origin: origin) else { continue }
-            for token in tokens(for: quality, declared: capabilities[platform] ?? []) {
+            for token in candidateTokens {
                 try Task.checkCancellation()
                 do {
                     let address = try await runtime.musicURL(platform: platform, quality: token, musicInfo: info)
-                    return try await verifyStream(address, durationMS: max(0, Int(track.duration * 1000)),
-                                                  requestedToken: token, scriptName: scriptName, sourcePlatform: platform)
+                    let stream = try await verifyStream(address, durationMS: max(0, Int(track.duration * 1000)),
+                                                        requestedToken: token, scriptName: scriptName, sourcePlatform: platform)
+                    if let exactTier, (AudioQuality(rawValue: stream.quality)?.qualityRank ?? -1) < exactTier.qualityRank {
+                        continue
+                    }
+                    return stream
                 } catch is CancellationError {
                     throw CancellationError()
                 } catch {

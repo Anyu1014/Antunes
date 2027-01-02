@@ -1170,6 +1170,7 @@ public class PlaybackService extends Service {
             long submittedSession, long seek, String requestedQuality, String owner, String origin,
             String activePlat, boolean followsActive, boolean crossOfficial, JSONObject officialTrack) throws Exception {
         IOException lastError = null;
+        PreparedAudio fallbackOfficial = null;
         for (String tier : MusicApi.qualityFallbacks(requestedQuality)) {
             if (token != generation) return;
             if (submittedSession != api.sessionEpoch()) throw new IOException("账号已切换");
@@ -1177,9 +1178,14 @@ public class PlaybackService extends Service {
                 try {
                     PreparedAudio prepared = resolveOfficial(track, sources, mode, submittedSession, officialTrack,
                             origin, requestedQuality, tier, activePlat, crossOfficial, followsActive, owner);
-                    if (!prepared.preview() && meetsTier(prepared.quality(), tier)) {
-                        playPrepared(token, submittedSession, mode, owner, track, seek, prepared, false);
-                        return;
+                    if (!prepared.preview()) {
+                        if (fallbackOfficial == null || tierRank(prepared.quality()) > tierRank(fallbackOfficial.quality())) {
+                            fallbackOfficial = prepared;
+                        }
+                        if (meetsTier(prepared.quality(), tier)) {
+                            playPrepared(token, submittedSession, mode, owner, track, seek, prepared, false);
+                            return;
+                        }
                     }
                 } catch (Exception failure) {
                     if (lastError == null) lastError = failure instanceof IOException io ? io : new IOException(String.valueOf(failure.getMessage()));
@@ -1187,6 +1193,12 @@ public class PlaybackService extends Service {
             }
             if (tryAlternate(track, mode, token, submittedSession, seek, tier, tier)) return;
         }
+        // 严格逐档降级未命中时兜底：先播已拿到的最高非试听官方流，再尝试非严格备用源，避免仅有极高/标准音质的歌曲被跳过。
+        if (fallbackOfficial != null) {
+            playPrepared(token, submittedSession, mode, owner, track, seek, fallbackOfficial, false);
+            return;
+        }
+        if (tryAlternate(track, mode, token, submittedSession, seek, requestedQuality, null)) return;
         throw lastError != null ? lastError : new IOException("当前歌曲暂无完整音源");
     }
 

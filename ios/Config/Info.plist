@@ -30,6 +30,32 @@
     <true/>
     <key>LSSupportsOpeningDocumentsInPlace</key>
     <true/>
+    <key>UTExportedTypeDeclarations</key>
+    <array>
+        <dict>
+            <key>UTTypeIdentifier</key>
+            <string>com.antunes.plugin</string>
+            <key>UTTypeDescription</key>
+            <string>Antunes Plugin Package</string>
+            <key>UTTypeConformsTo</key>
+            <array>
+                <string>public.data</string>
+                <string>public.content</string>
+            </array>
+            <key>UTTypeTagSpecification</key>
+            <dict>
+                <key>public.filename-extension</key>
+                <array>
+                    <string>antunesplugin</string>
+                </array>
+                <key>public.mime-type</key>
+                <array>
+                    <string>application/json</string>
+                    <string>application/zip</string>
+                </array>
+            </dict>
+        </dict>
+    </array>
     <key>NSPhotoLibraryAddUsageDescription</key>
     <string>用于把分享的评论卡片保存到相册。</string>
     <key>NSLocalNetworkUsageDescription</key>

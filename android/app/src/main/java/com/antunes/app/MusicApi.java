@@ -1110,7 +1110,6 @@ final class MusicApi {
 
     /** 按服务端返回 level（缺失时回落到格式与请求档位）确定实际拿到的档位。 */
     static String servedLevel(int br, String type, String serverLevel, String requestedQuality) {
-        String req = normalizeQuality(requestedQuality);
         String rawLevel = serverLevel == null ? "" : serverLevel.trim().toLowerCase(Locale.ROOT);
         switch (rawLevel) {
             case "standard":
@@ -1127,11 +1126,11 @@ final class MusicApi {
         }
         String format = type == null ? "" : type.toLowerCase(Locale.ROOT);
         if ("flac".equals(format) || "ape".equals(format) || "wav".equals(format)) {
-            return qualityTierRank(req) >= qualityTierRank("hires") ? req : "lossless";
+            return "lossless";
         }
         if (br >= 256_000) return "exhigh";
         if (br >= 160_000) return "higher";
-        return req.isEmpty() ? "standard" : req;
+        return "standard";
     }
 
     static String checkedMediaURL(String value) throws Exception {

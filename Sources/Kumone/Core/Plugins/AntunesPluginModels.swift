@@ -284,6 +284,18 @@ struct AntunesPluginPlayerStyle: Codable, Identifiable, Equatable, Sendable {
     var showTonearm: Bool?
 }
 
+/// 插件注册的自定义「我的」页（主页）风格（需 ui.layout 权限），自动出现在设置 → 外观 → 「主页风格」选择栏。
+struct AntunesPluginLibraryStyle: Codable, Identifiable, Equatable, Sendable {
+    var id: String
+    var pluginId: String
+    var name: String
+    var subtitle: String?
+    var template: String // "coda"
+    var defaultLayout: String? // "merged" | "byPlatform"
+    var accent: String?
+    var showAllPlatforms: Bool?
+}
+
 struct AntunesPluginLogEntry: Identifiable, Codable, Sendable {
     var id = UUID()
     var timestamp: Date = Date()

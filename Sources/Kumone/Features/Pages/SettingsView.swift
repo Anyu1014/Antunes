@@ -545,6 +545,7 @@ struct SettingsView: View {
     @AppStorage("libraryShowsDownloads") private var libraryShowsDownloads = true
     @AppStorage("libraryShowsCloud") private var libraryShowsCloud = true
     @StateObject private var customSourcesPresentation = CustomSourcesPresentation()
+    @StateObject private var pluginsPresentation = PluginsSettingsPresentation()
     @StateObject private var fileImporter = FilePicker()
     @EnvironmentObject private var settings: SettingsManager
     @EnvironmentObject private var account: AccountStore
@@ -600,6 +601,7 @@ struct SettingsView: View {
             .overlay(alignment: .top) { SettingsToastOverlay() }
             .filePickerHost(fileImporter)
             .modifier(CustomSourcesPresenter(presentation: customSourcesPresentation))
+            .modifier(PluginsSettingsPresenter(presentation: pluginsPresentation))
             .sheet(isPresented: $playbackSourcesInfoPresented) {
                 PlaybackSourcesInfoSheet(currentMode: playbackSources.mode)
             }
@@ -630,6 +632,7 @@ struct SettingsView: View {
         }
             .filePickerHost(fileImporter)
             .modifier(CustomSourcesPresenter(presentation: customSourcesPresentation))
+            .modifier(PluginsSettingsPresenter(presentation: pluginsPresentation))
             .sheet(isPresented: $playbackSourcesInfoPresented) {
                 PlaybackSourcesInfoSheet(currentMode: playbackSources.mode)
             }
@@ -1157,7 +1160,7 @@ struct SettingsView: View {
                 effectsSection
                 PluginSettingsSlotSection(slot: .settingsPlayback)
             case .sources: CustomSourcesSection(presentation: customSourcesPresentation)
-            case .plugins: PluginsSettingsSection()
+            case .plugins: PluginsSettingsSection(presentation: pluginsPresentation)
             case .player:
                 playerSection
                 PluginSettingsSlotSection(slot: .settingsPlayer)
@@ -1925,6 +1928,9 @@ struct SettingsView: View {
             Picker("主页风格", selection: $libraryLayoutStyle) {
                 Text("列表主页").tag("list")
                 Text("大图主页").tag("bigCover")
+                ForEach(pluginManager.libraryStyles) { style in
+                    Text("\(style.name)（插件）").tag(style.id)
+                }
             }
             .pickerStyle(.menu)
             .id("主页风格")

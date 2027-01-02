@@ -98,6 +98,7 @@ final class AntunesPluginManager {
     private final Map<String, List<JSONObject>> menuActionsByPlugin = new ConcurrentHashMap<>();
     private final Map<String, List<JSONObject>> playerActionsByPlugin = new ConcurrentHashMap<>();
     private final Map<String, List<JSONObject>> playerStylesByPlugin = new ConcurrentHashMap<>();
+    private final Map<String, List<JSONObject>> libraryStylesByPlugin = new ConcurrentHashMap<>();
     private final Map<String, List<JSONObject>> providersByPlugin = new ConcurrentHashMap<>();
     private final Map<String, List<JSONObject>> logsByPlugin = new ConcurrentHashMap<>();
 
@@ -122,6 +123,7 @@ final class AntunesPluginManager {
         JSONArray allMenuActions = new JSONArray();
         JSONArray allPlayerActions = new JSONArray();
         JSONArray allPlayerStyles = new JSONArray();
+        JSONArray allLibraryStyles = new JSONArray();
         JSONArray allProviders = new JSONArray();
         JSONObject activeLayoutPreset = null;
         try {
@@ -172,6 +174,8 @@ final class AntunesPluginManager {
                     if (pacts != null) { synchronized (pacts) { for (JSONObject pa : pacts) allPlayerActions.put(pa); } }
                     List<JSONObject> pstyles = playerStylesByPlugin.get(id);
                     if (pstyles != null) { synchronized (pstyles) { for (JSONObject ps : pstyles) allPlayerStyles.put(ps); } }
+                    List<JSONObject> lstyles = libraryStylesByPlugin.get(id);
+                    if (lstyles != null) { synchronized (lstyles) { for (JSONObject ls : lstyles) allLibraryStyles.put(ls); } }
                     List<JSONObject> provs = providersByPlugin.get(id);
                     if (provs != null) { synchronized (provs) { for (JSONObject pr : provs) allProviders.put(pr); } }
                 }
@@ -185,6 +189,7 @@ final class AntunesPluginManager {
             out.put("menuActions", allMenuActions);
             out.put("playerActions", allPlayerActions);
             out.put("playerStyles", allPlayerStyles);
+            out.put("libraryStyles", allLibraryStyles);
             out.put("mediaProviders", allProviders);
             out.put("layoutPreset", activeLayoutPreset != null ? activeLayoutPreset : JSONObject.NULL);
         } catch (Exception ignored) {}
@@ -337,6 +342,7 @@ final class AntunesPluginManager {
         menuActionsByPlugin.remove(id);
         playerActionsByPlugin.remove(id);
         playerStylesByPlugin.remove(id);
+        libraryStylesByPlugin.remove(id);
         providersByPlugin.remove(id);
     }
 
@@ -703,6 +709,44 @@ final class AntunesPluginManager {
             }
 
             @JavascriptInterface
+            public String registerLibraryStyle(String rawJson) {
+                if (!permissions.contains("ui.layout")) {
+                    appendLog(pluginId, "error", "permission-denied: ui.layout");
+                    return "permission-denied:ui.layout";
+                }
+                try {
+                    JSONObject obj = new JSONObject(rawJson == null ? "{}" : rawJson);
+                    String rawId = obj.optString("id", "").trim();
+                    if (rawId.toLowerCase(Locale.US).contains("about")) return "forbidden-about";
+                    String name = obj.optString("name", "").trim();
+                    if (name.isEmpty()) return "missing-style-name";
+                    String styleId = rawId.isEmpty() ? ("plugin." + pluginId) : ("plugin." + pluginId + "." + rawId);
+                    String tpl = obj.optString("template", "coda").toLowerCase(Locale.US);
+                    if (!"coda".equals(tpl)) tpl = "coda";
+                    String rawDefLayout = obj.optString("defaultLayout", "merged").toLowerCase(Locale.US);
+                    String defLayout = "byplatform".equals(rawDefLayout) ? "byPlatform" : "merged";
+                    obj.put("id", styleId);
+                    obj.put("pluginId", pluginId);
+                    obj.put("name", name);
+                    obj.put("template", tpl);
+                    obj.put("defaultLayout", defLayout);
+                    List<JSONObject> list = libraryStylesByPlugin.computeIfAbsent(pluginId, k -> Collections.synchronizedList(new ArrayList<>()));
+                    synchronized (list) {
+                        int existing = -1;
+                        for (int i = 0; i < list.size(); i++) {
+                            if (styleId.equals(list.get(i).optString("id"))) { existing = i; break; }
+                        }
+                        if (existing >= 0) list.set(existing, obj);
+                        else list.add(obj);
+                    }
+                    notifyChanged();
+                    return "";
+                } catch (Exception e) {
+                    return "invalid-library-style";
+                }
+            }
+
+            @JavascriptInterface
             public String registerExtItem(String kind, String rawJson) {
                 String needed = "menu".equals(kind) ? "ui.menu"
                     : "playerAction".equals(kind) ? "ui.player"
@@ -944,7 +988,7 @@ final class AntunesPluginManager {
             + "net:Object.freeze({fetch:function(url,opts){return new Promise(function(res,rej){var fid='f'+(++__fseq);__fetches[fid]=[res,rej];__antunesBridge.fetchAsync(fid,String(url),JSON.stringify(opts||{}));});}}),"
             + "storage:makeStore('storage'),"
             + "secrets:makeStore('secrets'),"
-            + "ui:Object.freeze({toast:function(m){__antunesBridge.toast(String(m));},registerTheme:function(spec){var err=__antunesBridge.registerTheme(JSON.stringify(spec||{}));if(err)throw new Error(err);},registerSlot:function(spec){var err=__antunesBridge.registerSlot(JSON.stringify(spec||{}));if(err)throw new Error(err);},registerLibraryRow:function(spec){var err=__antunesBridge.registerLayoutItem('libraryRow',JSON.stringify(spec||{}));if(err)throw new Error(err);},registerTopAction:function(spec){var err=__antunesBridge.registerLayoutItem('topAction',JSON.stringify(spec||{}));if(err)throw new Error(err);},registerNavItem:function(spec){var err=__antunesBridge.registerLayoutItem('navItem',JSON.stringify(spec||{}));if(err)throw new Error(err);},applyLayoutPreset:function(spec){var err=__antunesBridge.registerLayoutItem('preset',JSON.stringify(spec||{}));if(err)throw new Error(err);},registerMenuAction:function(spec){var err=__antunesBridge.registerExtItem('menu',JSON.stringify(spec||{}));if(err)throw new Error(err);},registerPlayerAction:function(spec){var err=__antunesBridge.registerExtItem('playerAction',JSON.stringify(spec||{}));if(err)throw new Error(err);},registerPlayerStyle:function(spec){var err=__antunesBridge.registerPlayerStyle(JSON.stringify(spec||{}));if(err)throw new Error(err);},showModal:function(spec){var err=__antunesBridge.showModal(JSON.stringify(spec||{}));if(err)throw new Error(err);},registerAction:function(aid,fn){if(typeof fn!=='function')throw new Error('action handler must be a function');globalThis.__antunesActions[String(aid)]=fn;}}),"
+            + "ui:Object.freeze({toast:function(m){__antunesBridge.toast(String(m));},registerTheme:function(spec){var err=__antunesBridge.registerTheme(JSON.stringify(spec||{}));if(err)throw new Error(err);},registerSlot:function(spec){var err=__antunesBridge.registerSlot(JSON.stringify(spec||{}));if(err)throw new Error(err);},registerLibraryRow:function(spec){var err=__antunesBridge.registerLayoutItem('libraryRow',JSON.stringify(spec||{}));if(err)throw new Error(err);},registerTopAction:function(spec){var err=__antunesBridge.registerLayoutItem('topAction',JSON.stringify(spec||{}));if(err)throw new Error(err);},registerNavItem:function(spec){var err=__antunesBridge.registerLayoutItem('navItem',JSON.stringify(spec||{}));if(err)throw new Error(err);},applyLayoutPreset:function(spec){var err=__antunesBridge.registerLayoutItem('preset',JSON.stringify(spec||{}));if(err)throw new Error(err);},registerMenuAction:function(spec){var err=__antunesBridge.registerExtItem('menu',JSON.stringify(spec||{}));if(err)throw new Error(err);},registerPlayerAction:function(spec){var err=__antunesBridge.registerExtItem('playerAction',JSON.stringify(spec||{}));if(err)throw new Error(err);},registerPlayerStyle:function(spec){var err=__antunesBridge.registerPlayerStyle(JSON.stringify(spec||{}));if(err)throw new Error(err);},registerLibraryStyle:function(spec){var err=__antunesBridge.registerLibraryStyle(JSON.stringify(spec||{}));if(err)throw new Error(err);},showModal:function(spec){var err=__antunesBridge.showModal(JSON.stringify(spec||{}));if(err)throw new Error(err);},registerAction:function(aid,fn){if(typeof fn!=='function')throw new Error('action handler must be a function');globalThis.__antunesActions[String(aid)]=fn;}}),"
             + "player:Object.freeze({getState:function(){var r=__antunesBridge.playerState();if(r.indexOf('__ERR__:')===0)throw new Error(r.slice(8));return JSON.parse(r||'{}');},play:function(){var e=__antunesBridge.playerControl('play',0);if(e)throw new Error(e);},pause:function(){var e=__antunesBridge.playerControl('pause',0);if(e)throw new Error(e);},toggle:function(){var e=__antunesBridge.playerControl('toggle',0);if(e)throw new Error(e);},next:function(){var e=__antunesBridge.playerControl('next',0);if(e)throw new Error(e);},previous:function(){var e=__antunesBridge.playerControl('previous',0);if(e)throw new Error(e);},seek:function(ms){var e=__antunesBridge.playerControl('seek',Number(ms)||0);if(e)throw new Error(e);}}),"
             + "events:Object.freeze({on:function(n,fn){var e=__antunesBridge.checkEventsPerm();if(e)throw new Error(e);if(typeof fn!=='function')throw new Error('listener must be a function');var k=String(n);if(!globalThis.__antunesEventListeners[k])globalThis.__antunesEventListeners[k]=[];globalThis.__antunesEventListeners[k].push(fn);}}),"
             + "library:Object.freeze({getSummary:function(){var r=__antunesBridge.librarySummary();if(r.indexOf('__ERR__:')===0)throw new Error(r.slice(8));return JSON.parse(r||'{}');},toggleLikeCurrent:function(){var e=__antunesBridge.libraryWrite('toggleLikeCurrent','');if(e)throw new Error(e);},createPlaylist:function(name){var e=__antunesBridge.libraryWrite('createPlaylist',String(name||''));if(e)throw new Error(e);}}),"

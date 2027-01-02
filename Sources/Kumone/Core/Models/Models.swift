@@ -357,7 +357,6 @@ struct SongURLData: Decodable, Hashable {
     }
     /// 优先跟随服务端返回的官方 `level` 标识；仅在缺失时按格式与请求档位回落。
     func servedQualityLevel(forRequested requested: String) -> String {
-        let reqQuality = (AudioQuality(rawValue: requested) ?? .lossless).normalized
         let format = (type ?? "").lowercased()
         let rawLevel = (level ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
 
@@ -365,11 +364,11 @@ struct SongURLData: Decodable, Hashable {
             return explicit.normalized.apiLevel
         }
         if format == "flac" || format == "ape" || format == "wav" {
-            return reqQuality.tierRank >= AudioQuality.hires.tierRank ? reqQuality.apiLevel : AudioQuality.lossless.apiLevel
+            return AudioQuality.lossless.apiLevel
         }
         if br >= 256_000 { return AudioQuality.exhigh.apiLevel }
         if br >= 160_000 { return AudioQuality.higher.apiLevel }
-        return reqQuality.apiLevel
+        return AudioQuality.standard.apiLevel
     }
 
 

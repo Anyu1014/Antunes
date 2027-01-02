@@ -222,12 +222,16 @@ enum AudioQuality: String, CaseIterable, Identifiable, Codable {
     }
 
     /// 一个档位在多个候选平台下的叫法，去重后用「 / 」连起来：
-    /// 只拼接本身支持该档位的平台（避免不支持母带/全景声的平台把「无损」混进母带档文案里）。
+    /// 仅跳过没有该档专属叫法、只回落成「无损」的平台（汽水/波点/Spotify/Apple Music），
+    /// 完整保留 QQ（臻品音质/臻品全景声/臻品母带 2.0）与酷狗（蝰蛇超清/蝰蛇全景声/蝰蛇母带）的对应文案。
     static func label(for quality: AudioQuality, platforms: [MusicPlatform?]) -> String {
         let list = platforms.isEmpty ? [MusicPlatform?.none] : platforms
+        let fallbackOnlyPlatforms: Set<MusicPlatform> = [.qishui, .bodian, .spotify, .appleMusic]
         var names: [String] = []
         for platform in list {
-            if let platform, !choices(for: platform).contains(quality) { continue }
+            if let platform, fallbackOnlyPlatforms.contains(platform),
+               quality.qualityRank > AudioQuality.hires.qualityRank { continue }
+            if let platform, platform == .bodian, quality == .hires { continue }
             let name = quality.title(for: platform)
             if !name.isEmpty, !names.contains(name) { names.append(name) }
         }

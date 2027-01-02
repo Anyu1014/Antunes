@@ -1265,7 +1265,7 @@ final class PlayerService: ObservableObject {
 
         func customResult() async -> ResolvedSource? {
             guard mode.allowsCustom, CustomSourceStore.shared.hasEnabledSources,
-                  let result = await CustomSourceResolver.resolve(track: track, quality: wanted) else { return nil }
+                  let result = await CustomSourceResolver.resolve(track: track, quality: wanted, exactTier: exactTier) else { return nil }
             if let exactTier, (AudioQuality(rawValue: result.quality)?.qualityRank ?? -1) < exactTier.qualityRank { return nil }
             guard !Task.isCancelled, PlaybackSources.shared.mode == mode else { return nil }
             let ext = result.url.pathExtension.isEmpty ? (result.isFLAC ? "flac" : "mp3") : result.url.pathExtension.lowercased()
@@ -1356,10 +1356,14 @@ final class PlayerService: ObservableObject {
             }
         }
         guard !Task.isCancelled else { return nil }
-        if strict, let level = data?.level, let served = AudioQuality(rawValue: level),
-           served.qualityRank < wantedTier.qualityRank {
-            // 低档结果视为该档失败，不拿低档顶替。
-            data = nil
+        if strict, let currentData = data {
+            let rawLevel = currentData.level?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+            let served = AudioQuality(rawValue: rawLevel)
+                ?? AudioQuality(rawValue: currentData.servedQualityLevel(forRequested: quality))
+            // 音质优先：官方返回档位低于目标档位，或未明确返回可确认的达标档位时，一律视为本档失败，交给后续来源。
+            if served == nil || served!.qualityRank < wantedTier.qualityRank {
+                data = nil
+            }
         }
         if strict, data?.freeTrialInfo != nil {
             data = nil
@@ -1388,15 +1392,16 @@ final class PlayerService: ObservableObject {
     private func resolveAndLoad(_ track: Track, generation: Int,
                                 localLease: OfflinePlaybackLease? = nil, resumeAt: TimeInterval = 0) async {
         let bypassLocal = bypassLocalForSourceOnce || !PlaybackSources.shared.mode.isAutomatic
+        let qualityFirstMode = PlaybackSources.shared.mode == .qualityPriority
         bypassLocalForSourceOnce = false
-        // 本地文件大于一切：所选音质本机已有（跨账号、跨平台）就直接播；
-        // 否则退回「任意档位的下载优先于网络」，除非这次点名要某个来源。
+        // 本地文件优先：所选音质本机已有（跨账号、跨平台）就直接播；
+        // 路径优先下任意档位本地下载也优先于网络；音质优先下低档本地下载不抢跑，先尝试网络获取目标高音质。
         if !bypassLocal {
             var lease = localLease == nil
                 ? await LocalCopyFinder.lease(for: track, quality: SettingsManager.shared.audioQuality,
                                               accountScope: offlineAccountScope)
                 : nil
-            if lease == nil {
+            if lease == nil, !qualityFirstMode {
                 lease = await acquireOfflineLease(for: track, generation: generation, reusing: localLease)
             }
             if let lease {
@@ -1418,6 +1423,11 @@ final class PlayerService: ObservableObject {
         }
         let resolved = await resolveSource(for: track)
         guard !Task.isCancelled, generation == resolveGeneration else { return }
+        if resolved == nil, !bypassLocal, qualityFirstMode,
+           let fallbackLease = await acquireOfflineLease(for: track, generation: generation, reusing: localLease) {
+            playLocalFile(fallbackLease.url, lease: fallbackLease, for: track, generation: generation, from: resumeAt)
+            return
+        }
 
         guard let resolved else {
             consecutiveFailures += 1

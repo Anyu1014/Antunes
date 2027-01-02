@@ -2285,3 +2285,45 @@ body.solid-dock-active:not(.chrome-hidden) #page.library-only.has-track{padding-
 /* 翻译、注音收起时为首尾歌词补足滚动距离。 */
 #np-visual.lyrics[style*="--pin-start"]::before{content:"";display:block;height:var(--pin-start)}
 #np-visual.lyrics[style*="--pin-end"]::after{content:"";display:block;height:var(--pin-end)}
+
+/* Coda Library Plugin Style */
+.coda-library { display: flex; flex-direction: column; gap: 18px; padding: 6px 0 24px; }
+.coda-header { display: flex; align-items: center; gap: 14px; min-height: 84px; padding: 4px 2px; }
+.coda-avatar-stack { position: relative; height: 84px; flex-shrink: 0; }
+.coda-avatar-item { position: absolute; top: 0; left: 0; width: 84px; height: 84px; border-radius: 50%; overflow: hidden; border: 2px solid var(--bg, #fff); background: var(--surface, rgba(128,128,128,.16)); }
+.coda-avatar-img, .coda-avatar-placeholder { width: 100%; height: 100%; object-fit: cover; display: flex; align-items: center; justify-content: center; }
+.coda-header-meta { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 6px; }
+.coda-platform-label { font-size: 12px; font-weight: 500; opacity: .68; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.coda-platform-pills { display: flex; flex-wrap: nowrap; gap: 5px; overflow: hidden; }
+.coda-platform-pill { font-size: 11px; font-weight: 600; padding: 2px 7px; border-radius: 999px; background: rgba(128,128,128,.14); opacity: .82; white-space: nowrap; }
+.coda-account-name { font-size: 20px; font-weight: 700; line-height: 1.2; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.coda-login-wrap { background: none; border: 0; padding: 0; text-align: left; }
+.coda-login-btn { font-size: 19px; font-weight: 700; color: var(--coda-accent, var(--accent, #FA233B)); }
+.coda-shortcuts { display: flex; align-items: center; gap: 8px; flex-wrap: nowrap; }
+.coda-shortcut-btn { display: inline-flex; align-items: center; gap: 5px; height: 34px; padding: 0 11px; border-radius: 999px; border: 1px solid rgba(128,128,128,.16); font-size: 12px; font-weight: 600; color: inherit; background: rgba(128,128,128,.12); white-space: nowrap; }
+.coda-shortcut-btn.is-disabled { opacity: .4; }
+.coda-shortcut-btn svg, .coda-shortcut-circle svg { width: 14px; height: 14px; }
+.coda-shortcut-circle { width: 34px; height: 34px; border-radius: 50%; border: 1px solid rgba(128,128,128,.16); display: inline-flex; align-items: center; justify-content: center; color: inherit; background: rgba(128,128,128,.12); flex-shrink: 0; }
+.coda-controls { display: flex; align-items: center; gap: 10px; }
+.coda-sort-pill { display: inline-flex; align-items: center; gap: 6px; height: 34px; padding: 0 13px; border-radius: 999px; border: 1px solid rgba(128,128,128,.16); font-size: 13px; font-weight: 600; color: inherit; background: rgba(128,128,128,.12); }
+.coda-sort-pill svg, .coda-plus-btn svg { width: 14px; height: 14px; }
+.coda-count { font-size: 13px; opacity: .65; font-variant-numeric: tabular-nums; }
+.coda-spacer { flex: 1; }
+.coda-plus-btn { width: 34px; height: 34px; border-radius: 50%; border: 1px solid rgba(128,128,128,.16); display: inline-flex; align-items: center; justify-content: center; color: inherit; background: rgba(128,128,128,.12); }
+.coda-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+@media (min-width: 640px) { .coda-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); } }
+.coda-shelf-section { display: flex; flex-direction: column; gap: 10px; }
+.coda-shelf-header { display: flex; align-items: baseline; gap: 7px; }
+.coda-shelf-header strong { font-size: 18px; font-weight: 700; }
+.coda-shelf-header span { font-size: 13px; opacity: .6; }
+.coda-shelf-scroll { display: flex; gap: 12px; overflow-x: auto; padding-bottom: 4px; scrollbar-width: none; }
+.coda-shelf-scroll::-webkit-scrollbar { display: none; }
+.coda-card { display: flex; flex-direction: column; gap: 6px; padding: 0; border: 0; background: none; text-align: left; color: inherit; }
+.coda-card.is-shelf { flex: 0 0 144px; width: 144px; }
+.coda-card-art { position: relative; width: 100%; aspect-ratio: 1 / 1; border-radius: 14px; overflow: hidden; background: rgba(128,128,128,.14); border: 1px solid rgba(128,128,128,.12); }
+.coda-card-cover { width: 100%; height: 100%; object-fit: cover; display: flex; align-items: center; justify-content: center; }
+.coda-card-liked { background: linear-gradient(135deg, rgba(255,64,129,.82), rgba(235,45,75,.68)); color: #fff; }
+.coda-card-empty { color: rgba(128,128,128,.7); }
+.coda-card-badge { position: absolute; left: 8px; bottom: 8px; max-width: calc(100% - 16px); padding: 3px 8px; border-radius: 999px; background: rgba(0,0,0,.56); color: #fff; font-size: 11px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.coda-card-title { font-size: 13px; font-weight: 600; line-height: 1.3; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.coda-empty { display: flex; flex-direction: column; align-items: center; gap: 8px; padding: 40px 16px; opacity: .65; font-size: 14px; }

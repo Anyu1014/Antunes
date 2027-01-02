@@ -24,6 +24,7 @@ final class AntunesPluginRuntime: @unchecked Sendable {
     var onMenuActionRegistered: ((AntunesPluginMenuAction) -> Void)?
     var onPlayerActionRegistered: ((AntunesPluginPlayerAction) -> Void)?
     var onPlayerStyleRegistered: ((AntunesPluginPlayerStyle) -> Void)?
+    var onLibraryStyleRegistered: ((AntunesPluginLibraryStyle) -> Void)?
     var onShowModal: ((AntunesPluginModalSpec) -> Void)?
     var onMediaProviderRegistered: ((AntunesPluginMediaProvider) -> Void)?
     var onPlayerStateRequest: (() -> String)?
@@ -644,8 +645,41 @@ final class AntunesPluginRuntime: @unchecked Sendable {
             return ""
         }
 
+        let nativeRegisterLibraryStyle: @convention(block) (String) -> String = { [weak self] rawJson in
+            guard let self else { return "runtime-disposed" }
+            guard self.permissions.contains(.uiLayout) else {
+                self.emitLog("error", "permission-denied: ui.layout")
+                return "permission-denied:ui.layout"
+            }
+            guard let data = rawJson.data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                return "invalid-library-style"
+            }
+            let rawID = (obj["id"] as? String) ?? ""
+            if rawID.lowercased().contains("about") { return "forbidden-about" }
+            let name = (obj["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard !name.isEmpty else { return "missing-style-name" }
+            let styleID = rawID.isEmpty ? "plugin.\(self.manifest.id)" : "plugin.\(self.manifest.id).\(rawID)"
+            let rawTemplate = (obj["template"] as? String ?? "coda").lowercased()
+            let template = ["coda"].contains(rawTemplate) ? rawTemplate : "coda"
+            let rawDefaultLayout = (obj["defaultLayout"] as? String)?.lowercased()
+            let defaultLayout = (rawDefaultLayout == "byplatform") ? "byPlatform" : "merged"
+            self.onLibraryStyleRegistered?(AntunesPluginLibraryStyle(
+                id: styleID,
+                pluginId: self.manifest.id,
+                name: name,
+                subtitle: obj["subtitle"] as? String,
+                template: template,
+                defaultLayout: defaultLayout,
+                accent: obj["accent"] as? String,
+                showAllPlatforms: obj["showAllPlatforms"] as? Bool
+            ))
+            return ""
+        }
+
         ctx.setObject(nativeRegisterPlayerAction, forKeyedSubscript: "__antunesRegisterPlayerAction" as NSString)
         ctx.setObject(nativeRegisterPlayerStyle, forKeyedSubscript: "__antunesRegisterPlayerStyle" as NSString)
+        ctx.setObject(nativeRegisterLibraryStyle, forKeyedSubscript: "__antunesRegisterLibraryStyle" as NSString)
         ctx.setObject(nativeShowModal, forKeyedSubscript: "__antunesShowModal" as NSString)
         ctx.setObject(nativeRegisterProvider, forKeyedSubscript: "__antunesRegisterProvider" as NSString)
         ctx.setObject(nativePlayerState, forKeyedSubscript: "__antunesPlayerState" as NSString)
@@ -752,6 +786,10 @@ final class AntunesPluginRuntime: @unchecked Sendable {
               },
               registerPlayerStyle: function(spec) {
                 var err = __antunesRegisterPlayerStyle(JSON.stringify(spec || {}));
+                if (err) throw new Error(err);
+              },
+              registerLibraryStyle: function(spec) {
+                var err = __antunesRegisterLibraryStyle(JSON.stringify(spec || {}));
                 if (err) throw new Error(err);
               },
               showModal: function(spec) {

@@ -3780,7 +3780,27 @@ struct IOSLibraryView: View {
             if #unavailable(iOS 17.0) {
                 let split = HomeView.splitsLandscape(ios16LayoutSize)
                 Group {
-                    if libraryLayoutStyle == "bigCover" {
+                    if let pluginLibStyle = pluginManager.libraryStyle(for: libraryLayoutStyle) {
+                        PluginCodaLibraryView(
+                            style: pluginLibStyle,
+                            showLogin: $showLogin,
+                            isLandscape: split,
+                            containerWidth: ios16LayoutSize.width,
+                            otherAccountPlaylists: visibleOtherAccountPlaylists,
+                            otherQQRows: visibleOtherQQRows,
+                            onRefreshOtherAccounts: {
+                                Task {
+                                    await otherAccountPlaylists.reload(
+                                        enabled: libraryShowsOtherAccountsPlaylists || (pluginLibStyle.showAllPlatforms ?? true),
+                                        hiddenScopes: OtherAccountPlaylistsModel.hiddenScopes(from: libraryHiddenOtherAccountScopes),
+                                        excludingAccountKey: activeAccountKey,
+                                        signature: otherAccountsTaskKey,
+                                        force: true
+                                    )
+                                }
+                            }
+                        )
+                    } else if libraryLayoutStyle == "bigCover" {
                         bigCoverLibrary(isLandscape: split, containerWidth: ios16LayoutSize.width)
                     } else if split {
                         HStack(alignment: .top, spacing: 0) {
@@ -3817,7 +3837,27 @@ struct IOSLibraryView: View {
                 GeometryReader { geo in
                     let split = HomeView.splitsLandscape(geo.size)
                     Group {
-                        if libraryLayoutStyle == "bigCover" {
+                        if let pluginLibStyle = pluginManager.libraryStyle(for: libraryLayoutStyle) {
+                            PluginCodaLibraryView(
+                                style: pluginLibStyle,
+                                showLogin: $showLogin,
+                                isLandscape: split,
+                                containerWidth: geo.size.width,
+                                otherAccountPlaylists: visibleOtherAccountPlaylists,
+                                otherQQRows: visibleOtherQQRows,
+                                onRefreshOtherAccounts: {
+                                    Task {
+                                        await otherAccountPlaylists.reload(
+                                            enabled: libraryShowsOtherAccountsPlaylists || (pluginLibStyle.showAllPlatforms ?? true),
+                                            hiddenScopes: OtherAccountPlaylistsModel.hiddenScopes(from: libraryHiddenOtherAccountScopes),
+                                            excludingAccountKey: activeAccountKey,
+                                            signature: otherAccountsTaskKey,
+                                            force: true
+                                        )
+                                    }
+                                }
+                            )
+                        } else if libraryLayoutStyle == "bigCover" {
                             bigCoverLibrary(isLandscape: split, containerWidth: geo.size.width)
                         } else if split {
                             // 横屏：左栏用户信息 + 我的音乐，右栏创建/收藏的歌单，

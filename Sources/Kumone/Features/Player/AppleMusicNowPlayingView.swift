@@ -87,6 +87,7 @@ struct AppleMusicNowPlayingView: View {
 
     @State private var showAddToPlaylist = false
     @State private var showLyricSize = false
+    @State private var showBottomActionsSettings = false
     @State private var showSoundEffects = false
     @State private var showAudioOutput = false
     @State private var commentsTrackSheet: Track?
@@ -154,6 +155,17 @@ struct AppleMusicNowPlayingView: View {
         }
         .sheet(isPresented: $showLyricSize) {
             LyricSizeSheet(appleMusic: true)
+        }
+        .sheet(isPresented: $showBottomActionsSettings) {
+            NavigationStack {
+                PlayerBottomActionsSettingsView()
+                    .toolbar {
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button("完成") { showBottomActionsSettings = false }
+                        }
+                    }
+            }
+            .environmentObject(settings)
         }
         .sheet(isPresented: $showAudioOutput) {
             AudioOutputSheet()
@@ -871,12 +883,12 @@ struct AppleMusicNowPlayingView: View {
                 account: account,
                 settings: settings,
                 artworkFlow: $artworkFlow,
-                showsBottomActions: false,
+                showsBottomActions: true,
                 showsAirPlay: false,
                 showsPlaybackMode: true,
                 onComments: { commentsTrackSheet = track },
                 onLyricSize: { showLyricSize = true },
-                onBottomActions: nil,
+                onBottomActions: { showBottomActionsSettings = true },
                 onAddToPlaylist: { showAddToPlaylist = true },
                 onSoundEffects: { showSoundEffects = true },
                 onAirPlay: nil,
@@ -920,6 +932,11 @@ struct AppleMusicNowPlayingView: View {
                     showLyricSize = true
                 } label: {
                     Label("歌词显示", systemImage: "textformat.size")
+                }
+                Button {
+                    showBottomActionsSettings = true
+                } label: {
+                    Label("底部常用功能", systemImage: "slider.horizontal.3")
                 }
                 Toggle(isOn: $settings.appleMusicPlayerEnabled) {
                     Label("Apple Music 播放器", systemImage: "music.note")

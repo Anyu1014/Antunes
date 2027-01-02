@@ -896,21 +896,25 @@ final class CustomSourceManager {
         ProbeResult probe = probeAudio(url, duration);
         if (probe.refused) return null;
         String declared = tokenToAntunesQuality(token);
-        String served = (declared != null && !declared.isEmpty())
+        String fallbackTier = (declared != null && !declared.isEmpty())
                 ? declared
-                : (probe.quality != null ? probe.quality : ("320k".equalsIgnoreCase(token) ? "exhigh" : "standard"));
+                : ("320k".equalsIgnoreCase(token) ? "exhigh" : "standard");
         if (!probe.ok || !probe.codaRecognized) {
-            boolean highTier = Arrays.asList("lossless", "hires", "jyeffect", "sky", "jymaster").contains(served);
-            boolean isFlac = url.toLowerCase(Locale.ROOT).contains(".flac") || highTier;
-            ResolvedStream fallback = new ResolvedStream(url, served, source, platform, isFlac, 0.0);
+            boolean isFlac = url.toLowerCase(Locale.ROOT).contains(".flac");
+            String unprobedTier = isFlac ? fallbackTier : (Arrays.asList("lossless", "hires", "jyeffect", "sky", "jymaster").contains(fallbackTier) ? "exhigh" : fallbackTier);
+            ResolvedStream fallback = new ResolvedStream(url, unprobedTier, source, platform, isFlac, 0.0);
             String fmt = isFlac ? "FLAC" : (url.toLowerCase(Locale.ROOT).contains(".m4a") ? "M4A" : "MP3");
-            return new VerifiedCandidate(fallback, served, -1L, fmt, 0.0);
+            return new VerifiedCandidate(fallback, unprobedTier, -1L, fmt, 0.0);
         }
+        String measured = probe.quality != null && !probe.quality.isEmpty() ? probe.quality : fallbackTier;
+        String confirmed = (declared != null && !declared.isEmpty())
+                ? selectionTier(declared, measured, probe.isMp4, probe.bps)
+                : measured;
         double kbps = probe.bps > 0 ? probe.bps / 1000.0
                 : (probe.byteCount > 0 && duration > 10_000 ? (probe.byteCount * 8.0) / duration : 0.0);
-        ResolvedStream stream = new ResolvedStream(url, served, source, platform, probe.isFlac, kbps);
+        ResolvedStream stream = new ResolvedStream(url, confirmed, source, platform, probe.isFlac, kbps);
         String format = probe.isFlac ? "FLAC" : probe.isMp4 ? "M4A" : "MP3";
-        return new VerifiedCandidate(stream, served, probe.byteCount, format, kbps);
+        return new VerifiedCandidate(stream, confirmed, probe.byteCount, format, kbps);
     }
 
     private List<String> candidatePlatforms(String origin, Map<String, List<String>> caps) {
